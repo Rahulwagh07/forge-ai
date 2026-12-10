@@ -1,10 +1,16 @@
 #![cfg(unix)]
 
 mod api;
+#[cfg(target_os = "linux")]
+mod firecracker_wire;
+#[cfg(target_os = "linux")]
+pub mod jailer;
 mod journal;
 #[cfg(all(target_os = "linux", feature = "kvm-proof"))]
 pub mod kvm_proof;
 mod registration;
+#[cfg(target_os = "linux")]
+mod release;
 mod runner;
 
 pub use api::{attempt_router, registration_router};

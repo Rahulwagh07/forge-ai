@@ -26,10 +26,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }) {
         return Err("unexpected guest network interface".into());
     }
+    if !fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open("/writable-root")
+        .is_err_and(|error| error.raw_os_error() == Some(nix::libc::EROFS))
+    {
+        return Err("guest root filesystem is writable".into());
+    }
 
     setgroups(&[])?;
     setgid(Gid::from_raw(65534))?;
     setuid(Uid::from_raw(65534))?;
+    assert_outbound_vsock_denied()?;
     let listener = socket(
         AddressFamily::Vsock,
         SockType::Stream,
@@ -74,6 +83,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // There is no error output channel. Invalid requests get EOF.
         let _ = reply;
     }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_outbound_vsock_denied() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use nix::{
+        errno::Errno,
+        poll::{PollFd, PollFlags, poll},
+        sys::socket::{
+            AddressFamily, SockFlag, SockType, VsockAddr, connect, getsockopt, socket, sockopt,
+        },
+    };
+
+    let socket = socket(
+        AddressFamily::Vsock,
+        SockType::Stream,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        None,
+    )?;
+    let address = VsockAddr::new(2, 4051);
+    let error = match connect(socket.as_raw_fd(), &address) {
+        Err(Errno::EINPROGRESS) => {
+            let mut events = [PollFd::new(socket.as_fd(), PollFlags::POLLOUT)];
+            if poll(&mut events, 500u16)? == 0 {
+                return Err("guest-initiated vsock denial was not observed".into());
+            }
+            Errno::from_raw(getsockopt(&socket, sockopt::SocketError)?)
+        }
+        Err(error) => error,
+        Ok(()) => return Err("guest-initiated vsock unexpectedly connected".into()),
+    };
+    if !matches!(error, Errno::ECONNRESET | Errno::ECONNREFUSED) {
+        return Err(format!("unexpected guest-initiated vsock outcome: {error}").into());
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]

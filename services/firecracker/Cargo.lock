@@ -240,6 +240,8 @@ dependencies = [
  "ed25519-dalek",
  "forge-firecracker-protocol",
  "hex",
+ "nix",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

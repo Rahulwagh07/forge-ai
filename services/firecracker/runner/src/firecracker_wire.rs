@@ -8,7 +8,7 @@ use std::{
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::remaining;
+use crate::release::remaining;
 
 const MAX_API_HEADERS: usize = 4096;
 const MAX_API_ERROR: usize = 1024;
@@ -16,7 +16,7 @@ const MAX_VSOCK_REPLY: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 const GUEST_PORT: u16 = 4050;
 
-pub(super) fn put(socket: &Path, route: &str, body: &Value, deadline: Instant) -> io::Result<()> {
+pub(crate) fn put(socket: &Path, route: &str, body: &Value, deadline: Instant) -> io::Result<()> {
     remaining(deadline)?;
     let mut stream = UnixStream::connect(socket)?;
     let body = serde_json::to_vec(body)?;
@@ -55,7 +55,7 @@ pub(super) fn put(socket: &Path, route: &str, body: &Value, deadline: Instant) -
     )))
 }
 
-pub(super) fn probe(socket: &Path, deadline: Instant) -> io::Result<()> {
+pub(crate) fn probe(socket: &Path, deadline: Instant) -> io::Result<()> {
     let deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
     remaining(deadline)?;
     let mut stream = UnixStream::connect(socket)?;

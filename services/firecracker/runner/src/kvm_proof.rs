@@ -5,38 +5,31 @@
 mod scope;
 #[cfg(test)]
 mod tests;
-mod wire;
-
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fs, io,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Child,
     sync::Mutex,
-    thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use forge_firecracker_protocol::control::AttemptBinding;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::{CreateIntent, Host};
+pub use crate::release::Artifact;
+use crate::{
+    CreateIntent, Host, firecracker_wire as wire,
+    release::{MIB, pause, remaining},
+};
 
-const MIB: u64 = 1024 * 1024;
 const API_SOCKET: &str = "api.sock";
 const VSOCK_SOCKET: &str = "guest.sock";
 const MIN_MEMORY_MIB: u32 = 128;
 const MAX_MEMORY_MIB: u32 = 512;
 const MAX_VCPUS: u16 = 2;
-const POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-pub struct Artifact {
-    pub source: PathBuf,
-    pub sha256: [u8; 32],
-}
 
 pub struct BootArtifacts {
     pub firecracker: Artifact,
@@ -96,54 +89,6 @@ impl KvmProofHost {
         Ok((self.root.join(&id), scope::Scope::new(&id)))
     }
 
-    fn stage(
-        artifact: &Artifact,
-        destination: &Path,
-        max_bytes: u64,
-        mode: u32,
-        deadline: Instant,
-    ) -> io::Result<()> {
-        if !artifact.source.symlink_metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "boot artifact must be a regular file",
-            ));
-        }
-        let mut source = File::open(&artifact.source)?.take(max_bytes + 1);
-        let mut target = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(destination)?;
-        let mut digest = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        let mut total = 0;
-        loop {
-            remaining(deadline)?;
-            let count = source.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            total += count as u64;
-            if total > max_bytes {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "boot artifact exceeds its size limit",
-                ));
-            }
-            digest.update(&buffer[..count]);
-            target.write_all(&buffer[..count])?;
-        }
-        let actual: [u8; 32] = digest.finalize().into();
-        if total == 0 || artifact.sha256 != actual {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "boot artifact digest mismatch",
-            ));
-        }
-        Ok(())
-    }
-
     fn assert_child_running(&self, binding: AttemptBinding) -> io::Result<()> {
         let mut children = self
             .children
@@ -180,27 +125,15 @@ impl Host for KvmProofHost {
         }
         let (dir, scope) = self.attempt(intent.binding)?;
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
-        Self::stage(
-            &self.artifacts.firecracker,
-            &dir.join("firecracker"),
-            32 * MIB,
-            0o500,
-            deadline,
-        )?;
-        Self::stage(
-            &self.artifacts.kernel,
-            &dir.join("vmlinux"),
-            64 * MIB,
-            0o400,
-            deadline,
-        )?;
-        Self::stage(
-            &self.artifacts.rootfs,
-            &dir.join("rootfs.ext4"),
-            128 * MIB,
-            0o400,
-            deadline,
-        )?;
+        self.artifacts
+            .firecracker
+            .stage(&dir.join("firecracker"), 32 * MIB, 0o500, deadline)?;
+        self.artifacts
+            .kernel
+            .stage(&dir.join("vmlinux"), 64 * MIB, 0o400, deadline)?;
+        self.artifacts
+            .rootfs
+            .stage(&dir.join("rootfs.ext4"), 128 * MIB, 0o400, deadline)?;
         let child = scope.spawn(&dir, API_SOCKET, vcpus, memory, deadline)?;
         self.children
             .lock()
@@ -281,16 +214,4 @@ impl Host for KvmProofHost {
             Err(error) => Err(error),
         }
     }
-}
-
-fn remaining(deadline: Instant) -> io::Result<Duration> {
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|duration| !duration.is_zero())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "KVM proof deadline elapsed"))
-}
-
-fn pause(deadline: Instant) -> io::Result<()> {
-    thread::sleep(POLL_INTERVAL.min(remaining(deadline)?));
-    Ok(())
 }
