@@ -91,12 +91,13 @@ export async function recordToolResult(
   }
 
   if (['writeFile', 'editFile', 'runCommand', 'commitAndOpenPR'].includes(event.toolName)) {
-    await syncDiffAfterTool(
+    args.loopState.diffRevision = await syncDiffAfterTool(
       sandbox,
       sessionId,
       args.baseBranch,
       !args.loopState.hasFetchedDiffBase,
       args.authUrl,
+      args.loopState.diffRevision,
     )
     args.loopState.hasFetchedDiffBase = true
   }

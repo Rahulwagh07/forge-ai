@@ -1,5 +1,6 @@
 import type { SandboxHandle } from '@repo/sandbox'
 import type { LoopResult } from '@repo/agent-core'
+import type { DiffRevision } from './diff-sync.ts'
 
 export interface AgentLoopContext {
   sessionId: string
@@ -19,6 +20,7 @@ export interface AgentLoopOutcome {
 export interface SessionLoopState {
   commitRequested: boolean
   hasFetchedDiffBase: boolean
+  diffRevision?: DiffRevision
   latestStepNumber: number
   forceCompactionRequested: boolean
 }
