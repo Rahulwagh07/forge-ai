@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { prisma } from '@repo/db'
-import { requireOwnedSession, requireUser } from '@/lib/auth-guards'
+import { prisma, type Prisma } from '@repo/db'
+import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
@@ -15,21 +15,19 @@ export async function POST(_request: NextRequest, { params }: { params: Promise<
   if ('error' in user) return user.error
 
   try {
-    const owned = await requireOwnedSession(sessionId, user.data.userId, { status: true })
-    if ('error' in owned) return owned.error
-    const session = owned.data
-
-    if (session.status === 'RUNNING') {
-      await requestStop(sessionId)
-    } else if (session.status === 'QUEUED') {
-      const cancelled = await prisma.session.updateMany({
-        where: { id: sessionId, status: 'QUEUED' },
-        data: { status: 'AWAITING_INPUT', completedAt: null, lastActiveAt: new Date() },
-      })
-      if (cancelled.count === 0) await requestStop(sessionId)
-    }
-
-    return NextResponse.json({ success: true })
+    return await prisma.$transaction(async (tx) => {
+      const session = await lockOwnedSession(tx, sessionId, user.data.userId)
+      if (!session) return NextResponse.json({ error: 'Session not found' }, { status: 404 })
+      if (session.status === 'RUNNING') {
+        await requestStop(tx, sessionId)
+      } else if (session.status === 'QUEUED') {
+        await tx.session.update({
+          where: { id: sessionId },
+          data: { status: 'AWAITING_INPUT', completedAt: null, lastActiveAt: new Date() },
+        })
+      }
+      return NextResponse.json({ success: true })
+    })
   } catch (error) {
     log.error('failed to stop session', {
       sessionId,
@@ -39,13 +37,13 @@ export async function POST(_request: NextRequest, { params }: { params: Promise<
   }
 }
 
-async function requestStop(sessionId: string): Promise<void> {
-  const lastStep = await prisma.sessionStep.findFirst({
+async function requestStop(tx: Prisma.TransactionClient, sessionId: string): Promise<void> {
+  const lastStep = await tx.sessionStep.findFirst({
     where: { sessionId },
     orderBy: [{ stepNumber: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
     select: { stepNumber: true },
   })
-  await prisma.sessionStep.create({
+  await tx.sessionStep.create({
     data: {
       sessionId,
       stepNumber: (lastStep?.stepNumber ?? 0) + 1,

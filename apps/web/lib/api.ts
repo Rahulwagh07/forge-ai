@@ -40,15 +40,13 @@ export function sessionStreamUrl(sessionId: string): string {
   return `${API.sessions}/${sessionId}/stream`
 }
 
-export function createSession(input: {
-  repoId: string
-  prompt: string
-  mode: 'ASK' | 'AGENT'
-  baseBranch?: string
-}): Promise<{ sessionId: string; status: string }> {
+export function createSession(
+  input: { repoId: string; prompt: string; mode: 'ASK' | 'AGENT'; baseBranch?: string },
+  idempotencyKey = crypto.randomUUID(),
+): Promise<{ sessionId: string; status: string }> {
   return request(API.sessions, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
     data: input,
   })
 }

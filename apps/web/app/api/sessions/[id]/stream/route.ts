@@ -6,6 +6,8 @@ import { log } from '@/lib/log'
 import { parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
 
+const STREAM_AUTHORIZATION_MAX_AGE_MS = 60_000
+
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id: sessionId } = await params
 
@@ -29,12 +31,14 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
       const channel = `session:${sessionId}:events`
       let closed = false
       let heartbeat: ReturnType<typeof setInterval> | undefined
+      let authorizationExpiry: ReturnType<typeof setTimeout> | undefined
       let unsubscribe: (() => void) | undefined
 
       const close = () => {
         if (closed) return
         closed = true
         if (heartbeat) clearInterval(heartbeat)
+        if (authorizationExpiry) clearTimeout(authorizationExpiry)
         unsubscribe?.()
         void pubsub.close()
         try {
@@ -57,6 +61,8 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           close()
         }
       }, SSE_KEEPALIVE_MS)
+      // EventSource reconnects through the ownership check when this response closes.
+      authorizationExpiry = setTimeout(close, STREAM_AUTHORIZATION_MAX_AGE_MS)
 
       unsubscribe = pubsub.subscribe(channel, (payload: unknown) => {
         if (closed) return

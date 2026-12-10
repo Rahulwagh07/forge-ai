@@ -2,7 +2,7 @@ import { getSession } from '@/auth'
 import { notFound, redirect } from 'next/navigation'
 import { prisma } from '@repo/db'
 import { WorkspaceLayout } from '@/components/workspace/shell/workspace-layout'
-import { NotFound } from '@/components/global/not-found'
+import { ownedSessionScope } from '@/lib/auth-guards'
 import { parsePullRequestUrl, type PrState } from '@/lib/pull-request'
 import { getPullRequestState } from '@/lib/pr-state'
 import { diffFileMetaFromRow } from '@/lib/diff'
@@ -15,8 +15,9 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
   const userId = session.userId
   if (!userId) redirect('/')
 
-  const dbSession = await prisma.session.findUnique({
-    where: { id },
+  const scope = ownedSessionScope(userId)
+  const dbSession = await prisma.session.findFirst({
+    where: { id, ...scope },
     include: {
       repo: true,
       steps: {
@@ -28,10 +29,6 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
   if (!dbSession) {
     notFound()
   }
-  if (dbSession.userId !== userId) {
-    return <NotFound title="Not authorized" description="You don't have access to this session." />
-  }
-
   const steps: StoredStep[] = dbSession.steps
     .slice()
     .reverse()
@@ -42,7 +39,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
     }))
 
   const diffRows = await prisma.sessionDiffFile.findMany({
-    where: { sessionId: id },
+    where: { sessionId: id, session: scope },
     orderBy: { path: 'asc' },
   })
   const initialDiffFiles = diffRows.map(diffFileMetaFromRow)

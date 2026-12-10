@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@repo/db'
-import { requireOwnedSession, requireUser } from '@/lib/auth-guards'
+import { ownedSessionScope, requireOwnedSession, requireUser } from '@/lib/auth-guards'
 import { diffFileMetaFromRow, sumDiffTotals } from '@/lib/diff'
 import { parseQuery } from '@/lib/validation'
 import { diffQuerySchema } from '@/lib/schemas/session-diff'
@@ -17,9 +17,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   if ('error' in parsed) return parsed.error
   const { path, contents } = parsed.data
   const withContents = contents === '1'
+  const scope = { sessionId, session: ownedSessionScope(user.data.userId) }
   if (path) {
-    const row = await prisma.sessionDiffFile.findUnique({
-      where: { sessionId_path: { sessionId, path } },
+    const row = await prisma.sessionDiffFile.findFirst({
+      where: { ...scope, path },
     })
     if (!row) return NextResponse.json({ error: 'Not found' }, { status: 404 })
     if (withContents) {
@@ -33,7 +34,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   }
 
   const rows = await prisma.sessionDiffFile.findMany({
-    where: { sessionId },
+    where: scope,
     orderBy: { path: 'asc' },
   })
   const files = rows.map(diffFileMetaFromRow)

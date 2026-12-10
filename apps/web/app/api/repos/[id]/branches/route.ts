@@ -16,15 +16,12 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   if ('error' in user) return user.error
   const userId = user.data.userId
 
-  const repo = await prisma.repo.findUnique({
-    where: { id: repoId },
+  const repo = await prisma.repo.findFirst({
+    where: { id: repoId, installation: { userId } },
     include: { installation: true },
   })
   if (!repo) {
     return NextResponse.json({ error: 'Repository not found' }, { status: 404 })
-  }
-  if (repo.installation.userId !== userId) {
-    return NextResponse.json({ error: 'Not authorized for this repo' }, { status: 403 })
   }
 
   try {

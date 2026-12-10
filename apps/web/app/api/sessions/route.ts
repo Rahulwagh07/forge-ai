@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
-import { prisma } from '@repo/db'
-import { requireUser } from '@/lib/auth-guards'
+import { appendSessionEvent, Prisma, prisma } from '@repo/db'
+import { ownedSessionScope, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseBody, parseQuery } from '@/lib/validation'
 import { createSessionSchema, sessionListQuerySchema } from '@/lib/schemas/sessions'
@@ -17,7 +18,7 @@ export async function GET(request: NextRequest) {
   // list the user's sessions, matching query against prompt or repo name when set
   const sessions = await prisma.session.findMany({
     where: {
-      userId,
+      ...ownedSessionScope(userId),
       ...(q
         ? {
             OR: [
@@ -51,45 +52,70 @@ export async function POST(request: NextRequest) {
   const user = await requireUser()
   if ('error' in user) return user.error
   const userId = user.data.userId
+  const enqueueKey = request.headers.get('idempotency-key')
+  if (enqueueKey !== null && !/^[a-zA-Z0-9_-]{1,128}$/.test(enqueueKey)) {
+    return NextResponse.json({ error: 'Invalid idempotency key' }, { status: 400 })
+  }
 
   try {
     const parsed = await parseBody(request, createSessionSchema)
     if ('error' in parsed) return parsed.error
     const { repoId, prompt, provider, mode, baseBranch } = parsed.data
+    const enqueueDigest = enqueueKey
+      ? createHash('sha256')
+          .update(JSON.stringify([repoId, prompt, provider, mode, baseBranch ?? null]))
+          .digest('hex')
+      : null
 
-    const repo = await prisma.repo.findUnique({
-      where: { id: repoId },
-      include: { installation: true },
+    const repo = await prisma.repo.findFirst({
+      where: { id: repoId, installation: { userId } },
+      select: { id: true },
     })
 
     if (!repo) {
       return NextResponse.json({ error: 'Repository not found' }, { status: 404 })
     }
 
-    if (repo.installation.userId !== userId) {
-      return NextResponse.json({ error: 'Not authorized for this repo' }, { status: 403 })
+    try {
+      const dbSession = await prisma.$transaction(async (tx) => {
+        const session = await tx.session.create({
+          data: {
+            prompt,
+            provider,
+            mode,
+            userId,
+            repoId: repo.id,
+            baseBranch: baseBranch ?? null,
+            enqueueKey,
+            enqueueDigest,
+          },
+          select: { id: true, status: true },
+        })
+        await appendSessionEvent(tx, session.id, null, 'queued', {})
+        return session
+      })
+      return NextResponse.json(
+        { sessionId: dbSession.id, status: dbSession.status },
+        { status: 201 },
+      )
+    } catch (error) {
+      if (
+        !enqueueKey ||
+        !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+        error.code !== 'P2002'
+      ) {
+        throw error
+      }
+
+      const session = await prisma.session.findFirst({
+        where: { ...ownedSessionScope(userId), enqueueKey },
+        select: { id: true, status: true, enqueueDigest: true },
+      })
+      if (!session || session.enqueueDigest !== enqueueDigest) {
+        return NextResponse.json({ error: 'Idempotency key is already in use' }, { status: 409 })
+      }
+      return NextResponse.json({ sessionId: session.id, status: session.status })
     }
-
-    // create the session in QUEUED state..the worker picks it up for processing
-    const dbSession = await prisma.session.create({
-      data: {
-        prompt,
-        provider,
-        mode,
-        status: 'QUEUED',
-        userId,
-        repoId: repo.id,
-        baseBranch: baseBranch ?? null,
-      },
-    })
-
-    return NextResponse.json(
-      {
-        sessionId: dbSession.id,
-        status: dbSession.status,
-      },
-      { status: 201 },
-    )
   } catch (error) {
     log.error('failed to create session', {
       error: error instanceof Error ? error.message : String(error),

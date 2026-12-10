@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@repo/db'
-import { requireOwnedSession, requireUser } from '@/lib/auth-guards'
+import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
@@ -18,17 +18,29 @@ export async function DELETE(
   if ('error' in user) return user.error
 
   try {
-    const owned = await requireOwnedSession(sessionId, user.data.userId, { status: true })
-    if ('error' in owned) return owned.error
-    if (owned.data.status === 'RUNNING') {
-      return NextResponse.json({ error: 'Stop the session before deleting it' }, { status: 409 })
-    }
+    return await prisma.$transaction(async (tx) => {
+      const session = await lockOwnedSession(tx, sessionId, user.data.userId)
+      if (!session) return NextResponse.json({ error: 'Session not found' }, { status: 404 })
 
-    // steps have no FK cascade, so remove them first
-    await prisma.sessionStep.deleteMany({ where: { sessionId } })
-    await prisma.session.deleteMany({ where: { id: sessionId } })
+      const attempts = await tx.sessionAttempt.findMany({
+        where: { sessionId },
+        select: { status: true, _count: { select: { checkpoints: true } } },
+      })
+      if (
+        session.status === 'RUNNING' ||
+        attempts.some((attempt) => attempt.status !== 'ENDED' || attempt._count.checkpoints > 0)
+      ) {
+        return NextResponse.json(
+          { error: 'Session cleanup is required before deletion' },
+          { status: 409 },
+        )
+      }
 
-    return NextResponse.json({ success: true })
+      await tx.sessionAttempt.deleteMany({ where: { sessionId } })
+      await tx.sessionStep.deleteMany({ where: { sessionId } })
+      await tx.session.delete({ where: { id: sessionId } })
+      return NextResponse.json({ success: true })
+    })
   } catch (error) {
     log.error('failed to delete session', {
       sessionId,
