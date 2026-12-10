@@ -28,3 +28,10 @@ separate PostgreSQL statistics for server-side lock waits, rows, and WAL.
 
 Run the 20-tool, 100-file fixture with
 `FORGE_MEASURE_DB=1 bun run test:e2e --grep '100-file diff'`.
+
+The first local Ubuntu WSL run completed the fixture in 33.1 seconds. The
+worker emitted 243 query events totaling about 329 ms of client-observed
+query time. The busiest five-second window contained 210 events. This is
+a single Docker-backed run with one worker and one browser, including
+background polling. It is a reference sample for the worker, with no web
+or server-side PostgreSQL timings included.

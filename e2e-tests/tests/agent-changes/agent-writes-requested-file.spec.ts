@@ -11,13 +11,14 @@ test('agent mode writes the requested file, replies in the transcript, and leave
   modelFixtures,
 }) => {
   const fileName = `E2E_AGENT_${runId.replaceAll('-', '_')}.md`
+  const filePath = `/workspace/repo/${fileName}`
   const fileContent = `${CONTENT_MARKER_PREFIX}-${runId}`
   const prompt = `${PROMPT_PREFIX} ${runId} Create a file at the repository root named ${fileName} whose entire content is exactly: ${fileContent}. Do not modify any other file. Do not commit or open a pull request. Then call finishSession with a one-line summary.`
   const transcript = page.getByRole('main')
   const model = await modelFixtures([
     {
       text: 'I’ll create the requested file.',
-      tool: { name: 'writeFile', input: { path: fileName, content: fileContent } },
+      tool: { name: 'writeFile', input: { path: filePath, content: fileContent } },
     },
     {
       text: 'The file is ready.',
@@ -48,7 +49,7 @@ test('agent mode writes the requested file, replies in the transcript, and leave
     for (let index = 0; index < workedCount; index += 1) {
       await workedBlocks.nth(index).click()
     }
-    await expect(transcript.getByText(`Writing \`${fileName}\``)).toBeVisible()
+    await expect(transcript.getByText(`Writing \`${filePath}\``)).toBeVisible()
   })
 
   await test.step('the changes panel lists the new file as added', async () => {
