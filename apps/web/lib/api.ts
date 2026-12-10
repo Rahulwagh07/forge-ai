@@ -73,7 +73,7 @@ export function sendSteering(sessionId: string, message: string): Promise<void> 
   })
 }
 
-export function stopSession(sessionId: string): Promise<void> {
+export function stopSession(sessionId: string): Promise<{ status: string }> {
   return request(`${API.sessions}/${sessionId}/stop`, { method: 'POST' })
 }
 

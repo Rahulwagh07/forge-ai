@@ -1,4 +1,4 @@
-import { prisma } from '@repo/db'
+import { assertActiveAttempt, writeAttempt } from '../runtime/attempt.ts'
 import { installationOctokit, findOrCreatePr, type RepoRef } from '@repo/github'
 import type { SandboxHandle } from '@repo/sandbox'
 import { publishEvent } from '../runtime/events.ts'
@@ -17,7 +17,9 @@ export async function finalizeIfNoSteering(
   status: 'DONE' | 'AWAITING_INPUT',
   completedAt: Date | null,
 ): Promise<boolean> {
-  const rows = await prisma.$queryRaw<{ id: string }[]>`
+  const rows = await writeAttempt(
+    sessionId,
+    (tx) => tx.$queryRaw<{ id: string }[]>`
     UPDATE "Session" s
     SET "status" = ${status}::"SessionStatus", "completedAt" = ${completedAt}, "lastActiveAt" = now()
     WHERE s."id" = ${sessionId}
@@ -28,24 +30,29 @@ export async function finalizeIfNoSteering(
           AND st."type" = 'STEERING'
           AND st."consumedAt" IS NULL
       )
-    RETURNING s."id"`
+    RETURNING s."id"`,
+  )
   return rows.length > 0
 }
 
 // pause without requeueing so the run
 // does not immediately restart. Unconsumed steering messages is replayed on next resume
 export async function finalizeStoppedSession(sessionId: string): Promise<void> {
-  await prisma.session.updateMany({
-    where: { id: sessionId, status: 'RUNNING' },
-    data: { status: 'AWAITING_INPUT', lastActiveAt: new Date() },
-  })
+  await writeAttempt(sessionId, (tx) =>
+    tx.session.updateMany({
+      where: { id: sessionId, status: 'RUNNING' },
+      data: { status: 'AWAITING_INPUT', lastActiveAt: new Date() },
+    }),
+  )
 }
 
 export async function requeueForSteering(sessionId: string): Promise<void> {
-  await prisma.session.update({
-    where: { id: sessionId },
-    data: { status: 'QUEUED', completedAt: null, lastActiveAt: new Date() },
-  })
+  await writeAttempt(sessionId, (tx) =>
+    tx.session.update({
+      where: { id: sessionId },
+      data: { status: 'QUEUED', completedAt: null, lastActiveAt: new Date() },
+    }),
+  )
   log.info('requeued session for steering', { sessionId })
 }
 
@@ -55,6 +62,7 @@ export async function pushAndNotify(
   branchName: string,
   authUrl: string,
 ): Promise<void> {
+  await assertActiveAttempt(sessionId)
   const result = await runInRepo(
     sandbox,
     `git push ${shellQuote(authUrl)} ${shellQuote(branchName)}`,
@@ -64,17 +72,12 @@ export async function pushAndNotify(
       `Failed to push branch ${branchName} (exit ${result.exitCode}):\n${result.stdout}\n${result.stderr}`,
     )
   }
-  await prisma.session
-    .update({
+  await writeAttempt(sessionId, (tx) =>
+    tx.session.update({
       where: { id: sessionId },
       data: { branchPushed: true },
-    })
-    .catch((error) =>
-      log.warn('failed to mark branch pushed', {
-        sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    )
+    }),
+  )
   await publishEvent(sessionId, { type: 'branch_pushed', branch: branchName })
 }
 
@@ -121,6 +124,7 @@ export async function finishWithPr(opts: {
 }): Promise<void> {
   const { sessionId, branchName, base, prompt, token, repoRef, changeStats } = opts
 
+  await assertActiveAttempt(sessionId)
   log.info('creating PR', { sessionId })
   let pr: { url: string; created: boolean }
   try {
@@ -141,14 +145,16 @@ export async function finishWithPr(opts: {
     return
   }
 
-  await prisma.session.updateMany({
-    where: { id: sessionId, status: 'AWAITING_INPUT' },
-    data: {
-      prUrl: pr.url,
-      completedAt: null,
-      lastActiveAt: new Date(),
-    },
-  })
+  await writeAttempt(sessionId, (tx) =>
+    tx.session.updateMany({
+      where: { id: sessionId, status: 'AWAITING_INPUT' },
+      data: {
+        prUrl: pr.url,
+        completedAt: null,
+        lastActiveAt: new Date(),
+      },
+    }),
+  )
   await publishEvent(sessionId, {
     type: 'pr_created',
     prUrl: pr.url,

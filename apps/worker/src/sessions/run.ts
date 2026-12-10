@@ -11,8 +11,9 @@ import type { SandboxHandle } from '@repo/sandbox'
 import { acquireSandbox, destroySandbox, touchSandbox } from '../sandbox/manager.ts'
 import type { ManagedSandbox } from '../sandbox/manager.ts'
 import { runAgentLoopForSession } from './loop/run.ts'
-import { setSessionToken, clearSessionToken } from '../runtime/redaction.ts'
+import { setSessionToken, clearSessionToken, redactFor } from '../runtime/redaction.ts'
 import { publishEvent } from '../runtime/events.ts'
+import { assertActiveAttempt, requireAttemptCleanup, writeAttempt } from '../runtime/attempt.ts'
 import { log } from '../runtime/log.ts'
 import { getChangeStats, ensureBaseBranch } from '../sandbox/git/index.ts'
 import {
@@ -22,8 +23,6 @@ import {
   finishWithPr,
 } from './finalize.ts'
 import { finalizeStopped, startStopPolling } from './stop.ts'
-
-const HEARTBEAT_INTERVAL_MS = 30_000
 
 type SessionWithRepo = Prisma.SessionGetPayload<{
   include: { repo: { include: { installation: true } } }
@@ -40,11 +39,9 @@ interface SessionResources {
   askMode: boolean
 }
 
-export async function runSession(sessionId: string, stopWatermark = 0): Promise<void> {
+export async function runSession(sessionId: string, controller: AbortController): Promise<void> {
   let sandbox: SandboxHandle | undefined
-  let heartbeat: ReturnType<typeof setInterval> | undefined
   let stopPoll: (() => void) | undefined
-  const controller = new AbortController()
 
   log.info('starting session', { sessionId })
 
@@ -57,17 +54,7 @@ export async function runSession(sessionId: string, stopWatermark = 0): Promise<
   await publishEvent(sessionId, { type: 'status', status: 'RUNNING' })
 
   try {
-    heartbeat = setInterval(() => {
-      prisma.session
-        .update({ where: { id: sessionId }, data: { lastActiveAt: new Date() } })
-        .catch((error) =>
-          log.warn('session heartbeat failed', {
-            sessionId,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        )
-    }, HEARTBEAT_INTERVAL_MS)
-    stopPoll = startStopPolling(sessionId, controller, stopWatermark)
+    stopPoll = startStopPolling(sessionId, controller)
 
     const resources = await prepareSession(session, sessionId, askMode, resumeMode)
     if (!resources) return
@@ -101,7 +88,6 @@ export async function runSession(sessionId: string, stopWatermark = 0): Promise<
   } catch (error) {
     await failSession(sessionId, sandbox, error)
   } finally {
-    if (heartbeat) clearInterval(heartbeat)
     stopPoll?.()
     clearSessionToken(sessionId)
   }
@@ -114,9 +100,10 @@ async function prepareSession(
   resumeMode: boolean,
 ): Promise<SessionResources | null> {
   const installation = session.repo.installation
-  if (installation.userId !== session.userId) {
+  if (installation.userId !== session.userId || installation.revokedAt || session.repo.removedAt) {
     throw new Error('Session no longer owns its repository installation')
   }
+  await assertActiveAttempt(sessionId)
   const repoRef = parseRepoRef(session.repo.fullName)
   const token = await mintRepositoryInstallationToken(loadAppConfigFromEnv(), {
     installationId: installation.installationId,
@@ -153,14 +140,16 @@ async function prepareSession(
       }
     }
 
-    await prisma.session.update({
-      where: { id: sessionId },
-      data: {
-        sandboxId: acquired.sandbox.id,
-        lastActiveAt: new Date(),
-        ...(askMode ? {} : { branchName }),
-      },
-    })
+    await writeAttempt(sessionId, (tx) =>
+      tx.session.update({
+        where: { id: sessionId },
+        data: {
+          sandboxId: acquired.sandbox.id,
+          lastActiveAt: new Date(),
+          ...(askMode ? {} : { branchName }),
+        },
+      }),
+    )
     await publishEvent(sessionId, {
       type: 'sandbox_created',
       sandboxId: acquired.sandbox.id,
@@ -288,18 +277,21 @@ async function failSession(
 ): Promise<never> {
   log.error('session failed', {
     sessionId,
-    error: error instanceof Error ? error.message : String(error),
+    error: redactFor(sessionId, error instanceof Error ? error.message : String(error)),
   })
-  await destroySandbox(sessionId, sandbox).catch((cleanupError) =>
+  await destroySandbox(sessionId, sandbox).catch(async (cleanupError) => {
     log.warn('session cleanup destroy failed', {
       sessionId,
       error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+    })
+    await requireAttemptCleanup(sessionId)
+  })
+  await writeAttempt(sessionId, (tx) =>
+    tx.session.updateMany({
+      where: { id: sessionId, status: { not: 'QUEUED' } },
+      data: { status: 'FAILED', completedAt: new Date() },
     }),
   )
-  await prisma.session.updateMany({
-    where: { id: sessionId, status: { not: 'QUEUED' } },
-    data: { status: 'FAILED', completedAt: new Date() },
-  })
   await publishEvent(sessionId, {
     type: 'status',
     status: 'FAILED',

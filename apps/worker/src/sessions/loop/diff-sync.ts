@@ -1,4 +1,5 @@
 import { prisma } from '@repo/db'
+import { writeAttempt } from '../../runtime/attempt.ts'
 import type { SandboxHandle } from '@repo/sandbox'
 import { getFileContents, getSessionDiffSnapshot } from '../../sandbox/git/index.ts'
 import { publishEvent } from '../../runtime/events.ts'
@@ -30,30 +31,32 @@ export async function syncDiffAfterTool(
         : (contents.get(file.path)?.contentTooLarge ?? false),
     )
   }
-  await prisma.$transaction([
-    prisma.sessionDiffFile.deleteMany({
-      where: { sessionId, path: { notIn: [...currentPaths] } },
-    }),
-    ...changed.map((file) => {
-      const content = contents.get(file.path)
-      const diffFileFields = {
-        status: file.status,
-        previousPath: file.previousPath,
-        additions: file.additions,
-        deletions: file.deletions,
-        binary: file.binary,
-        patch: file.patch,
-        oldContent: content?.oldContent ?? '',
-        newContent: content?.newContent ?? '',
-        contentTooLarge: content?.contentTooLarge ?? false,
-      }
-      return prisma.sessionDiffFile.upsert({
-        where: { sessionId_path: { sessionId, path: file.path } },
-        create: { sessionId, path: file.path, ...diffFileFields },
-        update: diffFileFields,
-      })
-    }),
-  ])
+  await writeAttempt(sessionId, (tx) =>
+    Promise.all([
+      tx.sessionDiffFile.deleteMany({
+        where: { sessionId, path: { notIn: [...currentPaths] } },
+      }),
+      ...changed.map((file) => {
+        const content = contents.get(file.path)
+        const diffFileFields = {
+          status: file.status,
+          previousPath: file.previousPath,
+          additions: file.additions,
+          deletions: file.deletions,
+          binary: file.binary,
+          patch: file.patch,
+          oldContent: content?.oldContent ?? '',
+          newContent: content?.newContent ?? '',
+          contentTooLarge: content?.contentTooLarge ?? false,
+        }
+        return tx.sessionDiffFile.upsert({
+          where: { sessionId_path: { sessionId, path: file.path } },
+          create: { sessionId, path: file.path, ...diffFileFields },
+          update: diffFileFields,
+        })
+      }),
+    ]),
+  )
   await publishEvent(sessionId, {
     type: 'diff',
     files: snapshot.files.map((file) => ({

@@ -8,6 +8,79 @@ export interface AttemptLease {
   workerId: string
 }
 
+export async function claimSessionAttempt(workerId: string, leaseMs: number) {
+  return prisma.$transaction(async (tx) => {
+    const [session] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT s."id" FROM "Session" s
+      WHERE s."status" = 'QUEUED'
+        AND s."nextEligibleAt" <= timezone('UTC', clock_timestamp())
+        AND NOT EXISTS (
+          SELECT 1 FROM "SessionAttempt" a
+          WHERE a."sessionId" = s."id" AND a."status" <> 'ENDED'
+        )
+      ORDER BY s."createdAt", s."id"
+      LIMIT 1 FOR UPDATE OF s SKIP LOCKED
+    `
+    if (!session) return null
+    const { generation } = await tx.session.update({
+      where: { id: session.id },
+      data: { status: 'RUNNING', generation: { increment: 1 }, lastActiveAt: new Date() },
+      select: { generation: true },
+    })
+    const [clock] = await tx.$queryRaw<{ expiry: Date }[]>`
+      SELECT timezone('UTC', clock_timestamp()) + ${leaseMs} * interval '1 millisecond' AS expiry
+    `
+    if (!clock) throw new Error('Could not determine lease expiry')
+    const attempt = await tx.sessionAttempt.create({
+      data: {
+        sessionId: session.id,
+        generation,
+        workerId,
+        leaseExpiresAt: clock.expiry,
+        status: 'EXECUTING',
+      },
+      select: { id: true },
+    })
+    await appendSessionEvent(tx, session.id, generation, 'attempt_started', {})
+    return {
+      lease: { sessionId: session.id, attemptId: attempt.id, generation, workerId },
+    }
+  })
+}
+
+export async function renewSessionAttempt(lease: AttemptLease, leaseMs: number) {
+  return withAttemptLease(lease, async (tx) => {
+    const [attempt] = await tx.$queryRaw<{ stopRequestedAt: Date | null }[]>`
+      UPDATE "SessionAttempt"
+      SET "leaseExpiresAt" = timezone('UTC', clock_timestamp()) + ${leaseMs} * interval '1 millisecond'
+      WHERE "id" = ${lease.attemptId}::uuid
+      RETURNING "stopRequestedAt"
+    `
+    return attempt?.stopRequestedAt ?? null
+  })
+}
+
+export async function endSessionAttempt(lease: AttemptLease) {
+  return withAttemptLease(lease, async (tx) => {
+    const completed = await tx.sessionAttempt.updateMany({
+      where: { id: lease.attemptId, status: 'EXECUTING' },
+      data: { status: 'ENDED', endedAt: new Date() },
+    })
+    if (completed.count !== 1) throw new AttemptLeaseLostError()
+    const session = await tx.session.findUniqueOrThrow({
+      where: { id: lease.sessionId },
+      select: { status: true },
+    })
+    if (session.status === 'RUNNING') {
+      await tx.session.update({
+        where: { id: lease.sessionId },
+        data: { status: 'FAILED', completedAt: new Date() },
+      })
+    }
+    await appendSessionEvent(tx, lease.sessionId, lease.generation, 'attempt_ended', {})
+  })
+}
+
 export class AttemptLeaseLostError extends Error {
   constructor() {
     super('Session attempt lease is no longer current')
@@ -58,6 +131,13 @@ export async function withAttemptLease<T>(
     `
     if (attempt.length === 0) throw new AttemptLeaseLostError()
 
-    return write(tx)
+    const result = await write(tx)
+    const [stillValid] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id" FROM "SessionAttempt"
+      WHERE "id" = ${lease.attemptId}::uuid
+        AND "leaseExpiresAt" > timezone('UTC', clock_timestamp())
+    `
+    if (!stillValid) throw new AttemptLeaseLostError()
+    return result
   })
 }

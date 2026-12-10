@@ -1,103 +1,117 @@
-import { prisma } from '@repo/db'
+import { randomUUID } from 'node:crypto'
+import { setTimeout } from 'node:timers/promises'
+import {
+  claimSessionAttempt,
+  endSessionAttempt,
+  prisma,
+  renewSessionAttempt,
+  type AttemptLease,
+} from '@repo/db'
 import { env } from '../env.ts'
 import { runSession } from '../sessions/run.ts'
 import { startSandboxCleanup } from '../sandbox/manager.ts'
+import { runWithAttempt } from './attempt.ts'
 import { log } from './log.ts'
 
-const POLL_INTERVAL_MS = 1000
-const RECLAIM_INTERVAL_MS = 30_000
-const STALE_SESSION_SECONDS = 120
+const POLL_INTERVAL_MS = 1_000
+const LEASE_MS = 120_000
+const RENEW_INTERVAL_MS = 15_000
 
 export class Consumer {
-  private readonly name: string
+  private readonly workerId: string
   private running = false
-  // sessions this process is actively running
-  private readonly activeSessions = new Set<string>()
   private readonly activeProcesses = new Set<Promise<void>>()
+  private consumeLoop?: Promise<void>
 
-  constructor(name = env.WORKER_NAME) {
-    this.name = name
+  constructor(private readonly name = env.WORKER_NAME) {
+    this.workerId = `${name}:${randomUUID()}`
   }
 
-  async start(): Promise<void> {
+  start(): Promise<void> {
     this.running = true
-    log.info('consumer started', { name: this.name })
+    this.consumeLoop = this.consume()
+    return this.consumeLoop
+  }
+
+  private async consume(): Promise<void> {
+    const legacy = await prisma.session.findFirst({
+      where: { status: 'RUNNING', generation: 0 },
+      select: { id: true },
+    })
+    if (legacy)
+      throw new Error(
+        'Drain legacy workers and settle their running sessions before switching claimers',
+      )
     const stopSandboxCleanup = startSandboxCleanup()
-
-    // periodic stale-session reclaim (worker crash recovery). A heartbeat keeps
-    // lastActiveAt fresh while a session runs, so no worker reclaims a live
-    // session, even across processes
-    const reclaimInterval = setInterval(async () => {
-      try {
-        const rows = await prisma.$queryRaw<{ id: string }[]>`
-          UPDATE "Session" s
-          SET "status" = 'QUEUED', "lastActiveAt" = now()
-          WHERE s."status" = 'RUNNING'
-            AND s."lastActiveAt" < now() - make_interval(secs => ${STALE_SESSION_SECONDS})
-          RETURNING s."id"`
-        for (const row of rows) {
-          log.info('reclaimed stale session', { sessionId: row.id })
+    log.info('consumer started', { name: this.name })
+    try {
+      while (this.running) {
+        if (this.activeProcesses.size < env.WORKER_CONCURRENCY) {
+          try {
+            const claim = await claimSessionAttempt(this.workerId, LEASE_MS)
+            if (claim) {
+              const process = this.process(claim.lease)
+              this.activeProcesses.add(process)
+              void process.finally(() => this.activeProcesses.delete(process))
+              continue
+            }
+          } catch {
+            log.error('session claim failed', { name: this.name })
+          }
         }
-      } catch (err) {
-        log.error('reclaim sweep error', {
-          error: err instanceof Error ? err.message : String(err),
-        })
+        await setTimeout(POLL_INTERVAL_MS)
       }
-    }, RECLAIM_INTERVAL_MS)
+    } finally {
+      stopSandboxCleanup()
+    }
+  }
 
-    while (this.running) {
-      if (this.activeSessions.size >= env.WORKER_CONCURRENCY) {
-        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
-        continue
-      }
-      try {
-        // watermark = max step number at claim time, computed atomically with the
-        // RUNNING transition so a stop requested right after claim can't be
-        // mistaken for one left over from a previous run.
-        const rows = await prisma.$queryRaw<{ id: string; watermark: number }[]>`
-          UPDATE "Session" s
-          SET "status" = 'RUNNING', "lastActiveAt" = now()
-          WHERE s."id" = (
-            SELECT "id" FROM "Session"
-            WHERE "status" = 'QUEUED'
-            ORDER BY "createdAt"
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED
-          )
-          RETURNING s."id",
-            (SELECT COALESCE(MAX("stepNumber"), 0) FROM "SessionStep" st WHERE st."sessionId" = s."id") AS "watermark"`
-        if (!this.running) break
-        const sessionId = rows[0]?.id
-        if (!sessionId) {
-          await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
-          continue
-        }
-        log.info('claimed session', { sessionId })
-        this.activeSessions.add(sessionId)
-        const processing = this.process(sessionId, rows[0]?.watermark ?? 0)
-        this.activeProcesses.add(processing)
-        void processing.finally(() => this.activeProcesses.delete(processing))
-      } catch (err) {
-        log.error('error claiming session', {
-          error: err instanceof Error ? err.message : String(err),
+  private async process(lease: AttemptLease): Promise<void> {
+    const controller = new AbortController()
+    const renew = new AbortController()
+    let valid = true
+    const heartbeat = this.renew(lease, renew.signal, () => {
+      valid = false
+      controller.abort()
+    })
+    try {
+      await runWithAttempt(
+        lease,
+        () => valid,
+        () => runSession(lease.sessionId, controller),
+      )
+    } catch {
+      log.error('session attempt failed', {
+        sessionId: lease.sessionId,
+        attemptId: lease.attemptId,
+      })
+    } finally {
+      renew.abort()
+      await heartbeat
+      const settled =
+        valid &&
+        (await endSessionAttempt(lease).then(
+          () => true,
+          () => false,
+        ))
+      if (!settled) {
+        log.error('session attempt requires reconciliation', {
+          sessionId: lease.sessionId,
+          attemptId: lease.attemptId,
         })
       }
     }
-
-    clearInterval(reclaimInterval)
-    stopSandboxCleanup()
   }
 
-  private async process(sessionId: string, stopWatermark: number): Promise<void> {
-    try {
-      await runSession(sessionId, stopWatermark)
-    } catch (err) {
-      log.error('error processing session', {
-        sessionId,
-        error: err instanceof Error ? err.message : String(err),
-      })
-    } finally {
-      this.activeSessions.delete(sessionId)
+  private async renew(lease: AttemptLease, signal: AbortSignal, onFailure: () => void) {
+    while (!signal.aborted) {
+      try {
+        await setTimeout(RENEW_INTERVAL_MS, undefined, { signal })
+        await renewSessionAttempt(lease, LEASE_MS)
+      } catch {
+        if (!signal.aborted) onFailure()
+        break
+      }
     }
   }
 
@@ -107,6 +121,7 @@ export class Consumer {
 
   async close(): Promise<void> {
     this.stop()
+    await this.consumeLoop?.catch(() => {})
     await Promise.all(this.activeProcesses)
   }
 }

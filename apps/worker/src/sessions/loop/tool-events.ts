@@ -1,4 +1,4 @@
-import { prisma } from '@repo/db'
+import { writeAttempt } from '../../runtime/attempt.ts'
 import type { SandboxHandle } from '@repo/sandbox'
 import { truncateToolOutput } from '@repo/agent-core'
 import type { LoopStepEvent, LoopToolOutputEvent, LoopToolResultEvent } from '@repo/agent-core'
@@ -13,14 +13,16 @@ export async function recordLoopStep(
   stepNumberOffset: number,
   event: LoopStepEvent,
 ): Promise<void> {
-  await prisma.sessionStep.create({
-    data: {
-      sessionId,
-      stepNumber: stepNumberOffset + event.stepNumber,
-      type: event.toolCalls ? 'TOOL_CALL' : 'THOUGHT',
-      content: toJsonValue(sessionId, event),
-    },
-  })
+  await writeAttempt(sessionId, (tx) =>
+    tx.sessionStep.create({
+      data: {
+        sessionId,
+        stepNumber: stepNumberOffset + event.stepNumber,
+        type: event.toolCalls ? 'TOOL_CALL' : 'THOUGHT',
+        content: toJsonValue(sessionId, event),
+      },
+    }),
+  )
 
   publishEvent(sessionId, {
     type: 'step',
@@ -55,27 +57,31 @@ export async function recordToolResult(
     ...event,
     output: truncateToolOutput(event.output ?? '', STORED_TOOL_OUTPUT_CHARS),
   }
-  await prisma.sessionStep.create({
-    data: {
-      sessionId,
-      stepNumber: stepNumberOffset + event.stepNumber,
-      type: 'TOOL_RESULT',
-      content: toJsonValue(sessionId, storedResult),
-    },
-  })
+  await writeAttempt(sessionId, (tx) =>
+    tx.sessionStep.create({
+      data: {
+        sessionId,
+        stepNumber: stepNumberOffset + event.stepNumber,
+        type: 'TOOL_RESULT',
+        content: toJsonValue(sessionId, storedResult),
+      },
+    }),
+  )
   await publishEvent(sessionId, { type: 'tool_result', result: storedResult })
   if (event.toolName === 'finishSession' && !event.isError) {
     const reason = typeof event.input.reason === 'string' ? event.input.reason.trim() : ''
     if (reason) {
       const closing = { stepNumber: event.stepNumber, text: reason }
-      await prisma.sessionStep.create({
-        data: {
-          sessionId,
-          stepNumber: stepNumberOffset + event.stepNumber,
-          type: 'THOUGHT',
-          content: toJsonValue(sessionId, closing),
-        },
-      })
+      await writeAttempt(sessionId, (tx) =>
+        tx.sessionStep.create({
+          data: {
+            sessionId,
+            stepNumber: stepNumberOffset + event.stepNumber,
+            type: 'THOUGHT',
+            content: toJsonValue(sessionId, closing),
+          },
+        }),
+      )
       await publishEvent(sessionId, {
         type: 'step',
         step: closing,

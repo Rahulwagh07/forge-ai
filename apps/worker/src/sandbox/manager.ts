@@ -47,19 +47,23 @@ async function destroyIdleSandboxes(): Promise<void> {
     const session = await prisma.session
       .findUnique({
         where: { id: sessionId },
-        select: { status: true },
+        select: { status: true, generation: true },
       })
       .catch(() => null)
-    if (!session || session.status === 'RUNNING') continue
+    if (!session || session.status === 'RUNNING' || session.status === 'QUEUED') continue
+    if (managedSandboxes.get(sessionId) !== managed) continue
 
     managedSandboxes.delete(sessionId)
-    await managed.sandbox.destroy().catch((error) => {
+    try {
+      await managed.sandbox.destroy()
+    } catch (error) {
       log.error('failed to reap idle sandbox', {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
       })
-    })
-    await markSessionPaused(sessionId).catch((error) =>
+      continue
+    }
+    await markSessionPaused(sessionId, session.generation, managed.sandbox.id).catch((error) =>
       log.warn('failed to mark session paused after reap', {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
@@ -81,11 +85,11 @@ async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Pr
       const session = await prisma.session
         .findUnique({
           where: { id: orphan.sessionId },
-          select: { status: true, lastActiveAt: true },
+          select: { status: true, lastActiveAt: true, generation: true },
         })
         .catch(() => null)
       if (!session) continue
-      if (session.status === 'RUNNING') continue
+      if (session.status === 'RUNNING' || session.status === 'QUEUED') continue
       if (
         session.status === 'AWAITING_INPUT' &&
         now - session.lastActiveAt.getTime() < idleTimeoutMs
@@ -93,7 +97,7 @@ async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Pr
         continue
 
       await sandboxProvider.destroySandbox(orphan.id)
-      await markSessionPaused(orphan.sessionId).catch((error) =>
+      await markSessionPaused(orphan.sessionId, session.generation, orphan.id).catch((error) =>
         log.warn('failed to mark orphan session paused', {
           sessionId: orphan.sessionId,
           error: error instanceof Error ? error.message : String(error),
@@ -108,10 +112,20 @@ async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Pr
   }
 }
 
-async function markSessionPaused(sessionId: string): Promise<void> {
+async function markSessionPaused(
+  sessionId: string,
+  generation: number,
+  sandboxId: string,
+): Promise<void> {
   await prisma.session.updateMany({
-    where: { id: sessionId, status: 'AWAITING_INPUT' },
-    data: { status: 'PAUSED', lastActiveAt: new Date() },
+    where: {
+      id: sessionId,
+      generation,
+      sandboxId,
+      status: 'AWAITING_INPUT',
+      attempts: { none: { status: { not: 'ENDED' } } },
+    },
+    data: { status: 'PAUSED', sandboxId: null, lastActiveAt: new Date() },
   })
 }
 

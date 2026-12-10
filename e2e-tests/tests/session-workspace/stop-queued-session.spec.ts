@@ -30,3 +30,38 @@ test('stopping a queued session from the composer ends the run and keeps the tra
     await expect(page).toHaveURL(SESSION_URL_PATTERN)
   })
 })
+
+test('stopping a running session cancels its pending response and persists the pause', async ({
+  page,
+  runId,
+  worker,
+  modelFixtures,
+}) => {
+  const prompt = `${PROMPT_PREFIX} ${runId} wait for a model response, then read the readme`
+  const transcript = page.getByRole('main')
+  const model = await modelFixtures([
+    {
+      text: 'I am reading the repository.',
+      responseDelayMs: 60_000,
+      tool: { name: 'readFile', input: { path: '/workspace/repo/README.md' } },
+    },
+  ])
+
+  await test.step('start a real worker attempt and wait for model inference to begin', async () => {
+    await createSessionViaHome(page, { prompt, mode: 'ASK' })
+    await worker.start(model.url)
+    await expect.poll(() => model.requests, { timeout: 30_000 }).toBe(1)
+  })
+
+  await test.step('stop the attempt through the composer while inference is pending', async () => {
+    await transcript.getByRole('button', { name: 'Stop', exact: true }).click()
+    await expectForgeWaiting(page, 'ASK')
+  })
+
+  await test.step('reload and verify the pause was persisted without showing the cancelled response', async () => {
+    await page.reload()
+    await expectForgeWaiting(page, 'ASK')
+    await expect(transcript.getByText(prompt)).toBeVisible()
+    await expect(transcript.getByText('I am reading the repository.')).toHaveCount(0)
+  })
+})

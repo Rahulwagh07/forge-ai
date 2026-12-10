@@ -1,7 +1,9 @@
 import { createServer } from 'node:http'
+import { setTimeout } from 'node:timers/promises'
 
 interface ModelStep {
   text: string
+  responseDelayMs?: number
   tool: { name: string; input: Record<string, string> }
 }
 
@@ -40,6 +42,11 @@ export async function startModelFixture(steps: ModelStep[]) {
       }
 
       nextStep += 1
+      if (step.responseDelayMs) {
+        const pending = new AbortController()
+        response.once('close', () => pending.abort())
+        await setTimeout(step.responseDelayMs, undefined, { signal: pending.signal })
+      }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' })
       const sendDelta = (delta: object, finishReason: string | null = null) => {
         response.write(
@@ -64,6 +71,7 @@ export async function startModelFixture(steps: ModelStep[]) {
       sendDelta({}, 'tool_calls')
       response.end('data: [DONE]\n\n')
     } catch {
+      if (response.destroyed) return
       if (!response.headersSent) response.writeHead(400)
       response.end()
     }

@@ -1,4 +1,5 @@
 import { prisma } from '@repo/db'
+import { writeAttempt } from '../../runtime/attempt.ts'
 import type { SessionStep } from '@repo/db'
 import { publishEvent } from '../../runtime/events.ts'
 import { log } from '../../runtime/log.ts'
@@ -45,10 +46,12 @@ async function claimPendingSteering(sessionId: string): Promise<SessionStep[]> {
   })
   const claimedSteering: SessionStep[] = []
   for (const step of pendingSteering) {
-    const claim = await prisma.sessionStep.updateMany({
-      where: { id: step.id, consumedAt: null },
-      data: { consumedAt: new Date() },
-    })
+    const claim = await writeAttempt(sessionId, (tx) =>
+      tx.sessionStep.updateMany({
+        where: { id: step.id, consumedAt: null },
+        data: { consumedAt: new Date() },
+      }),
+    )
     if (claim.count > 0) claimedSteering.push(step)
   }
   return claimedSteering

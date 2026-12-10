@@ -195,9 +195,11 @@ export function WorkspaceLayout({
   }
 
   async function handleStop() {
-    setStatus('AWAITING_INPUT')
-    setIsThinking(false)
-    await stopSession(sessionId).catch(() => {})
+    const result = await stopSession(sessionId).catch(() => null)
+    if (result?.status === 'AWAITING_INPUT') {
+      setStatus('AWAITING_INPUT')
+      setIsThinking(false)
+    }
   }
 
   async function handleWake() {

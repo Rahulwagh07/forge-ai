@@ -1,4 +1,5 @@
 import { prisma } from '@repo/db'
+import { writeAttempt } from '../runtime/attempt.ts'
 import { env } from '../env.ts'
 import {
   COMPACTION_PROMPT,
@@ -157,14 +158,16 @@ async function persistCheckpoint(args: {
     modifiedFiles: mergedFileOps.modifiedFiles,
     summaryUsage: args.summaryUsage,
   }
-  await prisma.sessionStep.create({
-    data: {
-      sessionId: args.sessionId,
-      stepNumber: args.absoluteStepNumber,
-      type: 'CHECKPOINT',
-      content: toJsonValue(args.sessionId, checkpointData),
-    },
-  })
+  await writeAttempt(args.sessionId, (tx) =>
+    tx.sessionStep.create({
+      data: {
+        sessionId: args.sessionId,
+        stepNumber: args.absoluteStepNumber,
+        type: 'CHECKPOINT',
+        content: toJsonValue(args.sessionId, checkpointData),
+      },
+    }),
+  )
   log.info('compaction checkpoint', {
     sessionId: args.sessionId,
     stepNumber: args.absoluteStepNumber,

@@ -1,4 +1,4 @@
-import { prisma } from '@repo/db'
+import { isAttemptStopped } from '../runtime/attempt.ts'
 import type { SandboxHandle } from '@repo/sandbox'
 import { touchSandbox, type ManagedSandbox } from '../sandbox/manager.ts'
 import { publishEvent } from '../runtime/events.ts'
@@ -7,38 +7,27 @@ import { finalizeStoppedSession, pushAndNotify } from './finalize.ts'
 
 const STOP_POLL_INTERVAL_MS = 1_000
 
-// only stop newer than the claim watermark are honored, so a stop that raced the end of a
-// previous run can not kill the next one
-export function startStopPolling(
-  sessionId: string,
-  controller: AbortController,
-  minStepNumber: number,
-): () => void {
-  const timer = setInterval(() => {
-    void (async () => {
-      try {
-        const stop = await prisma.sessionStep.findFirst({
-          where: { sessionId, type: 'STOP', consumedAt: null, stepNumber: { gt: minStepNumber } },
-          orderBy: [{ stepNumber: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
-        })
-        if (!stop) return
-        const claim = await prisma.sessionStep.updateMany({
-          where: { id: stop.id, consumedAt: null },
-          data: { consumedAt: new Date() },
-        })
-        if (claim.count > 0) controller.abort()
-      } catch (error) {
-        log.warn('stop poll failed', {
-          sessionId,
-          error: error instanceof Error ? error.message : String(error),
-        })
+export function startStopPolling(sessionId: string, controller: AbortController): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let stopped = false
+  async function poll() {
+    try {
+      if (await isAttemptStopped(sessionId)) controller.abort()
+    } catch {
+      controller.abort()
+    } finally {
+      if (!stopped && !controller.signal.aborted) {
+        timer = setTimeout(() => void poll(), STOP_POLL_INTERVAL_MS)
+        timer.unref()
       }
-    })()
-  }, STOP_POLL_INTERVAL_MS)
-  timer.unref?.()
-  return () => clearInterval(timer)
+    }
+  }
+  void poll()
+  return () => {
+    stopped = true
+    if (timer) clearTimeout(timer)
+  }
 }
-
 // save whatever the agent already did, keep the sandbox, and pause.
 export async function finalizeStopped(opts: {
   sessionId: string

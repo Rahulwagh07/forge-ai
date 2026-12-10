@@ -1,4 +1,5 @@
 import { prisma } from '@repo/db'
+import { writeAttempt } from '../../runtime/attempt.ts'
 import type { SessionStep } from '@repo/db'
 import { SYSTEM_PROMPT, truncateToolOutput } from '@repo/agent-core'
 import type { AgentMessage, ToolCall } from '@repo/agent-core'
@@ -42,17 +43,12 @@ export async function claimReplayedSteering(
     .filter((step) => step.type === 'STEERING' && !step.consumedAt)
     .map((step) => step.id)
   if (replayedSteeringIds.length === 0) return
-  await prisma.sessionStep
-    .updateMany({
+  await writeAttempt(sessionId, (tx) =>
+    tx.sessionStep.updateMany({
       where: { id: { in: replayedSteeringIds }, consumedAt: null },
       data: { consumedAt: new Date() },
-    })
-    .catch((error) =>
-      log.warn('failed to claim replayed steering', {
-        sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    )
+    }),
+  )
 }
 
 export function buildInitialMessages(

@@ -4,6 +4,7 @@ import { ASK_SYSTEM_PROMPT, OpenCodeProvider, runAgentLoop } from '@repo/agent-c
 import type { AgentMessage, LLMProvider, RunLoopOptions } from '@repo/agent-core'
 import { env } from '../../env.ts'
 import { publishEvent } from '../../runtime/events.ts'
+import { assertActiveAttempt } from '../../runtime/attempt.ts'
 import { log } from '../../runtime/log.ts'
 import {
   loadCompactionSettings,
@@ -119,6 +120,7 @@ function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
     maxWallClockMs: env.SESSION_WALL_CLOCK_MS,
     maxInputTokens: env.SESSION_TOKEN_BUDGET_INPUT_TOKENS,
     signal: setup.signal,
+    transformContext: () => assertActiveAttempt(sessionId),
     onContext: ({ stepNumber }) => {
       setup.loopState.latestStepNumber = stepNumber
     },

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { prisma } from '@repo/db'
+import { appendSessionEvent, prisma } from '@repo/db'
 import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseBody } from '@/lib/validation'
@@ -36,6 +36,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           content: { message },
         },
       })
+      await appendSessionEvent(tx, sessionId, null, 'steering_received', {})
       if (session.status !== 'RUNNING') {
         await tx.session.update({
           where: { id: sessionId },
