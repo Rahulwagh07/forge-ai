@@ -81,6 +81,7 @@ export interface RunLoopOptions {
   onToolResult?: (event: LoopToolResultEvent) => void | Promise<void>
   getSteeringMessages?: () => string[] | Promise<string[]>
   initialMessages?: AgentMessage[]
+  transcriptStepOffset?: number
   onContext?: (snapshot: LoopContextSnapshot) => void
   compaction?: CompactionOptions
   signal?: AbortSignal

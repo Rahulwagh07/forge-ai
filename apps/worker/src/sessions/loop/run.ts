@@ -116,6 +116,7 @@ function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
     systemPrompt: setup.systemPrompt,
     readOnly: setup.askMode,
     initialMessages: setup.initialMessages,
+    transcriptStepOffset: stepNumberOffset,
     maxSteps: env.SESSION_MAX_STEPS,
     maxWallClockMs: env.SESSION_WALL_CLOCK_MS,
     maxInputTokens: env.SESSION_TOKEN_BUDGET_INPUT_TOKENS,

@@ -282,6 +282,7 @@ export async function runAgentLoop(opts: RunLoopOptions): Promise<LoopResult> {
       role: 'assistant',
       content: response.text ?? '',
       toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+      transcriptStep: (opts.transcriptStepOffset ?? 0) + stepNumber,
     })
 
     if (response.stopReason !== 'tool_use' || response.toolCalls.length === 0) {

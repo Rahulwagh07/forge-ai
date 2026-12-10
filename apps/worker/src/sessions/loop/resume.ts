@@ -75,6 +75,7 @@ export function buildInitialMessages(
       if (!step.consumedAt && !isCompactSteering(step.content)) {
         messages.push({
           role: 'user',
+          transcriptStep: step.stepNumber,
           content:
             typeof content.message === 'string' ? content.message : JSON.stringify(step.content),
         })
@@ -82,12 +83,14 @@ export function buildInitialMessages(
     } else if (step.type === 'THOUGHT') {
       messages.push({
         role: 'assistant',
+        transcriptStep: step.stepNumber,
         content: typeof content.text === 'string' ? content.text : '',
       })
     } else if (step.type === 'TOOL_CALL') {
       if (Array.isArray(content.toolCalls))
         messages.push({
           role: 'assistant',
+          transcriptStep: step.stepNumber,
           content: typeof content.text === 'string' ? content.text : '',
           toolCalls: content.toolCalls as ToolCall[],
         })
@@ -100,6 +103,7 @@ export function buildInitialMessages(
             : ''
       messages.push({
         role: 'tool_result',
+        transcriptStep: step.stepNumber,
         toolCallId: typeof content.toolCallId === 'string' ? content.toolCallId : 'unknown',
         content: truncateToolOutput(rawOutput, RESUME_TOOL_OUTPUT_CHARS),
         isError: Boolean(content.isError),

@@ -11,8 +11,7 @@ export function isCompactSteering(content: unknown): boolean {
 }
 
 export async function claimCompactRequests(sessionId: string): Promise<number> {
-  const claimedSteering = await claimPendingSteering(sessionId)
-  return claimedSteering.filter((step) => isCompactSteering(step.content)).length
+  return (await claimPendingSteering(sessionId, (step) => isCompactSteering(step.content))).length
 }
 
 export async function drainSteeringMessages(
@@ -39,20 +38,24 @@ export async function drainSteeringMessages(
   return deliveredMessages
 }
 
-async function claimPendingSteering(sessionId: string): Promise<SessionStep[]> {
+async function claimPendingSteering(
+  sessionId: string,
+  select: (step: SessionStep) => boolean = () => true,
+): Promise<SessionStep[]> {
   const pendingSteering = await prisma.sessionStep.findMany({
     where: { sessionId, type: 'STEERING', consumedAt: null },
     orderBy: [{ stepNumber: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }],
   })
-  const claimedSteering: SessionStep[] = []
-  for (const step of pendingSteering) {
-    const claim = await writeAttempt(sessionId, (tx) =>
-      tx.sessionStep.updateMany({
-        where: { id: step.id, consumedAt: null },
-        data: { consumedAt: new Date() },
-      }),
-    )
-    if (claim.count > 0) claimedSteering.push(step)
-  }
-  return claimedSteering
+  const selected = pendingSteering.filter(select)
+  if (!selected.length) return []
+
+  const updated = await writeAttempt(sessionId, (tx) =>
+    tx.sessionStep.updateManyAndReturn({
+      where: { sessionId, id: { in: selected.map((step) => step.id) }, consumedAt: null },
+      data: { consumedAt: new Date() },
+      select: { id: true },
+    }),
+  )
+  const committed = new Set(updated.map(({ id }) => id))
+  return selected.filter(({ id }) => committed.has(id))
 }
