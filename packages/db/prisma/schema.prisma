@@ -77,20 +77,48 @@ model GithubInstallation {
   userId         String
   user           User     @relation(fields: [userId], references: [id])
   createdAt      DateTime @default(now())
+  revokedAt      DateTime?
+  revision       Int      @default(0)
 
   repos          Repo[]
 }
 
 model Repo {
   id             String             @id @default(cuid())
-  githubRepoId   BigInt             @unique
+  githubRepoId   BigInt
   fullName       String
   defaultBranch  String
   installationId String
   installation   GithubInstallation @relation(fields: [installationId], references: [id])
   updatedAt      DateTime           @updatedAt
+  removedAt      DateTime?
 
   sessions       Session[]
+
+  @@unique([installationId, githubRepoId])
+}
+
+model GithubWebhookDelivery {
+  id         String   @id
+  receivedAt DateTime @default(now())
+}
+
+model GithubLinkState {
+  digest         String   @id
+  userId         String
+  installationId String?
+  expiresAt      DateTime
+
+  @@index([expiresAt])
+}
+
+model WebRateLimit {
+  userId      String
+  scope       String
+  windowStart BigInt
+  count       Int
+
+  @@id([userId, scope])
 }
 
 model Session {

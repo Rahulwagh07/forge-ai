@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { appendSessionEvent, Prisma, prisma } from '@repo/db'
-import { ownedSessionScope, requireUser } from '@/lib/auth-guards'
+import { ownedRepoScope, ownedSessionScope, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseBody, parseQuery } from '@/lib/validation'
 import { createSessionSchema, sessionListQuerySchema } from '@/lib/schemas/sessions'
@@ -49,7 +49,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const user = await requireUser()
+  const user = await requireUser('session-write')
   if ('error' in user) return user.error
   const userId = user.data.userId
   const enqueueKey = request.headers.get('idempotency-key')
@@ -68,7 +68,7 @@ export async function POST(request: NextRequest) {
       : null
 
     const repo = await prisma.repo.findFirst({
-      where: { id: repoId, installation: { userId } },
+      where: { id: repoId, ...ownedRepoScope(userId) },
       select: { id: true },
     })
 

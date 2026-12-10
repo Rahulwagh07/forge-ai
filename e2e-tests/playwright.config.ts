@@ -1,7 +1,6 @@
 import { defineConfig, devices } from '@playwright/test'
-import { STORAGE_STATE_PATH } from './helpers/env.ts'
+import { BASE_URL, STORAGE_STATE_PATH } from './helpers/env.ts'
 
-const BASE_URL = 'http://localhost:3000'
 const TEST_TIMEOUT_MS = 240_000
 const EXPECT_TIMEOUT_MS = 15_000
 const WEBSERVER_TIMEOUT_MS = 120_000

@@ -8,7 +8,7 @@ import { steerMessageSchema } from '@/lib/schemas/session-messages'
 export async function POST(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const { id: sessionId } = await params
 
-  const user = await requireUser()
+  const user = await requireUser('session-write')
   if ('error' in user) return user.error
 
   try {

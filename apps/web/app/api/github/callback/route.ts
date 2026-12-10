@@ -1,96 +1,77 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { getSession } from '@/auth'
-import { prisma } from '@repo/db'
-import { appOctokit, loadAppConfigFromEnv } from '@repo/github'
+import { prisma, Prisma } from '@repo/db'
+import { z } from 'zod'
 import { env } from '@/env'
-import { log } from '@/lib/log'
+import { requireUser } from '@/lib/auth-guards'
+import {
+  githubCallbackUrl,
+  githubLinkDigest,
+  githubLinkStateSchema,
+  verifyGithubInstallation,
+} from '@/lib/github-link'
+import { syncUserGithubInstallations } from '@/lib/github-sync'
 import { parseQuery } from '@/lib/validation'
-import { installationIdQuerySchema } from '@/lib/schemas/github-callback'
 
-interface InstallationRepository {
-  id: number
-  full_name: string
-  default_branch: string
-}
+const callbackSchema = z.object({
+  state: githubLinkStateSchema,
+  installation_id: z
+    .string()
+    .regex(/^[1-9]\d{0,14}$/)
+    .optional(),
+  code: z.string().min(1).max(256).optional(),
+})
 
-export async function GET(req: NextRequest) {
-  const session = await getSession()
-  if (!session?.user || !session.userId) return NextResponse.redirect(new URL('/', req.url))
-
-  const userId = session.userId
-
-  const parsed = parseQuery(req.nextUrl, installationIdQuerySchema)
+export async function GET(request: NextRequest) {
+  const user = await requireUser('github-link')
+  if ('error' in user) return user.error
+  const parsed = parseQuery(request.nextUrl, callbackSchema)
   if ('error' in parsed) return parsed.error
-  const installationId = parsed.data.installation_id
+  const { state, installation_id: installationId, code } = parsed.data
+  const userId = user.data.userId
+  const where = { digest: githubLinkDigest(state), userId, expiresAt: { gt: new Date() } }
+
+  if (!code && installationId && env.GITHUB_APP_CLIENT_ID) {
+    const bound = await prisma.githubLinkState.updateMany({
+      where: { ...where, installationId: null },
+      data: { installationId },
+    })
+    if (bound.count !== 1) return invalidLink()
+    const authorize = new URL('https://github.com/login/oauth/authorize')
+    authorize.searchParams.set('client_id', env.GITHUB_APP_CLIENT_ID)
+    authorize.searchParams.set('redirect_uri', githubCallbackUrl().href)
+    authorize.searchParams.set('state', state)
+    return NextResponse.redirect(authorize)
+  }
+
+  if (!code) return invalidLink()
+  const [attempt] = await prisma.$queryRaw<{ installationId: string }[]>`
+    DELETE FROM "GithubLinkState"
+    WHERE "digest" = ${where.digest} AND "userId" = ${userId}
+      AND "expiresAt" > timezone('UTC', clock_timestamp())
+      AND "installationId" IS NOT NULL
+      AND (${installationId ?? null}::text IS NULL OR "installationId" = ${installationId ?? null})
+    RETURNING "installationId"
+  `
+  if (!attempt?.installationId) return invalidLink()
 
   try {
-    let repos: InstallationRepository[] = []
-    let accountLogin = `installation-${installationId}`
-    let accountType = 'User'
-
-    if (env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY) {
-      const config = loadAppConfigFromEnv()
-      const octokit = appOctokit(config, Number(installationId))
-
-      try {
-        const installationResponse = await octokit.rest.apps.getInstallation({
-          installation_id: Number(installationId),
-        })
-        const account = installationResponse.data.account as {
-          login?: string
-          type?: string
-        }
-        accountLogin = account.login ?? accountLogin
-        accountType = account.type ?? accountType
-      } catch (error) {
-        log.warn('failed to fetch installation account', {
-          error: error instanceof Error ? error.message : String(error),
-        })
-      }
-
-      try {
-        const repositoriesResponse = await octokit.request('GET /installation/repositories', {})
-        repos = repositoriesResponse.data.repositories as InstallationRepository[]
-      } catch (error) {
-        log.warn('failed to fetch installation repos', {
-          error: error instanceof Error ? error.message : String(error),
-        })
-      }
-    }
-
-    const installation = await prisma.githubInstallation.upsert({
-      where: { installationId: String(installationId) },
-      update: { accountLogin, accountType, userId },
-      create: {
-        installationId: String(installationId),
-        accountLogin,
-        accountType,
-        userId,
-      },
+    const verified = await verifyGithubInstallation(code, Number(attempt.installationId))
+    if (!verified) return invalidLink()
+    await prisma.githubInstallation.upsert({
+      where: { installationId: attempt.installationId, userId },
+      update: { ...verified, revokedAt: null, revision: { increment: 1 } },
+      create: { installationId: attempt.installationId, userId, ...verified },
     })
-
-    for (const repo of repos) {
-      await prisma.repo.upsert({
-        where: { githubRepoId: BigInt(repo.id) },
-        update: {
-          fullName: repo.full_name,
-          defaultBranch: repo.default_branch,
-          installationId: installation.id,
-        },
-        create: {
-          githubRepoId: BigInt(repo.id),
-          fullName: repo.full_name,
-          defaultBranch: repo.default_branch,
-          installationId: installation.id,
-        },
-      })
+    await syncUserGithubInstallations(userId)
+    return NextResponse.redirect(new URL('/', env.NEXTAUTH_URL))
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      return invalidLink()
     }
-
-    return NextResponse.redirect(new URL('/', req.url))
-  } catch (err) {
-    log.error('github callback failed', {
-      error: err instanceof Error ? err.message : String(err),
-    })
-    return NextResponse.json({ error: 'Failed to store installation' }, { status: 500 })
+    return NextResponse.json({ error: 'GitHub verification failed' }, { status: 502 })
   }
+}
+
+function invalidLink() {
+  return NextResponse.json({ error: 'Invalid or unauthorized GitHub link' }, { status: 403 })
 }

@@ -14,7 +14,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const parsed = parseParams({ id: sessionId }, idParamSchema)
   if ('error' in parsed) return parsed.error
 
-  const user = await requireUser()
+  const user = await requireUser('session-stream')
   if ('error' in user) return user.error
 
   const owned = await requireOwnedSession(sessionId, user.data.userId, {

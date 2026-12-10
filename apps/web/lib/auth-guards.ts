@@ -6,14 +6,46 @@ import { getSession } from '@/auth'
 
 type GuardResult<T> = { data: T } | { error: NextResponse }
 
-export async function requireUser(): Promise<GuardResult<{ userId: string }>> {
+const REQUEST_LIMITS = { 'session-write': 60, 'github-link': 10, 'session-stream': 60 } as const
+type RequestScope = keyof typeof REQUEST_LIMITS
+
+export async function requireUser(scope?: RequestScope): Promise<GuardResult<{ userId: string }>> {
   const authSession = await getSession()
   if (!authSession?.user || !authSession.userId) {
     return {
       error: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }),
     }
   }
-  return { data: { userId: authSession.userId } }
+  const userId = authSession.userId
+  if (scope) {
+    const [allowed] = await prisma.$queryRaw<{ count: number }[]>`
+      WITH bucket AS (SELECT floor(extract(epoch FROM statement_timestamp()) / 60)::bigint AS minute)
+      INSERT INTO "WebRateLimit" ("userId", "scope", "windowStart", "count")
+      SELECT ${userId}, ${scope}, minute, 1 FROM bucket
+      ON CONFLICT ("userId", "scope") DO UPDATE
+      SET "windowStart" = EXCLUDED."windowStart",
+          "count" = CASE
+            WHEN "WebRateLimit"."windowStart" < EXCLUDED."windowStart" THEN 1
+            ELSE "WebRateLimit"."count" + 1
+          END
+      WHERE "WebRateLimit"."windowStart" < EXCLUDED."windowStart"
+         OR ("WebRateLimit"."windowStart" = EXCLUDED."windowStart"
+             AND "WebRateLimit"."count" < ${REQUEST_LIMITS[scope]})
+      RETURNING "count"
+    `
+    if (!allowed) {
+      return {
+        error: NextResponse.json(
+          { error: 'Too many requests' },
+          {
+            status: 429,
+            headers: { 'Retry-After': '60' },
+          },
+        ),
+      }
+    }
+  }
+  return { data: { userId } }
 }
 
 export async function requireOwnedSession<T extends Prisma.SessionSelect>(
@@ -30,7 +62,11 @@ export async function requireOwnedSession<T extends Prisma.SessionSelect>(
 }
 
 export function ownedSessionScope(userId: string): Prisma.SessionWhereInput {
-  return { userId, repo: { installation: { userId } } }
+  return { userId, repo: ownedRepoScope(userId) }
+}
+
+export function ownedRepoScope(userId: string): Prisma.RepoWhereInput {
+  return { removedAt: null, installation: { userId, revokedAt: null } }
 }
 
 export async function lockOwnedSession(
@@ -43,6 +79,7 @@ export async function lockOwnedSession(
     JOIN "Repo" r ON r."id" = s."repoId"
     JOIN "GithubInstallation" i ON i."id" = r."installationId"
     WHERE s."id" = ${sessionId} AND s."userId" = ${userId} AND i."userId" = ${userId}
+      AND r."removedAt" IS NULL AND i."revokedAt" IS NULL
     FOR UPDATE OF s
   `
   return session

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@repo/db'
 import { appOctokit, loadAppConfigFromEnv } from '@repo/github'
-import { requireUser } from '@/lib/auth-guards'
+import { ownedRepoScope, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
@@ -17,7 +17,7 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   const userId = user.data.userId
 
   const repo = await prisma.repo.findFirst({
-    where: { id: repoId, installation: { userId } },
+    where: { id: repoId, ...ownedRepoScope(userId) },
     include: { installation: true },
   })
   if (!repo) {

@@ -10,7 +10,7 @@ const FROM_STATUSES: Record<string, SessionStatus[]> = {
 }
 
 export async function POST(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const user = await requireUser()
+  const user = await requireUser('session-write')
   if ('error' in user) return user.error
 
   const { id: sessionId } = await params

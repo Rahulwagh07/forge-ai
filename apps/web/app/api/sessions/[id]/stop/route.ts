@@ -11,7 +11,7 @@ export async function POST(_request: NextRequest, { params }: { params: Promise<
   const parsedParams = parseParams({ id: sessionId }, idParamSchema)
   if ('error' in parsedParams) return parsedParams.error
 
-  const user = await requireUser()
+  const user = await requireUser('session-write')
   if ('error' in user) return user.error
 
   try {
