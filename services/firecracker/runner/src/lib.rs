@@ -2,6 +2,8 @@
 
 mod api;
 mod journal;
+#[cfg(all(target_os = "linux", feature = "kvm-proof"))]
+pub mod kvm_proof;
 mod registration;
 mod runner;
 

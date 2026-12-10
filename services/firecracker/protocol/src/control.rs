@@ -8,14 +8,14 @@ use crate::lifecycle::State;
 pub const VERSION: u16 = 1;
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerBoot {
     pub runner_id: Uuid,
     pub boot_id: Uuid,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttemptBinding {
     pub host: RunnerBoot,
