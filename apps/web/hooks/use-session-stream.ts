@@ -35,6 +35,12 @@ export function useSessionStream(
   useEffect(() => {
     const es = new EventSource(sessionStreamUrl(sessionId))
     let stream: { n: number; id: string } | null = null
+    const discardPartialResponse = () => {
+      if (!stream) return
+      const partialId = stream.id
+      stream = null
+      handlers.setItems((previous) => previous.filter((item) => item.id !== partialId))
+    }
     const toToolItem = (call: ToolCallData): ChatItem => ({
       id: `sse-${handlers.genId()}-${call.id}`,
       role: 'tool' as const,
@@ -48,9 +54,11 @@ export function useSessionStream(
         const data = JSON.parse(event.data) as SessionEvent
         switch (data.type) {
           case 'init':
+            discardPartialResponse()
             return
           case 'status': {
             const nextStatus = data.status
+            if (nextStatus !== 'RUNNING') discardPartialResponse()
             handlers.setStatus(nextStatus)
             handlers.setIsThinking(nextStatus === 'RUNNING')
             // tell the sidebar so its running indicator stops
@@ -87,6 +95,7 @@ export function useSessionStream(
             handlers.setIsThinking(true)
             const n = data.stepNumber ?? 0
             if (!stream || stream.n !== n) {
+              discardPartialResponse()
               const id = `sse-${handlers.genId()}-stream-${n}`
               stream = { n, id }
               const text = data.delta
@@ -237,7 +246,10 @@ export function useSessionStream(
         // Ignore malformed events
       }
     }
-    return () => es.close()
+    return () => {
+      es.close()
+      discardPartialResponse()
+    }
     // reconnectKey lets callers reopen the stream (e.g. after a follow-up on a
     // completed session that the worker has requeued)
   }, [sessionId, reconnectKey])

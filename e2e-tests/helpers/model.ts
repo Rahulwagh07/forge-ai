@@ -3,7 +3,6 @@ import { setTimeout } from 'node:timers/promises'
 
 interface ModelStep {
   text: string
-  responseDelayMs?: number
   afterTextDelayMs?: number
   tool: { name: string; input: Record<string, string> }
 }
@@ -46,9 +45,6 @@ export async function startModelFixture(steps: ModelStep[]) {
       nextStep += 1
       const pending = new AbortController()
       response.once('close', () => pending.abort())
-      if (step.responseDelayMs) {
-        await setTimeout(step.responseDelayMs, undefined, { signal: pending.signal })
-      }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' })
       const sendDelta = (delta: object, finishReason: string | null = null) => {
         response.write(
