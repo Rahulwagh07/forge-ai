@@ -1,5 +1,5 @@
 [workspace]
-members = ["protocol", "runner", "boot-probe"]
+members = ["protocol", "runner", "boot-probe", "guest"]
 resolver = "3"
 
 [workspace.package]

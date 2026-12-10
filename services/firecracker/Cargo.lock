@@ -224,9 +224,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "forge-firecracker-guest"
+version = "0.1.0"
+dependencies = [
+ "forge-firecracker-protocol",
+ "nix",
+ "rustix",
+ "uuid",
+]
+
+[[package]]
 name = "forge-firecracker-protocol"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "uuid",

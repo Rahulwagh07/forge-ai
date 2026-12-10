@@ -7,7 +7,7 @@ mod host;
 mod ipc;
 
 pub use crate::release::Artifact;
-pub use host::{HelperConfig, Release};
+pub use host::{GuestImage, HelperConfig, Release};
 pub use ipc::JailerHost;
 
 use std::{

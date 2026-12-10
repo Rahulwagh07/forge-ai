@@ -14,9 +14,11 @@ use std::{
 };
 
 use forge_firecracker_protocol::control::{AttemptBinding, Resources, RunnerBoot};
+use forge_firecracker_protocol::guest::{Channel, Frame, MAX_OUTPUT, Outcome};
 use forge_firecracker_runner::{
     CreateIntent, Host,
-    jailer::{Artifact, HelperConfig, JailerHost, Release},
+    guest::GuestClient,
+    jailer::{Artifact, GuestImage, HelperConfig, JailerHost, Release},
 };
 use nix::{mount::umount, unistd::geteuid};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
@@ -88,6 +90,7 @@ impl Fixture {
             cgroup_parent,
             sandbox_uid_start: 60_000,
             slots: 2,
+            guest_image: GuestImage::BootProbe,
             release,
         };
         Self {
@@ -397,6 +400,165 @@ fn helper_rejects_missing_cgroup_controls_and_tampered_images() {
             .trim()
             .is_empty()
     );
+    fixture.client("destroy", &intent, 10_000, true);
+    fixture.assert_clean(intent.binding);
+}
+
+#[test]
+#[ignore = "requires a dedicated root WSL/Linux fixture with KVM and the guest agent image"]
+fn guest_agent_streams_transfers_cancels_and_shuts_down() {
+    let mut fixture = Fixture::new();
+    let rootfs =
+        PathBuf::from(env::var_os("FORGE_AGENT_ROOTFS").expect("missing agent root filesystem"));
+    let destination = fixture.root.path().join("agent-rootfs");
+    fs::copy(rootfs, &destination).unwrap();
+    let digest = hex::decode(env::var("FORGE_AGENT_ROOTFS_SHA256").unwrap()).unwrap();
+    fixture.config.release.rootfs = Artifact {
+        source: destination,
+        sha256: digest.try_into().unwrap(),
+    };
+    fixture.config.guest_image = GuestImage::Agent;
+    fixture.enable_controllers();
+    fixture.start();
+    let intent = fixture.intent();
+    fixture.client("create", &intent, 29_000, true);
+    let (root, cgroup, _) = fixture.paths(intent.binding);
+    let client = GuestClient::new(root.join("run/guest.sock"));
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let shell = |script: &str| vec!["/bin/sh".into(), "-c".into(), script.into()];
+
+    let data = (0..31_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+    client
+        .upload("input.bin".into(), &data, deadline())
+        .unwrap();
+    assert_eq!(
+        client.download("input.bin".into(), deadline()).unwrap(),
+        data
+    );
+    assert!(
+        client
+            .upload("../escape".into(), b"no", deadline())
+            .is_err()
+    );
+    assert!(client.download("/etc/passwd".into(), deadline()).is_err());
+
+    let id = Uuid::new_v4();
+    let mut command = client.execute(id, shell("printf early; sleep 1; printf later >&2; ln -s /etc/passwd link; ln input.bin hard; id -u"), 6_000, deadline()).unwrap();
+    let early = command
+        .next(Instant::now() + Duration::from_millis(700))
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(&early, Frame::Output { channel: Channel::Stdout, data } if data == b"early"),
+        "{early:?}"
+    );
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    while let Some(frame) = command.next(deadline()).unwrap() {
+        match frame {
+            Frame::Output {
+                channel: Channel::Stdout,
+                data,
+            } => stdout.extend(data),
+            Frame::Output {
+                channel: Channel::Stderr,
+                data,
+            } => stderr.extend(data),
+            Frame::Exit { code, outcome, .. } => {
+                assert_eq!(code, Some(0));
+                assert_eq!(outcome, Outcome::Exited);
+            }
+            other => panic!("unexpected command frame: {other:?}"),
+        }
+    }
+    assert_eq!(stdout, b"65534\n");
+    assert_eq!(stderr, b"later");
+    assert!(
+        client
+            .execute(id, shell("exit 1"), 2000, deadline())
+            .is_err()
+    );
+    assert!(client.download("link".into(), deadline()).is_err());
+    assert!(client.download("hard".into(), deadline()).is_err());
+    assert!(client.upload("link".into(), b"no", deadline()).is_err());
+
+    let id = Uuid::new_v4();
+    let mut command = client
+        .execute(
+            id,
+            shell("setsid /bin/sh -c 'sleep 1; printf escaped > escaped' & printf ready; wait"),
+            6000,
+            deadline(),
+        )
+        .unwrap();
+    assert!(
+        matches!(command.next(deadline()).unwrap(), Some(Frame::Output { data, .. }) if data == b"ready")
+    );
+    client.cancel(id, deadline()).unwrap();
+    assert!(matches!(
+        command.next(deadline()).unwrap(),
+        Some(Frame::Exit {
+            outcome: Outcome::Cancelled,
+            ..
+        })
+    ));
+
+    let mut command = client
+        .execute(
+            Uuid::new_v4(),
+            shell("sleep 1; test ! -e escaped"),
+            4000,
+            deadline(),
+        )
+        .unwrap();
+    assert!(matches!(
+        command.next(deadline()).unwrap(),
+        Some(Frame::Exit {
+            code: Some(0),
+            outcome: Outcome::Exited,
+            ..
+        })
+    ));
+    let mut command = client
+        .execute(Uuid::new_v4(), shell("sleep 3"), 150, deadline())
+        .unwrap();
+    assert!(matches!(
+        command.next(deadline()).unwrap(),
+        Some(Frame::Exit {
+            outcome: Outcome::TimedOut,
+            ..
+        })
+    ));
+
+    let mut command = client
+        .execute(
+            Uuid::new_v4(),
+            shell("head -c 1200000 /dev/zero"),
+            8000,
+            deadline(),
+        )
+        .unwrap();
+    let mut delivered = 0;
+    let mut truncated = false;
+    while let Some(frame) = command.next(deadline()).unwrap() {
+        match frame {
+            Frame::Output { data, .. } => delivered += data.len(),
+            Frame::Exit {
+                code: Some(0),
+                truncated: value,
+                ..
+            } => truncated = value,
+            other => panic!("unexpected output limit frame: {other:?}"),
+        }
+    }
+    assert_eq!(delivered, MAX_OUTPUT);
+    assert!(truncated);
+    client.shutdown(deadline()).unwrap();
+    wait(Duration::from_secs(4), || {
+        fs::read_to_string(cgroup.join("cgroup.events"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "populated 0")
+    });
     fixture.client("destroy", &intent, 10_000, true);
     fixture.assert_clean(intent.binding);
 }

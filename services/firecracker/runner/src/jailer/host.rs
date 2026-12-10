@@ -56,7 +56,30 @@ pub struct HelperConfig {
     pub cgroup_parent: PathBuf,
     pub sandbox_uid_start: u32,
     pub slots: u16,
+    #[serde(default)]
+    pub guest_image: GuestImage,
     pub release: Release,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestImage {
+    #[default]
+    Agent,
+    BootProbe,
+}
+
+impl GuestImage {
+    fn boot_args(self) -> &'static str {
+        match self {
+            Self::Agent => {
+                "reboot=k panic=1 pci=off quiet root=/dev/vda ro init=/forge-agent 8250.nr_uarts=0"
+            }
+            Self::BootProbe => {
+                "reboot=k panic=1 pci=off quiet root=/dev/vda ro init=/boot-probe 8250.nr_uarts=0"
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -408,7 +431,7 @@ impl Helper {
             "/boot-source",
             &json!({
                 "kernel_image_path": "/images/vmlinux",
-                "boot_args": "reboot=k panic=1 pci=off quiet root=/dev/vda ro init=/boot-probe 8250.nr_uarts=0"
+                "boot_args": self.config.guest_image.boot_args()
             }),
             deadline.local()?,
         )?;

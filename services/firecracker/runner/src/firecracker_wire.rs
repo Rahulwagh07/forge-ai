@@ -14,7 +14,6 @@ const MAX_API_HEADERS: usize = 4096;
 const MAX_API_ERROR: usize = 1024;
 const MAX_VSOCK_REPLY: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
-const GUEST_PORT: u16 = 4050;
 
 pub(crate) fn put(socket: &Path, route: &str, body: &Value, deadline: Instant) -> io::Result<()> {
     remaining(deadline)?;
@@ -57,11 +56,18 @@ pub(crate) fn put(socket: &Path, route: &str, body: &Value, deadline: Instant) -
 
 pub(crate) fn probe(socket: &Path, deadline: Instant) -> io::Result<()> {
     let deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
+    let stream = connect_guest(socket, deadline)?;
+    forge_firecracker_protocol::guest::wire::Socket::new(stream)?
+        .hello(&Uuid::new_v4().simple().to_string(), deadline)
+}
+
+pub(crate) fn connect_guest(socket: &Path, deadline: Instant) -> io::Result<UnixStream> {
     remaining(deadline)?;
     let mut stream = UnixStream::connect(socket)?;
+    let port = forge_firecracker_protocol::guest::PORT;
     write(
         &mut stream,
-        format!("CONNECT {GUEST_PORT}\n").as_bytes(),
+        format!("CONNECT {port}\n").as_bytes(),
         deadline,
     )?;
     let response = read_until(&mut stream, b"\n", MAX_VSOCK_REPLY, deadline)?;
@@ -79,20 +85,7 @@ pub(crate) fn probe(socket: &Path, deadline: Instant) -> io::Result<()> {
             "invalid Firecracker vsock response",
         ));
     }
-    let nonce = Uuid::new_v4().simple().to_string();
-    write(
-        &mut stream,
-        format!("FORGE-BOOT/1 {nonce}\n").as_bytes(),
-        deadline,
-    )?;
-    let response = read_until(&mut stream, b"\n", MAX_VSOCK_REPLY, deadline)?;
-    if response != format!("FORGE-READY/1 {nonce}\n").as_bytes() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "guest boot proof failed",
-        ));
-    }
-    Ok(())
+    Ok(stream)
 }
 
 fn read_until(

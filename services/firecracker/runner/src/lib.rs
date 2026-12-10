@@ -4,6 +4,8 @@ mod api;
 #[cfg(target_os = "linux")]
 mod firecracker_wire;
 #[cfg(target_os = "linux")]
+pub mod guest;
+#[cfg(target_os = "linux")]
 pub mod jailer;
 mod journal;
 #[cfg(all(target_os = "linux", feature = "kvm-proof"))]
