@@ -1,9 +1,8 @@
-import { writeAttempt } from '../../runtime/attempt.ts'
 import type { SandboxHandle } from '@repo/sandbox'
 import { truncateToolOutput } from '@repo/agent-core'
 import type { LoopStepEvent, LoopToolOutputEvent, LoopToolResultEvent } from '@repo/agent-core'
 import { STORED_TOOL_OUTPUT_CHARS } from '../../constants.ts'
-import { publishEvent, toJsonValue } from '../../runtime/events.ts'
+import { commitProgress, publishEvent, toJsonValue } from '../../runtime/events.ts'
 import { log } from '../../runtime/log.ts'
 import type { SessionLoopState } from './types.ts'
 import { syncDiffAfterTool } from './diff-sync.ts'
@@ -13,22 +12,17 @@ export async function recordLoopStep(
   stepNumberOffset: number,
   event: LoopStepEvent,
 ): Promise<void> {
-  await writeAttempt(sessionId, (tx) =>
+  const stepNumber = stepNumberOffset + event.stepNumber
+  await commitProgress(sessionId, { type: 'step', step: event, stepNumber }, (tx) =>
     tx.sessionStep.create({
       data: {
         sessionId,
-        stepNumber: stepNumberOffset + event.stepNumber,
+        stepNumber,
         type: event.toolCalls ? 'TOOL_CALL' : 'THOUGHT',
         content: toJsonValue(sessionId, event),
       },
     }),
   )
-
-  publishEvent(sessionId, {
-    type: 'step',
-    step: event,
-    stepNumber: stepNumberOffset + event.stepNumber,
-  }).catch((err) => log.error('failed to publish step', { error: String(err) }))
 }
 
 export function recordToolOutput(sessionId: string, event: LoopToolOutputEvent): void {
@@ -57,7 +51,7 @@ export async function recordToolResult(
     ...event,
     output: truncateToolOutput(event.output ?? '', STORED_TOOL_OUTPUT_CHARS),
   }
-  await writeAttempt(sessionId, (tx) =>
+  await commitProgress(sessionId, { type: 'tool_result', result: storedResult }, (tx) =>
     tx.sessionStep.create({
       data: {
         sessionId,
@@ -67,26 +61,21 @@ export async function recordToolResult(
       },
     }),
   )
-  await publishEvent(sessionId, { type: 'tool_result', result: storedResult })
   if (event.toolName === 'finishSession' && !event.isError) {
     const reason = typeof event.input.reason === 'string' ? event.input.reason.trim() : ''
     if (reason) {
       const closing = { stepNumber: event.stepNumber, text: reason }
-      await writeAttempt(sessionId, (tx) =>
+      const stepNumber = stepNumberOffset + event.stepNumber
+      await commitProgress(sessionId, { type: 'step', step: closing, stepNumber }, (tx) =>
         tx.sessionStep.create({
           data: {
             sessionId,
-            stepNumber: stepNumberOffset + event.stepNumber,
+            stepNumber,
             type: 'THOUGHT',
             content: toJsonValue(sessionId, closing),
           },
         }),
       )
-      await publishEvent(sessionId, {
-        type: 'step',
-        step: closing,
-        stepNumber: stepNumberOffset + event.stepNumber,
-      })
     }
   }
 

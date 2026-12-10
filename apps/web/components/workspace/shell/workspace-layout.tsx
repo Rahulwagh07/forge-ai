@@ -31,6 +31,7 @@ import type {
 export function WorkspaceLayout({
   sessionId,
   initialSteps,
+  initialCursor,
   initialStatus,
   initialPrompt,
   mode,
@@ -41,6 +42,7 @@ export function WorkspaceLayout({
 }: {
   sessionId: string
   initialSteps: StoredStep[]
+  initialCursor: string
   initialStatus: string
   initialPrompt?: string
   mode?: string
@@ -95,6 +97,7 @@ export function WorkspaceLayout({
 
   useSessionStream(
     sessionId,
+    initialCursor,
     {
       setStatus,
       setIsThinking,
@@ -184,7 +187,7 @@ export function WorkspaceLayout({
       await sendSteering(sessionId, message)
       // A follow-up on a completed session requeues it; reopen the SSE stream
       // so the resumed run's events show up live
-      if (!isAsk && (status === 'DONE' || status === 'FAILED')) {
+      if (status === 'DONE' || status === 'FAILED') {
         setStatus('QUEUED')
         setStreamReconnect((k) => k + 1)
       }

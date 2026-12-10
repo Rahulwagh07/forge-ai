@@ -65,7 +65,9 @@ export async function endSessionAttempt(lease: AttemptLease) {
         data: { status: 'FAILED', completedAt: new Date() },
       })
     }
-    await appendSessionEvent(tx, lease.sessionId, lease.generation, 'attempt_ended', {})
+    await appendSessionEvent(tx, lease.sessionId, lease.generation, 'attempt_ended', {
+      status: session.status === 'RUNNING' ? 'FAILED' : session.status,
+    })
   })
 }
 
@@ -83,14 +85,15 @@ export async function appendSessionEvent(
   kind: string,
   payload: Prisma.InputJsonValue,
 ) {
-  const { eventSequence } = await tx.session.update({
-    where: { id: sessionId },
-    data: { eventSequence: { increment: 1 } },
-    select: { eventSequence: true },
-  })
-  return tx.sessionEvent.create({
-    data: { sessionId, sequence: eventSequence, generation, kind, payload },
-  })
+  await tx.$executeRaw`
+    WITH cursor AS (
+      UPDATE "Session" SET "eventSequence" = "eventSequence" + 1
+      WHERE "id" = ${sessionId} RETURNING "id", "eventSequence"
+    )
+    INSERT INTO "SessionEvent" ("sessionId", "sequence", "generation", "kind", "payload")
+    SELECT "id", "eventSequence", ${generation}::integer, ${kind}, ${JSON.stringify(payload)}::jsonb
+    FROM cursor
+  `
 }
 
 // All attempt writers lock the parent session before touching the attempt.

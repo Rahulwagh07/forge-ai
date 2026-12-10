@@ -1,9 +1,8 @@
 import { createHash } from 'node:crypto'
 import { prisma } from '@repo/db'
-import { writeAttempt } from '../../runtime/attempt.ts'
 import type { SandboxHandle } from '@repo/sandbox'
 import { getFileContents, getSessionDiffSnapshot } from '../../sandbox/git/index.ts'
-import { publishEvent } from '../../runtime/events.ts'
+import { commitProgress } from '../../runtime/events.ts'
 
 export interface DiffRevisionEntry {
   fingerprint: string
@@ -59,7 +58,20 @@ export async function syncDiffAfterTool(
           : (contents.get(file.path)?.contentTooLarge ?? false),
     })
   }
-  await writeAttempt(sessionId, async (tx) => {
+  const progress = {
+    type: 'diff',
+    files: snapshot.files.map((file) => ({
+      path: file.path,
+      status: file.status,
+      previousPath: file.previousPath,
+      additions: file.additions,
+      deletions: file.deletions,
+      binary: file.binary,
+      contentTooLarge: revision.get(file.path)?.contentTooLarge ?? false,
+    })),
+    totals: snapshot.totals,
+  }
+  await commitProgress(sessionId, progress, async (tx) => {
     const replaced = [
       ...removed,
       ...changed.filter((file) => prior.has(file.path)).map((file) => file.path),
@@ -87,19 +99,6 @@ export async function syncDiffAfterTool(
         }),
       })
     }
-  })
-  await publishEvent(sessionId, {
-    type: 'diff',
-    files: snapshot.files.map((file) => ({
-      path: file.path,
-      status: file.status,
-      previousPath: file.previousPath,
-      additions: file.additions,
-      deletions: file.deletions,
-      binary: file.binary,
-      contentTooLarge: revision.get(file.path)?.contentTooLarge ?? false,
-    })),
-    totals: snapshot.totals,
   })
   return revision
 }

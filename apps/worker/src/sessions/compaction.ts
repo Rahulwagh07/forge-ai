@@ -1,5 +1,4 @@
 import { prisma } from '@repo/db'
-import { writeAttempt } from '../runtime/attempt.ts'
 import { env } from '../env.ts'
 import {
   COMPACTION_PROMPT,
@@ -8,7 +7,7 @@ import {
   type FileOps,
 } from '@repo/agent-core'
 import type { AgentMessage, LLMProvider, ProviderResponse } from '@repo/agent-core'
-import { publishEvent, toJsonValue } from '../runtime/events.ts'
+import { commitProgress, publishEvent, toJsonValue } from '../runtime/events.ts'
 import { log } from '../runtime/log.ts'
 
 const RESUMED_FILES_SHOWN = 20
@@ -165,15 +164,18 @@ async function persistCheckpoint(args: {
     modifiedFiles: mergedFileOps.modifiedFiles,
     summaryUsage: args.summaryUsage,
   }
-  await writeAttempt(args.sessionId, (tx) =>
-    tx.sessionStep.create({
-      data: {
-        sessionId: args.sessionId,
-        stepNumber: args.absoluteStepNumber,
-        type: 'CHECKPOINT',
-        content: toJsonValue(args.sessionId, checkpointData),
-      },
-    }),
+  await commitProgress(
+    args.sessionId,
+    { type: 'compaction', stepNumber: args.absoluteStepNumber },
+    (tx) =>
+      tx.sessionStep.create({
+        data: {
+          sessionId: args.sessionId,
+          stepNumber: args.absoluteStepNumber,
+          type: 'CHECKPOINT',
+          content: toJsonValue(args.sessionId, checkpointData),
+        },
+      }),
   )
   log.info('compaction checkpoint', {
     sessionId: args.sessionId,
@@ -223,14 +225,7 @@ export async function summarizeAndCheckpoint(
     readFiles: savedCheckpoint.readFiles,
     modifiedFiles: savedCheckpoint.modifiedFiles,
   }
-  publishEvent(sessionId, { type: 'compaction', stepNumber: request.absoluteStepNumber }).catch(
-    (error) =>
-      log.warn('failed to publish compaction', {
-        sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-  )
-  publishEvent(sessionId, {
+  await publishEvent(sessionId, {
     type: 'compaction_usage',
     stepNumber: request.absoluteStepNumber,
     summaryUsage,

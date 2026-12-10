@@ -17,7 +17,7 @@ export function runWithAttempt<T>(
   return attempts.run({ lease, isValid }, run)
 }
 
-function requireAttempt(sessionId: string) {
+export function requireAttempt(sessionId: string) {
   const attempt = attempts.getStore()
   if (!attempt || !attempt.isValid() || attempt.lease.sessionId !== sessionId) {
     throw new AttemptLeaseLostError()

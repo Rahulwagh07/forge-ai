@@ -28,7 +28,7 @@ export async function drainSteeringMessages(
     const message =
       typeof content.message === 'string' ? content.message : JSON.stringify(step.content)
     deliveredMessages.push(message)
-    publishEvent(sessionId, { type: 'steering', message }).catch((error) =>
+    await publishEvent(sessionId, { type: 'steering', message }).catch((error) =>
       log.warn('failed to publish steering', {
         sessionId,
         error: error instanceof Error ? error.message : String(error),

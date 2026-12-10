@@ -1,7 +1,7 @@
 import { assertActiveAttempt, writeAttempt } from '../runtime/attempt.ts'
 import { installationOctokit, findOrCreatePr, type RepoRef } from '@repo/github'
 import type { SandboxHandle } from '@repo/sandbox'
-import { publishEvent } from '../runtime/events.ts'
+import { commitProgress, publishEvent } from '../runtime/events.ts'
 import { runInRepo } from '../sandbox/git/index.ts'
 import { shellQuote } from '@repo/sandbox'
 import { log } from '../runtime/log.ts'
@@ -47,7 +47,7 @@ export async function finalizeStoppedSession(sessionId: string): Promise<void> {
 }
 
 export async function requeueForSteering(sessionId: string): Promise<void> {
-  await writeAttempt(sessionId, (tx) =>
+  await commitProgress(sessionId, { type: 'status', status: 'QUEUED' }, (tx) =>
     tx.session.update({
       where: { id: sessionId },
       data: { status: 'QUEUED', completedAt: null, lastActiveAt: new Date() },
@@ -72,13 +72,12 @@ export async function pushAndNotify(
       `Failed to push branch ${branchName} (exit ${result.exitCode}):\n${result.stdout}\n${result.stderr}`,
     )
   }
-  await writeAttempt(sessionId, (tx) =>
+  await commitProgress(sessionId, { type: 'branch_pushed', branch: branchName }, (tx) =>
     tx.session.update({
       where: { id: sessionId },
       data: { branchPushed: true },
     }),
   )
-  await publishEvent(sessionId, { type: 'branch_pushed', branch: branchName })
 }
 
 function isMissingBaseError(err: unknown): boolean {
@@ -145,23 +144,21 @@ export async function finishWithPr(opts: {
     return
   }
 
-  await writeAttempt(sessionId, (tx) =>
-    tx.session.updateMany({
-      where: { id: sessionId, status: 'AWAITING_INPUT' },
-      data: {
-        prUrl: pr.url,
-        completedAt: null,
-        lastActiveAt: new Date(),
-      },
-    }),
+  await commitProgress(
+    sessionId,
+    {
+      type: 'pr_created',
+      prUrl: pr.url,
+      branch: branchName,
+      title: prTitle(prompt),
+      ...changeStats,
+    },
+    (tx) =>
+      tx.session.updateMany({
+        where: { id: sessionId, status: 'AWAITING_INPUT' },
+        data: { prUrl: pr.url, completedAt: null, lastActiveAt: new Date() },
+      }),
   )
-  await publishEvent(sessionId, {
-    type: 'pr_created',
-    prUrl: pr.url,
-    branch: branchName,
-    title: prTitle(prompt),
-    ...changeStats,
-  })
   await publishEvent(sessionId, { type: 'status', status: 'AWAITING_INPUT' })
 
   log.info('session paused with PR', { sessionId, prUrl: pr.url })

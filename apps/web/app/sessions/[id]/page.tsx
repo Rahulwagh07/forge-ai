@@ -16,16 +16,20 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
   if (!userId) redirect('/')
 
   const scope = ownedSessionScope(userId)
-  const dbSession = await prisma.session.findFirst({
-    where: { id, ...scope },
-    include: {
-      repo: true,
-      steps: {
-        orderBy: [{ stepNumber: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-        take: 200,
-      },
-    },
-  })
+  const dbSession = await prisma.$transaction(
+    (tx) =>
+      tx.session.findFirst({
+        where: { id, ...scope },
+        include: {
+          diffFiles: { orderBy: { path: 'asc' } },
+          steps: {
+            orderBy: [{ stepNumber: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+            take: 200,
+          },
+        },
+      }),
+    { isolationLevel: 'RepeatableRead' },
+  )
   if (!dbSession) {
     notFound()
   }
@@ -38,11 +42,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
       createdAt: step.createdAt.toISOString(),
     }))
 
-  const diffRows = await prisma.sessionDiffFile.findMany({
-    where: { sessionId: id, session: scope },
-    orderBy: { path: 'asc' },
-  })
-  const initialDiffFiles = diffRows.map(diffFileMetaFromRow)
+  const initialDiffFiles = dbSession.diffFiles.map(diffFileMetaFromRow)
 
   let initialPrState: PrState | undefined
   if (dbSession.prUrl) {
@@ -60,6 +60,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
       <WorkspaceLayout
         sessionId={id}
         initialSteps={steps}
+        initialCursor={dbSession.eventSequence.toString()}
         initialStatus={dbSession.status}
         initialPrompt={dbSession.prompt}
         mode={dbSession.mode}

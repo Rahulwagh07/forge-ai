@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import type {
   ChatItem,
   DiffFileMeta,
@@ -29,11 +29,16 @@ interface SessionStreamHandlers {
 
 export function useSessionStream(
   sessionId: string,
+  initialCursor: string,
   handlers: SessionStreamHandlers,
   reconnectKey = 0,
 ): void {
+  const replay = useRef({ sessionId, initialCursor, cursor: initialCursor, committedStep: -1 })
   useEffect(() => {
-    const es = new EventSource(sessionStreamUrl(sessionId))
+    if (replay.current.sessionId !== sessionId || replay.current.initialCursor !== initialCursor) {
+      replay.current = { sessionId, initialCursor, cursor: initialCursor, committedStep: -1 }
+    }
+    const es = new EventSource(sessionStreamUrl(sessionId, replay.current.cursor))
     let stream: { n: number; id: string } | null = null
     const discardPartialResponse = () => {
       if (!stream) return
@@ -49,7 +54,7 @@ export function useSessionStream(
       toolName: call.name,
       toolInput: call.input,
     })
-    es.onmessage = (event) => {
+    const handleEvent = (event: MessageEvent<string>) => {
       try {
         const data = JSON.parse(event.data) as SessionEvent
         switch (data.type) {
@@ -85,15 +90,13 @@ export function useSessionStream(
                 },
               ])
             }
-            if (nextStatus === 'DONE' || nextStatus === 'FAILED') {
-              es.close()
-            }
             return
           }
           case 'step_delta': {
             if (!data.delta) return
-            handlers.setIsThinking(true)
             const n = data.stepNumber ?? 0
+            if (n <= replay.current.committedStep) return
+            handlers.setIsThinking(true)
             if (!stream || stream.n !== n) {
               discardPartialResponse()
               const id = `sse-${handlers.genId()}-stream-${n}`
@@ -126,6 +129,9 @@ export function useSessionStream(
             handlers.setIsThinking(true)
             const step = data.step
             if (!step) return
+            if (data.stepNumber !== undefined) {
+              replay.current.committedStep = Math.max(replay.current.committedStep, data.stepNumber)
+            }
             if (stream && stream.n === data.stepNumber) {
               const provisional = stream.id
               stream = null
@@ -246,11 +252,22 @@ export function useSessionStream(
         // Ignore malformed events
       }
     }
+    es.onmessage = handleEvent
+    es.addEventListener('committed', (event: MessageEvent<string>) => {
+      const cursor = event.lastEventId
+      if (!/^\d{1,19}$/.test(cursor) || BigInt(cursor) <= BigInt(replay.current.cursor)) return
+      replay.current.cursor = cursor
+      handleEvent(event)
+    })
+    es.addEventListener('resync', () => {
+      es.close()
+      window.location.reload()
+    })
     return () => {
       es.close()
       discardPartialResponse()
     }
     // reconnectKey lets callers reopen the stream (e.g. after a follow-up on a
     // completed session that the worker has requeued)
-  }, [sessionId, reconnectKey])
+  }, [sessionId, initialCursor, reconnectKey])
 }

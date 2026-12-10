@@ -36,8 +36,8 @@ async function request<T>(url: string, init?: Record<string, unknown>): Promise<
   }
 }
 
-export function sessionStreamUrl(sessionId: string): string {
-  return `${API.sessions}/${sessionId}/stream`
+export function sessionStreamUrl(sessionId: string, cursor: string): string {
+  return `${API.sessions}/${sessionId}/stream?cursor=${encodeURIComponent(cursor)}`
 }
 
 export function createSession(
