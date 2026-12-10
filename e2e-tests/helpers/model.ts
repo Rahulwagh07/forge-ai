@@ -4,11 +4,13 @@ import { setTimeout } from 'node:timers/promises'
 interface ModelStep {
   text: string
   responseDelayMs?: number
+  afterTextDelayMs?: number
   tool: { name: string; input: Record<string, string> }
 }
 
 export async function startModelFixture(steps: ModelStep[]) {
   let nextStep = 0
+  let completedRequests = 0
   const server = createServer(async (request, response) => {
     if (
       request.method !== 'POST' ||
@@ -42,9 +44,9 @@ export async function startModelFixture(steps: ModelStep[]) {
       }
 
       nextStep += 1
+      const pending = new AbortController()
+      response.once('close', () => pending.abort())
       if (step.responseDelayMs) {
-        const pending = new AbortController()
-        response.once('close', () => pending.abort())
         await setTimeout(step.responseDelayMs, undefined, { signal: pending.signal })
       }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' })
@@ -58,6 +60,9 @@ export async function startModelFixture(steps: ModelStep[]) {
         )
       }
       sendDelta({ role: 'assistant', content: step.text })
+      if (step.afterTextDelayMs) {
+        await setTimeout(step.afterTextDelayMs, undefined, { signal: pending.signal })
+      }
       sendDelta({
         tool_calls: [
           {
@@ -69,6 +74,7 @@ export async function startModelFixture(steps: ModelStep[]) {
         ],
       })
       sendDelta({}, 'tool_calls')
+      completedRequests += 1
       response.end('data: [DONE]\n\n')
     } catch {
       if (response.destroyed) return
@@ -86,6 +92,9 @@ export async function startModelFixture(steps: ModelStep[]) {
     url: `http://127.0.0.1:${address.port}/v1`,
     get requests() {
       return nextStep
+    },
+    get completedRequests() {
+      return completedRequests
     },
     close() {
       return new Promise<void>((resolve, reject) => {

@@ -18,6 +18,7 @@ test('agent mode writes the requested file, replies in the transcript, and leave
   const model = await modelFixtures([
     {
       text: 'I’ll create the requested file.',
+      afterTextDelayMs: 10_000,
       tool: { name: 'writeFile', input: { path: filePath, content: fileContent } },
     },
     {
@@ -29,6 +30,13 @@ test('agent mode writes the requested file, replies in the transcript, and leave
   await test.step('the user sends an agent-mode request from the home composer', async () => {
     await createSessionViaHome(page, { prompt, mode: 'AGENT' })
     await worker.start(model.url)
+  })
+
+  await test.step('the browser shows model text while the response is still streaming', async () => {
+    await expect(transcript.getByText('I’ll create the requested file.')).toBeVisible({
+      timeout: SESSION_TIMEOUT_MS,
+    })
+    expect(model.completedRequests).toBe(0)
   })
 
   await test.step('the agent finishes its run and waits for the user', async () => {
