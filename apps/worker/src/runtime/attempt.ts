@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   AttemptLeaseLostError,
+  Prisma,
   prisma,
   withAttemptLease,
   type AttemptLease,
-  type Prisma,
 } from '@repo/db'
 
 const attempts = new AsyncLocalStorage<{ lease: AttemptLease; isValid: () => boolean }>()
@@ -55,18 +55,31 @@ export async function requireAttemptCleanup(sessionId: string) {
   )
 }
 
-export async function isAttemptStopped(sessionId: string): Promise<boolean> {
-  const { attemptId, generation, workerId } = requireAttempt(sessionId)
-  const [attempt] = await prisma.$queryRaw<{ stopRequestedAt: Date | null }[]>`
-    SELECT a."stopRequestedAt" FROM "SessionAttempt" a
+export function readAttemptControls(workerId: string, attemptIds: string[]) {
+  return prisma.$queryRaw<{ id: string; shouldStop: boolean }[]>`
+    SELECT a."id", (a."stopRequestedAt" IS NOT NULL OR i."userId" <> s."userId"
+      OR i."revokedAt" IS NOT NULL OR r."removedAt" IS NOT NULL) AS "shouldStop"
+    FROM "SessionAttempt" a
     JOIN "Session" s ON s."id" = a."sessionId" AND s."generation" = a."generation"
     JOIN "Repo" r ON r."id" = s."repoId"
     JOIN "GithubInstallation" i ON i."id" = r."installationId"
-    WHERE a."id" = ${attemptId}::uuid AND a."sessionId" = ${sessionId}
-      AND a."generation" = ${generation} AND a."workerId" = ${workerId}
+    WHERE a."id" IN (${Prisma.join(attemptIds.map((id) => Prisma.sql`${id}::uuid`))})
+      AND a."workerId" = ${workerId}
       AND a."status" <> 'ENDED'
       AND a."leaseExpiresAt" > timezone('UTC', clock_timestamp())
-      AND i."userId" = s."userId" AND i."revokedAt" IS NULL AND r."removedAt" IS NULL
   `
-  return !attempt || attempt.stopRequestedAt !== null
+}
+
+export function renewAttemptLeases(workerId: string, attemptIds: string[], leaseMs: number) {
+  return prisma.$queryRaw<{ id: string }[]>`
+    UPDATE "SessionAttempt" a
+    SET "leaseExpiresAt" = timezone('UTC', clock_timestamp()) + ${leaseMs} * interval '1 millisecond'
+    FROM "Session" s
+    WHERE a."id" IN (${Prisma.join(attemptIds.map((id) => Prisma.sql`${id}::uuid`))})
+      AND a."workerId" = ${workerId}
+      AND a."sessionId" = s."id" AND a."generation" = s."generation"
+      AND a."status" <> 'ENDED'
+      AND a."leaseExpiresAt" > timezone('UTC', clock_timestamp())
+    RETURNING a."id"
+  `
 }

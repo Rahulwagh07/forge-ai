@@ -48,18 +48,6 @@ export async function claimSessionAttempt(workerId: string, leaseMs: number) {
   })
 }
 
-export async function renewSessionAttempt(lease: AttemptLease, leaseMs: number) {
-  return withAttemptLease(lease, async (tx) => {
-    const [attempt] = await tx.$queryRaw<{ stopRequestedAt: Date | null }[]>`
-      UPDATE "SessionAttempt"
-      SET "leaseExpiresAt" = timezone('UTC', clock_timestamp()) + ${leaseMs} * interval '1 millisecond'
-      WHERE "id" = ${lease.attemptId}::uuid
-      RETURNING "stopRequestedAt"
-    `
-    return attempt?.stopRequestedAt ?? null
-  })
-}
-
 export async function endSessionAttempt(lease: AttemptLease) {
   return withAttemptLease(lease, async (tx) => {
     const completed = await tx.sessionAttempt.updateMany({

@@ -22,7 +22,7 @@ import {
   requeueForSteering,
   finishWithPr,
 } from './finalize.ts'
-import { finalizeStopped, startStopPolling } from './stop.ts'
+import { finalizeStopped } from './stop.ts'
 
 type SessionWithRepo = Prisma.SessionGetPayload<{
   include: { repo: { include: { installation: true } } }
@@ -41,7 +41,6 @@ interface SessionResources {
 
 export async function runSession(sessionId: string, controller: AbortController): Promise<void> {
   let sandbox: SandboxHandle | undefined
-  let stopPoll: (() => void) | undefined
 
   log.info('starting session', { sessionId })
 
@@ -54,8 +53,6 @@ export async function runSession(sessionId: string, controller: AbortController)
   await publishEvent(sessionId, { type: 'status', status: 'RUNNING' })
 
   try {
-    stopPoll = startStopPolling(sessionId, controller)
-
     const resources = await prepareSession(session, sessionId, askMode, resumeMode)
     if (!resources) return
     sandbox = resources.sandbox
@@ -88,7 +85,6 @@ export async function runSession(sessionId: string, controller: AbortController)
   } catch (error) {
     await failSession(sessionId, sandbox, error)
   } finally {
-    stopPoll?.()
     clearSessionToken(sessionId)
   }
 }

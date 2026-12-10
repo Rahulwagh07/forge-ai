@@ -5,7 +5,6 @@ export {
   AttemptLeaseLostError,
   claimSessionAttempt,
   endSessionAttempt,
-  renewSessionAttempt,
   withAttemptLease,
 } from './session-attempts'
 export type { AttemptLease } from './session-attempts'
