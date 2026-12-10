@@ -151,6 +151,7 @@ pub enum ControlError {
     InsufficientCapacity,
     ImageMismatch,
     OperationConflict,
+    NotFound,
     TemporarilyUnavailable,
 }
 

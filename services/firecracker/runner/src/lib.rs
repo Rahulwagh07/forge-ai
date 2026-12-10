@@ -1,0 +1,35 @@
+#![cfg(unix)]
+
+mod api;
+mod journal;
+mod registration;
+mod runner;
+
+pub use api::{attempt_router, registration_router};
+pub use registration::{Registration, RegistrationStatus};
+pub use runner::{CreateIntent, Host, Runner, RunnerConfig};
+
+use forge_firecracker_protocol::control::ControlError;
+
+#[derive(Debug)]
+pub(crate) struct Failure(pub ControlError);
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:?}", self.0)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl From<ControlError> for Failure {
+    fn from(error: ControlError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<std::io::Error> for Failure {
+    fn from(_: std::io::Error) -> Self {
+        Self(ControlError::TemporarilyUnavailable)
+    }
+}

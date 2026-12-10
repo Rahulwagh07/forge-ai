@@ -1,0 +1,375 @@
+use std::{
+    collections::{BTreeMap, HashSet},
+    io,
+    path::Path,
+    sync::Mutex,
+    time::Instant,
+};
+
+use ed25519_dalek::VerifyingKey;
+use forge_firecracker_protocol::{
+    control::{
+        AttemptAction, AttemptBinding, AttemptOperation, AttemptPermission, AttemptRequest,
+        AttemptStatus, ControlError, Resources, RunnerBoot,
+    },
+    lifecycle::{Observation, State},
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{Failure, journal::Journal};
+
+const MAX_ATTEMPTS_PER_BOOT: usize = 2_048;
+
+pub struct RunnerConfig {
+    pub boot: RunnerBoot,
+    pub worker_key: VerifyingKey,
+    pub release_sha256: [u8; 32],
+    pub capacity: Resources,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CreateIntent {
+    pub binding: AttemptBinding,
+    pub operation_id: Uuid,
+    pub release_sha256: [u8; 32],
+    pub resources: Resources,
+}
+
+/// The local host implementation owns resource identities, image verification,
+/// and enforced lifecycle deadlines. Operations may be resumed after a crash.
+pub trait Host: Send + Sync + 'static {
+    /// Begin the boot of a verified release in an isolated VM.
+    fn create(&self, intent: &CreateIntent, deadline: Instant) -> io::Result<()>;
+
+    /// Return success only after verifying that all attempt resources are absent.
+    /// Use the binding to derive the same resource identities after a restart.
+    fn destroy(&self, binding: AttemptBinding, deadline: Instant) -> io::Result<()>;
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+struct Record {
+    status: AttemptStatus,
+    intent: Option<CreateIntent>,
+    destroy_id: Option<Uuid>,
+}
+
+pub struct Runner {
+    config: RunnerConfig,
+    journal: Journal<BTreeMap<Uuid, Record>>,
+    mutating: Mutex<HashSet<Uuid>>,
+    host: Box<dyn Host>,
+}
+
+impl Runner {
+    pub fn open(directory: &Path, config: RunnerConfig, host: impl Host) -> io::Result<Self> {
+        let journal = Journal::open(directory, BTreeMap::<Uuid, Record>::new())?;
+        journal.update(|records| -> io::Result<()> {
+            records.retain(|_, record| {
+                record.status.binding.host == config.boot || record.status.state != State::Ended
+            });
+            for record in records
+                .values_mut()
+                .filter(|record| record.status.state != State::Ended)
+            {
+                record.status.state = State::Cleaning;
+                record.status.recovery_required = true;
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            config,
+            journal,
+            mutating: Mutex::new(HashSet::new()),
+            host: Box::new(host),
+        })
+    }
+
+    pub(crate) fn worker_key(&self) -> &VerifyingKey {
+        &self.config.worker_key
+    }
+
+    /// Retry cleanup of interrupted work, including work owned by a previous
+    /// boot. Recovery runs with local authority rather than a stale grant.
+    pub fn recover(&self, deadline: Instant) -> io::Result<()> {
+        let pending = self.journal.read(|records| {
+            records
+                .values()
+                .filter(|record| record.status.recovery_required)
+                .map(|record| record.status.binding)
+                .collect::<Vec<_>>()
+        })?;
+        for binding in pending {
+            let _mutation = self
+                .begin_mutation(binding.attempt_id)
+                .map_err(io::Error::other)?;
+            // A remote destroy may have completed while we acquired the guard.
+            if self
+                .journal
+                .read(|records| records[&binding.attempt_id].status.recovery_required)?
+            {
+                self.cleanup(binding, deadline).map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn handle(
+        &self,
+        request: AttemptRequest,
+        operation: AttemptOperation,
+        deadline: Instant,
+    ) -> Result<AttemptStatus, Failure> {
+        let binding = request.binding;
+        let operation_id = request.operation_id;
+        if operation_id.is_nil() || binding.attempt_id.is_nil() || binding.reservation_id.is_nil() {
+            return Err(ControlError::InvalidRequest.into());
+        }
+        // The transport has authenticated this exact body for the endpoint's
+        // operation. On first create, the signed binding is the admission.
+        let permission = AttemptPermission {
+            binding,
+            operation_id,
+            operation,
+        };
+        let admitted = self.journal.read(|records| {
+            records
+                .get(&binding.attempt_id)
+                .map(|record| record.status.binding)
+        })?;
+        request.check_permission(permission, self.config.boot, admitted.unwrap_or(binding))?;
+        if deadline <= Instant::now() {
+            return Err(ControlError::PermissionDenied.into());
+        }
+        if operation == AttemptOperation::Inspect {
+            return self.status(binding);
+        }
+
+        let _mutation = self.begin_mutation(binding.attempt_id)?;
+        match request.action {
+            AttemptAction::Create {
+                release_sha256,
+                resources,
+            } => self.create(
+                CreateIntent {
+                    binding,
+                    operation_id,
+                    release_sha256,
+                    resources,
+                },
+                deadline,
+            ),
+            AttemptAction::Destroy => self.destroy(binding, operation_id, deadline),
+            _ => Err(ControlError::InvalidRequest.into()),
+        }
+    }
+
+    fn begin_mutation(&self, attempt_id: Uuid) -> Result<Mutation<'_>, Failure> {
+        let mut mutating = self
+            .mutating
+            .lock()
+            .map_err(|_| ControlError::TemporarilyUnavailable)?;
+        if !mutating.insert(attempt_id) {
+            return Err(ControlError::TemporarilyUnavailable.into());
+        }
+        Ok(Mutation {
+            attempt_id,
+            mutating: &self.mutating,
+        })
+    }
+
+    fn status(&self, binding: AttemptBinding) -> Result<AttemptStatus, Failure> {
+        let status = self
+            .journal
+            .read(|records| records.get(&binding.attempt_id).map(|record| record.status))?
+            .ok_or(ControlError::NotFound)?;
+        if status.binding != binding {
+            return Err(ControlError::StaleOwnership.into());
+        }
+        Ok(status)
+    }
+
+    fn create(&self, intent: CreateIntent, deadline: Instant) -> Result<AttemptStatus, Failure> {
+        let binding = intent.binding;
+        let existing = self.journal.update::<_, Failure>(|records| {
+            if let Some(record) = records.get(&binding.attempt_id) {
+                if record.status.binding != binding {
+                    return Err(ControlError::StaleOwnership.into());
+                }
+                if record.intent.as_ref() == Some(&intent) {
+                    return Ok(Some(record.status));
+                }
+                return Err(ControlError::OperationConflict.into());
+            }
+            if intent.release_sha256 != self.config.release_sha256 {
+                return Err(ControlError::ImageMismatch.into());
+            }
+            if records
+                .values()
+                .any(|record| record.status.recovery_required)
+            {
+                return Err(ControlError::TemporarilyUnavailable.into());
+            }
+            if records
+                .values()
+                .any(|record| record.status.binding.reservation_id == binding.reservation_id)
+            {
+                return Err(ControlError::OperationConflict.into());
+            }
+            self.check_capacity(records, intent.resources)?;
+            records.insert(
+                binding.attempt_id,
+                Record {
+                    status: AttemptStatus {
+                        binding,
+                        state: transition(State::Reserved, Observation::CreateIntentPersisted)?,
+                        recovery_required: false,
+                    },
+                    intent: Some(intent.clone()),
+                    destroy_id: None,
+                },
+            );
+            Ok(None)
+        })?;
+        if let Some(status) = existing {
+            return Ok(status);
+        }
+        if deadline <= Instant::now() || self.host.create(&intent, deadline).is_err() {
+            self.mark_recovery(binding)?;
+            let _ = self.cleanup(binding, deadline);
+            return Err(ControlError::TemporarilyUnavailable.into());
+        }
+        self.status(binding)
+    }
+
+    fn destroy(
+        &self,
+        binding: AttemptBinding,
+        operation_id: Uuid,
+        deadline: Instant,
+    ) -> Result<AttemptStatus, Failure> {
+        let ended = self.journal.update::<_, Failure>(|records| {
+            if !records.contains_key(&binding.attempt_id) {
+                if records.len() >= MAX_ATTEMPTS_PER_BOOT {
+                    return Err(ControlError::InsufficientCapacity.into());
+                }
+                if records
+                    .values()
+                    .any(|record| record.status.binding.reservation_id == binding.reservation_id)
+                {
+                    return Err(ControlError::OperationConflict.into());
+                }
+            }
+            let record = records.entry(binding.attempt_id).or_insert_with(|| Record {
+                status: AttemptStatus {
+                    binding,
+                    state: State::Reserved,
+                    recovery_required: false,
+                },
+                intent: None,
+                destroy_id: None,
+            });
+            if record.status.binding != binding {
+                return Err(ControlError::StaleOwnership.into());
+            }
+            if record.destroy_id.is_some_and(|id| id != operation_id) {
+                return Err(ControlError::OperationConflict.into());
+            }
+            record.destroy_id = Some(operation_id);
+            if record.status.state == State::Ended {
+                return Ok(Some(record.status));
+            }
+            record.status.state = transition(record.status.state, Observation::CleanupRequested)?;
+            record.status.recovery_required = true;
+            Ok(None)
+        })?;
+        if let Some(status) = ended {
+            return Ok(status);
+        }
+        self.cleanup(binding, deadline)
+    }
+
+    fn mark_recovery(&self, binding: AttemptBinding) -> Result<(), Failure> {
+        self.journal.update(|records| {
+            let record = records
+                .get_mut(&binding.attempt_id)
+                .ok_or(ControlError::NotFound)?;
+            record.status.state = transition(record.status.state, Observation::CleanupRequested)?;
+            record.status.recovery_required = true;
+            Ok(())
+        })
+    }
+
+    fn cleanup(
+        &self,
+        binding: AttemptBinding,
+        deadline: Instant,
+    ) -> Result<AttemptStatus, Failure> {
+        if deadline <= Instant::now() {
+            return Err(ControlError::TemporarilyUnavailable.into());
+        }
+        self.host.destroy(binding, deadline)?;
+        self.journal.update(|records| {
+            let record = records
+                .get_mut(&binding.attempt_id)
+                .ok_or(ControlError::NotFound)?;
+            record.status.state = transition(record.status.state, Observation::ResourcesRemoved)?;
+            record.status.recovery_required = false;
+            Ok(record.status)
+        })
+    }
+
+    fn check_capacity(
+        &self,
+        records: &BTreeMap<Uuid, Record>,
+        requested: Resources,
+    ) -> Result<(), Failure> {
+        if records.len() >= MAX_ATTEMPTS_PER_BOOT {
+            return Err(ControlError::InsufficientCapacity.into());
+        }
+        let mut vcpus = self.config.capacity.vcpus.get();
+        let mut memory = self.config.capacity.memory_mib.get();
+        let mut disk = self.config.capacity.workspace_bytes.get();
+        for resources in records
+            .values()
+            .filter_map(|record| {
+                record
+                    .intent
+                    .as_ref()
+                    .filter(|_| record.status.state != State::Ended)
+                    .map(|intent| intent.resources)
+            })
+            .chain(std::iter::once(requested))
+        {
+            vcpus = vcpus
+                .checked_sub(resources.vcpus.get())
+                .ok_or(ControlError::InsufficientCapacity)?;
+            memory = memory
+                .checked_sub(resources.memory_mib.get())
+                .ok_or(ControlError::InsufficientCapacity)?;
+            disk = disk
+                .checked_sub(resources.workspace_bytes.get())
+                .ok_or(ControlError::InsufficientCapacity)?;
+        }
+        Ok(())
+    }
+}
+
+fn transition(state: State, observation: Observation) -> Result<State, ControlError> {
+    state
+        .advance(observation)
+        .map_err(|_| ControlError::OperationConflict)
+}
+
+struct Mutation<'a> {
+    attempt_id: Uuid,
+    mutating: &'a Mutex<HashSet<Uuid>>,
+}
+
+impl Drop for Mutation<'_> {
+    fn drop(&mut self) {
+        if let Ok(mutating) = self.mutating.lock().as_mut() {
+            mutating.remove(&self.attempt_id);
+        }
+    }
+}
