@@ -16,7 +16,7 @@ enum SessionStatus {
   QUEUED
   RUNNING
   AWAITING_INPUT // agent paused, sandbox still alive within its idle window
-  PAUSED         // agent paused, sandbox reaped, resumable from pushed branch
+  PAUSED // agent paused, sandbox reaped, resumable from pushed branch
   DONE
   FAILED
 }
@@ -33,13 +33,28 @@ enum SessionMode {
 }
 
 enum StepType {
-  THOUGHT    // model's text/reasoning
+  THOUGHT // model's text/reasoning
   TOOL_CALL
   TOOL_RESULT
-  DIFF       // file change, captured at edit time
+  DIFF // file change, captured at edit time
   CHECKPOINT // automatic WIP commit pushed to session branch.. resume marker
-  STEERING   // user follow-up message injected mid-run
+  STEERING // user follow-up message injected mid-run
   STOP
+}
+
+enum AttemptStatus {
+  RESERVED
+  BOOTING
+  EXECUTING
+  CLEANING
+  ENDED
+}
+
+enum WorkspaceCheckpointStatus {
+  CAPTURING
+  UPLOADING
+  READY
+  FAILED
 }
 
 model User {
@@ -79,26 +94,86 @@ model Repo {
 }
 
 model Session {
-  id           String        @id @default(cuid())
-  prompt       String
-  status       SessionStatus @default(QUEUED)
-  provider     ModelProvider @default(ANTHROPIC)
-  mode         SessionMode   @default(AGENT)
-  sandboxId    String?
-  branchName   String?
-  branchPushed Boolean       @default(false)
-  baseBranch   String?
-  prUrl        String?
-  userId       String
-  user         User          @relation(fields: [userId], references: [id])
-  repoId       String
-  repo         Repo          @relation(fields: [repoId], references: [id])
-  createdAt    DateTime      @default(now())
-  lastActiveAt DateTime      @default(now())
-  completedAt  DateTime?
+  id             String        @id @default(cuid())
+  prompt         String
+  status         SessionStatus @default(QUEUED)
+  provider       ModelProvider @default(ANTHROPIC)
+  mode           SessionMode   @default(AGENT)
+  sandboxId      String?
+  branchName     String?
+  branchPushed   Boolean       @default(false)
+  baseBranch     String?
+  prUrl          String?
+  userId         String
+  user           User          @relation(fields: [userId], references: [id])
+  repoId         String
+  repo           Repo          @relation(fields: [repoId], references: [id])
+  createdAt      DateTime      @default(now())
+  lastActiveAt   DateTime      @default(now())
+  completedAt    DateTime?
+  generation     Int           @default(0)
+  eventSequence  BigInt        @default(0)
+  nextEligibleAt DateTime      @default(now())
+  enqueueKey     String?
+  enqueueDigest  String?
 
-  steps SessionStep[]
+  steps     SessionStep[]
   diffFiles SessionDiffFile[]
+  attempts  SessionAttempt[]
+  events    SessionEvent[]
+
+  @@unique([userId, enqueueKey])
+  @@index([status, nextEligibleAt, createdAt, id])
+  @@index([userId, createdAt, id])
+}
+
+model SessionAttempt {
+  id              String                @id @default(uuid()) @db.Uuid
+  sessionId       String
+  session         Session               @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  generation      Int
+  workerId        String
+  status          AttemptStatus         @default(RESERVED)
+  leaseExpiresAt  DateTime
+  stopRequestedAt DateTime?
+  createdAt       DateTime              @default(now())
+  endedAt         DateTime?
+  terminalReason  String?
+  checkpoints     WorkspaceCheckpoint[]
+
+  @@unique([sessionId, generation])
+  @@index([status, leaseExpiresAt])
+}
+
+model SessionEvent {
+  sessionId  String
+  session    Session   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  sequence   BigInt
+  generation Int?
+  kind       String
+  payload    Json
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@id([sessionId, sequence])
+  @@index([sessionId, kind, consumedAt, sequence])
+}
+
+model WorkspaceCheckpoint {
+  id              String                    @id @default(uuid()) @db.Uuid
+  attemptId       String                    @db.Uuid
+  attempt         SessionAttempt            @relation(fields: [attemptId], references: [id], onDelete: Restrict)
+  status          WorkspaceCheckpointStatus @default(CAPTURING)
+  baseCommit      String
+  eventSequence   BigInt
+  manifestVersion Int
+  objectKey       String?
+  objectVersion   String?
+  sizeBytes       BigInt?
+  sha256          String?
+  createdAt       DateTime                  @default(now())
+
+  @@index([attemptId, status, eventSequence])
 }
 
 model SessionDiffFile {
