@@ -2,7 +2,7 @@ import { prisma } from '@repo/db'
 import type { Prisma } from '@repo/db'
 import {
   loadAppConfigFromEnv,
-  mintInstallationToken,
+  mintRepositoryInstallationToken,
   tokenEmbedUrl,
   parseRepoRef,
   type RepoRef,
@@ -25,7 +25,9 @@ import { finalizeStopped, startStopPolling } from './stop.ts'
 
 const HEARTBEAT_INTERVAL_MS = 30_000
 
-type SessionWithRepo = Prisma.SessionGetPayload<{ include: { repo: true } }>
+type SessionWithRepo = Prisma.SessionGetPayload<{
+  include: { repo: { include: { installation: true } } }
+}>
 
 interface SessionResources {
   repoRef: RepoRef
@@ -111,8 +113,16 @@ async function prepareSession(
   askMode: boolean,
   resumeMode: boolean,
 ): Promise<SessionResources | null> {
+  const installation = session.repo.installation
+  if (installation.userId !== session.userId) {
+    throw new Error('Session no longer owns its repository installation')
+  }
   const repoRef = parseRepoRef(session.repo.fullName)
-  const token = await mintInstallationToken(loadAppConfigFromEnv(), repoRef)
+  const token = await mintRepositoryInstallationToken(loadAppConfigFromEnv(), {
+    installationId: installation.installationId,
+    repositoryId: session.repo.githubRepoId,
+    readOnly: askMode,
+  })
   setSessionToken(sessionId, token)
   const cloneUrl = tokenEmbedUrl(token, repoRef)
   const branchName = session.branchName ?? `agent/session-${sessionId}`
@@ -301,7 +311,7 @@ async function failSession(
 async function loadSession(sessionId: string): Promise<SessionWithRepo | null> {
   return prisma.session.findUnique({
     where: { id: sessionId },
-    include: { repo: true },
+    include: { repo: { include: { installation: true } } },
   })
 }
 
