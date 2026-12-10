@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { WORKER_READY_TIMEOUT_MS, WORKER_STOP_TIMEOUT_MS } from './env.ts'
 
@@ -9,7 +10,7 @@ const READY_POLL_INTERVAL_MS = 50
 
 export interface WorkerController {
   readonly running: boolean
-  start(): Promise<void>
+  start(modelUrl?: string): Promise<void>
   stop(): Promise<void>
 }
 
@@ -21,13 +22,20 @@ export function createWorkerController(): WorkerController {
     output = `${output}${chunk.toString('utf8')}`.slice(-OUTPUT_BUFFER_LIMIT)
   }
 
-  async function start(): Promise<void> {
+  async function start(modelUrl?: string): Promise<void> {
     if (child && child.exitCode === null) return
     output = ''
     const worker = spawn(process.execPath, ['--import', 'tsx/esm', 'src/index.ts'], {
       cwd: WORKER_DIRECTORY,
       env: {
         ...process.env,
+        ...(modelUrl
+          ? {
+              NODE_ENV: 'test',
+              FORGE_E2E_MODEL_URL: modelUrl,
+              OPENCODE_API_KEY: 'forge-e2e-fixture',
+            }
+          : {}),
         WORKER_NAME: `e2e-worker-${process.pid}`,
         WORKER_CONCURRENCY: '1',
       },
@@ -37,6 +45,12 @@ export function createWorkerController(): WorkerController {
     child = worker
     worker.stdout?.on('data', append)
     worker.stderr?.on('data', append)
+    if (process.env.FORGE_MEASURE_DB === '1' && worker.stdout) {
+      const lines = createInterface({ input: worker.stdout })
+      lines.on('line', (line) => {
+        if (line.startsWith('{"event":"db_query_sample",')) console.info(line)
+      })
+    }
 
     try {
       await waitUntilReady(worker)

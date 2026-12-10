@@ -102,6 +102,7 @@ function createSessionProvider(sessionId: string): OpenCodeProvider {
   return new OpenCodeProvider({
     sessionId,
     credentials: { OPENCODE_API_KEY: env.OPENCODE_API_KEY },
+    baseURL: env.FORGE_E2E_MODEL_URL,
   })
 }
 

@@ -31,12 +31,13 @@ export class OpenCodeProvider implements LLMProvider {
     timeoutMs?: number
     maxRetries?: number
     sessionId?: string
+    baseURL?: string
   }) {
     const apiKey = opts.credentials.OPENCODE_API_KEY
     if (!apiKey) throw new Error('[agent-core] no LLM credentials: set OPENCODE_API_KEY')
     this.client = new OpenAI({
       apiKey,
-      baseURL: OPENCODE_GO_BASE_URL,
+      baseURL: opts.baseURL ?? OPENCODE_GO_BASE_URL,
       timeout: opts.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS,
       maxRetries: 0,
       defaultHeaders:
