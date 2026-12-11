@@ -1,7 +1,10 @@
 'use client'
 
 import { useEffect, useRef } from 'react'
-import styles from './repository-layers.module.css'
+import { cn } from '@/lib/utils'
+
+const codeStyle =
+  'px-[5cqw] py-[3cqw] [font-family:ui-monospace,Consolas,monospace] text-[length:4cqw] leading-[1.5]'
 
 const source = [
   ['perps', '  ├─ src\n  │  └─ orders.ts\n  └─ tests\n     └─ orders.test.ts'],
@@ -76,13 +79,39 @@ export function RepositoryLayers() {
   }, [])
 
   return (
-    <div ref={scene} className={styles.scene} aria-hidden="true">
+    <div
+      ref={scene}
+      className="pointer-events-none absolute inset-0 overflow-hidden select-none opacity-44 [mask-image:linear-gradient(to_right,black_12%,transparent_30%,transparent_70%,black_88%)] [@media(max-width:900px)]:opacity-30 [@media(max-width:900px)]:[mask-image:linear-gradient(to_right,black,transparent_21%,transparent_79%,black)]"
+      aria-hidden="true"
+    >
       {[source, checks].map((stack, index) => (
-        <div key={index} className={styles.stack}>
-          {stack.map(([title, code]) => (
-            <div key={title} className={styles.sheet}>
-              <div className={styles.title}>{title}</div>
-              <pre>{code}</pre>
+        <div
+          key={index}
+          className={cn(
+            'absolute left-[12%] top-[68%] aspect-[1.65] w-[clamp(12rem,18vw,20rem)] [--angle:-32deg] last:left-[88%] last:[--angle:32deg] [container-type:inline-size] transform-3d',
+            '[transform:translate(-50%,calc(-50%_+_var(--drift,0px)))_perspective(950px)_rotateY(var(--yaw,0deg))_rotateX(calc(56deg_+_var(--pitch,0deg)))_rotateZ(var(--angle))]',
+            'motion-safe:[transition:transform_360ms_cubic-bezier(0.22,1,0.36,1)]',
+            '[@media(max-width:900px)]:top-[72%] [@media(max-width:900px)]:left-0 [@media(max-width:900px)]:w-[25vw] [@media(max-width:900px)]:last:left-full',
+          )}
+        >
+          {stack.map(([title, code], layer) => (
+            <div
+              key={title}
+              className={cn(
+                'absolute inset-0 overflow-hidden rounded-[4cqw] border border-brand-text-muted bg-brand-background [box-shadow:0_3px_var(--brand-border),0_12px_24px_rgb(0_0_0/9%)] [--height:0px] first:[--height:-25cqw] last:[--height:25cqw] [transform:translateZ(var(--height))]',
+                layer !== 1 && 'motion-safe:animate-[assemble_13s_ease-in-out_infinite]',
+                index === 1 && 'motion-safe:[animation-delay:-5s]',
+              )}
+            >
+              <div
+                className={cn(
+                  codeStyle,
+                  'border-b border-brand-border bg-brand-surface font-semibold',
+                )}
+              >
+                {title}
+              </div>
+              <pre className={codeStyle}>{code}</pre>
             </div>
           ))}
         </div>

@@ -383,3 +383,15 @@ body {
     @apply font-sans;
   }
 }
+
+@keyframes assemble {
+  0%,
+  18%,
+  100% {
+    transform: translateZ(var(--height));
+  }
+  53%,
+  62% {
+    transform: translateZ(calc(var(--height) * 0.22));
+  }
+}
