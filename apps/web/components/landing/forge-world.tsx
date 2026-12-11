@@ -3,7 +3,7 @@
 import { useEffect, useRef } from 'react'
 
 const sites = [210, 600, 990]
-const names = ['repository', 'sandbox', 'test server']
+
 const clamp = (n: number) => Math.max(0, Math.min(1, n))
 function ease(n: number) {
   const t = clamp(n)
@@ -83,7 +83,7 @@ function renderer(ctx: CanvasRenderingContext2D) {
     box(x, y - 12 - size * 1.5, size * 0.62, size * 0.62, size * 0.6)
   }
 
-  function station(x: number, index: number, progress: number, spread: number) {
+  function station(x: number, index: number, progress: number) {
     box(x + 65, 248, 13, 13, 12)
     box(x + 65, 236, 10, 10, 3, true)
     shadow(x, 221, 94)
@@ -91,7 +91,7 @@ function renderer(ctx: CanvasRenderingContext2D) {
     for (let layer = 0; layer < 4; layer++) {
       const built = ease((progress * 4 - layer - 0.35) / 0.65)
       if (!built) break
-      const y = 214 - layer * (23 + spread) - 32 * (1 - built)
+      const y = 214 - layer * 23 - 32 * (1 - built)
       ctx.save()
       ctx.globalAlpha = built
       if (index === 0) {
@@ -116,7 +116,7 @@ function renderer(ctx: CanvasRenderingContext2D) {
     if (progress > 0.9 && index === 1) {
       ctx.save()
       ctx.globalAlpha = ease((progress - 0.9) * 10)
-      const roof = 214 - 4 * (23 + spread)
+      const roof = 214 - 4 * 23
       box(x, roof, 66, 66, 6)
       box(x, roof - 6, 23, 23, 8)
       box(x, roof - 14, 2, 2, 24, true)
@@ -205,7 +205,7 @@ function renderer(ctx: CanvasRenderingContext2D) {
   ground.height = ctx.canvas.height
   ground.getContext('2d')!.drawImage(ctx.canvas, 0, 0)
 
-  return (time: number, active: number, from: number, hover: number[], still: boolean) => {
+  return (time: number, active: number, from: number, still: boolean) => {
     ctx.clearRect(0, 0, 1200, 380)
     ctx.drawImage(ground, 0, 0, 1200, 380)
     const distance = sites[active]! - from
@@ -214,7 +214,7 @@ function renderer(ctx: CanvasRenderingContext2D) {
     const x = from + distance * travel
     const work = time - duration
     const progress = still ? 1 : work < 0 ? 1 - ease(time / duration) : clamp(work / 5200)
-    sites.forEach((site, i) => station(site, i, i === active ? progress : 1, hover[i]! * 7))
+    sites.forEach((site, i) => station(site, i, i === active ? progress : 1))
     const stride =
       still || travel === 1
         ? 0
@@ -239,7 +239,7 @@ function renderer(ctx: CanvasRenderingContext2D) {
     box(x + 19, hand, 7, 7, 12, true)
     if (building && phase < 0.72) {
       const lift = ease(phase / 0.72)
-      const target = 214 - Math.floor(progress * 4) * (23 + hover[active]! * 7) - 10
+      const target = 214 - Math.floor(progress * 4) * 23 - 10
       const partX = x + 23 + lift * 12
       const partY = hand - 12 + (target - hand + 12) * lift - 35 * Math.sin(lift * Math.PI)
       ctx.save()
@@ -253,26 +253,21 @@ function renderer(ctx: CanvasRenderingContext2D) {
 function walkDuration(distance: number) {
   return Math.max(1200, Math.abs(distance) * 8)
 }
-export function ForgeWorld() {
+function Skyline({ right = false }: { right?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null)
   useEffect(() => {
     const canvas = ref.current!
     const ctx = canvas.getContext('2d')
     if (!ctx) return
-    const scale = Math.min(2, devicePixelRatio)
-    canvas.width = 1200 * scale
-    canvas.height = 380 * scale
-    ctx.scale(scale, scale)
     const draw = renderer(ctx)
     const reduced = matchMedia('(prefers-reduced-motion: reduce)')
     let frame = 0
     let visible = false
-    let active = 1
+    let active = right ? 0 : 2
     let from = sites[active]!
-    let elapsed = 1900
+    let elapsed = right ? 3600 : 1800
     let last = 0
-    let hovered = -1
-    const spread = [0, 0, 0]
+
     function select(index: number) {
       from += (sites[active]! - from) * ease(elapsed / walkDuration(sites[active]! - from))
       active = index
@@ -281,14 +276,16 @@ export function ForgeWorld() {
     function tick(now: number) {
       frame = 0
       if (!visible) return
+      if (!reduced.matches && now - last < 32) {
+        refresh()
+        return
+      }
       const delta = Math.min(64, now - last)
       last = now
       elapsed += delta
-      if (elapsed > walkDuration(sites[active]! - from) + 6800) select((active + 1) % sites.length)
-      spread.forEach((value, i) => {
-        spread[i] = value + ((hovered === i ? 1 : 0) - value) * (1 - Math.exp(-delta / 130))
-      })
-      draw(elapsed, active, from, spread, reduced.matches)
+      if (elapsed > walkDuration(sites[active]! - from) + 6800)
+        select(active === 1 ? (right ? 0 : 2) : 1)
+      draw(elapsed, active, from, reduced.matches)
       if (!reduced.matches) frame = requestAnimationFrame(tick)
     }
     function refresh() {
@@ -300,50 +297,32 @@ export function ForgeWorld() {
     })
     observer.observe(canvas)
     reduced.addEventListener('change', refresh)
-    const buttons = canvas.parentElement!.querySelectorAll('button')
-    const enter = (event: Event) => {
-      hovered = Array.from(buttons).indexOf(event.currentTarget as HTMLButtonElement)
-    }
-    const leave = () => {
-      hovered = -1
-    }
-    const build = (event: Event) => {
-      enter(event)
-      select(hovered)
-      if (reduced.matches) {
-        from = sites[active]!
-        elapsed = 5800
-      }
-      refresh()
-    }
-    buttons.forEach((button) => {
-      button.addEventListener('pointerenter', enter)
-      button.addEventListener('pointerleave', leave)
-      button.addEventListener('click', build)
-    })
     return () => {
       observer.disconnect()
       cancelAnimationFrame(frame)
       reduced.removeEventListener('change', refresh)
-      buttons.forEach((button) => {
-        button.removeEventListener('pointerenter', enter)
-        button.removeEventListener('pointerleave', leave)
-        button.removeEventListener('click', build)
-      })
     }
-  }, [])
+  }, [right])
   return (
-    <div className="relative mx-auto w-full max-w-[1200px]">
-      <canvas ref={ref} width={1200} height={380} className="block w-full" aria-hidden="true" />
-      {names.map((name, index) => (
-        <button
-          key={name}
-          type="button"
-          aria-label={`Have Forge rebuild the ${name}`}
-          style={{ left: `${sites[index]! / 12 - 12}%` }}
-          className="absolute top-[17%] h-[66%] w-[24%] cursor-pointer rounded-xl focus-visible:outline-2"
-        />
-      ))}
+    <canvas
+      ref={ref}
+      width={1200}
+      height={380}
+      className={
+        right ? 'absolute left-[72%] bottom-0 w-[35%]' : 'absolute right-[72%] bottom-0 w-[35%]'
+      }
+    />
+  )
+}
+
+export function ForgeWorld() {
+  return (
+    <div
+      aria-hidden="true"
+      className="pointer-events-none absolute inset-x-0 bottom-0 h-full overflow-hidden opacity-55 [mask-image:linear-gradient(to_right,black_10%,transparent_28%,transparent_72%,black_90%)] max-md:opacity-40"
+    >
+      <Skyline />
+      <Skyline right />
     </div>
   )
 }

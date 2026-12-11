@@ -1,7 +1,6 @@
 import { Reveal } from './reveal'
 import { StartBuildingButton } from './google-cta'
 import { ForgeWorld } from './forge-world'
-import { SessionPreview } from './session-preview'
 
 export function Hero() {
   return (
@@ -10,8 +9,9 @@ export function Hero() {
       id="demo"
       aria-labelledby="hero-h"
     >
-      <div className="flex w-full max-w-7xl flex-col items-center pt-16 max-md:pt-10">
-        <div className="flex flex-col items-center px-6 text-center">
+      <div className="relative flex w-full flex-col items-center pt-16 pb-12 max-md:pt-10 max-md:pb-8">
+        <ForgeWorld />
+        <div className="relative flex flex-col items-center px-6 text-center">
           <Reveal>
             <h1
               className="w-full text-balance text-[clamp(2.2rem,4.6vw,4.25rem)] font-[380] leading-[1.04] tracking-[-0.045em] text-brand-text-primary"
@@ -40,13 +40,26 @@ export function Hero() {
             </div>
           </Reveal>
         </div>
-        <ForgeWorld />
       </div>
       <Reveal
-        delay={220}
-        className="w-[min(75rem,calc(100%-5rem))] pb-4 max-md:w-[calc(100%-4rem)]"
+        delay={140}
+        className="w-[min(75rem,calc(100%-5rem))] pb-4 max-md:w-[calc(100%-2rem)]"
       >
-        <SessionPreview />
+        <picture>
+          <source
+            media="(max-width: 639px)"
+            srcSet="/landing/media/perps-mobile.png"
+            width={970}
+            height={1600}
+          />
+          <img
+            src="/landing/media/perps.png"
+            width={2780}
+            height={1600}
+            alt="Example Forge session for perps, showing the market order fix and its regression test."
+            className="block w-full rounded-xl border border-brand-border shadow-[0_15px_60px_-22px_rgba(0,0,0,.18)]"
+          />
+        </picture>
       </Reveal>
     </section>
   )

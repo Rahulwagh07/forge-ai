@@ -24,17 +24,6 @@ html:has(.landing-root) {
   html:has(.landing-root) {
     scroll-behavior: smooth;
   }
-
-  .landing-root .session-content {
-    animation: session-enter 260ms ease-out;
-  }
-}
-
-@keyframes session-enter {
-  from {
-    opacity: 0;
-    transform: translateY(4px);
-  }
 }
 
 .landing-root {
