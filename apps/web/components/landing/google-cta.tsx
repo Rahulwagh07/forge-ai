@@ -2,7 +2,7 @@
 
 import { LoginButton } from './login-modal'
 
-export function StartBuildingButton({ label = 'Start building' }: { label?: string }) {
+export function StartBuildingButton({ label = 'Connect a repository' }: { label?: string }) {
   return (
     <LoginButton
       label={label}

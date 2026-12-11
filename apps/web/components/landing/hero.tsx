@@ -24,8 +24,8 @@ export function Hero() {
           </Reveal>
           <Reveal delay={80}>
             <p className="mt-6 max-w-xl text-pretty text-base leading-7 text-brand-text-primary/70">
-              Describe a task. Forge reads your repo, shows its plan before writing a line, edits
-              inside an isolated sandbox, runs the tests, and opens a PR for your review.
+              Give Forge a bug to fix or a feature to build. It reads your code, shares a plan, and
+              opens a pull request with the changes and test results.
             </p>
           </Reveal>
           <Reveal delay={160}>
