@@ -39,7 +39,7 @@ export function Reveal({
   return (
     <div
       ref={ref}
-      className={`transition-[opacity,transform] duration-500 ease-out ${
+      className={`motion-safe:transition-[opacity,translate] duration-500 ease-out motion-reduce:translate-y-0 motion-reduce:opacity-100 ${
         visible ? 'translate-y-0 opacity-100' : 'translate-y-4 opacity-0'
       } ${className}`}
       style={{ transitionDelay: `${delay}ms` }}

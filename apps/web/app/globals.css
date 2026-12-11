@@ -17,12 +17,11 @@
 }
 
 .landing-root {
-  color-scheme: light;
-  --brand-background: #fffdf8;
+  --brand-background: oklch(100% 0 0);
   --brand-surface: oklch(98.2% 0.001 75);
   --brand-border: oklch(91.9% 0.001 75);
   --brand-text-primary: oklch(15% 0.001 75);
-  --brand-text-muted: #645e56;
+  --brand-text-muted: oklch(60.2% 0.001 75);
   --brand-accent: oklch(24.4% 0.001 75);
   --brand-accent-strong: oklch(37.5% 0.001 75);
   --brand-accent-foreground: oklch(100% 0 0);

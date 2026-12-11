@@ -22,8 +22,8 @@ const STEPS = [
   {
     n: '04',
     label: 'Verify',
-    title: 'Run the tests',
-    desc: 'Forge runs the test suite and uses failures to guide the next edit.',
+    title: 'Test & self-heal',
+    desc: 'It runs the suite, catches failures, and iterates until green. No hand-holding.',
   },
   {
     n: '05',
@@ -53,7 +53,7 @@ export function HowItWorks() {
             className="mt-3 max-w-[12em] font-[var(--font-marketing)] text-5xl font-normal leading-[1.05] tracking-tight max-md:text-4xl"
             id="workflow-h"
           >
-            Inside a Forge session.
+            From task to working PR.
           </h2>
         </Reveal>
         <div className="mt-12 grid grid-cols-1 border border-brand-border md:grid-cols-3">
@@ -70,7 +70,7 @@ export function HowItWorks() {
               <Reveal key={step.n} delay={Math.min(index * 90, 270)} className={divider}>
                 <div className="flex h-full flex-col bg-brand-background p-8">
                   <div className="flex items-start justify-between">
-                    <span className="text-5xl font-normal italic leading-none text-[#ad421e] [font-family:Georgia,serif]">
+                    <span className="font-[var(--font-marketing)] text-5xl font-bold leading-none text-brand-text-primary/10">
                       {step.n}
                     </span>
                     <span className="text-sm font-medium text-brand-text-muted">{step.label}</span>
