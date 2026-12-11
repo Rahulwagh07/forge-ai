@@ -1,6 +1,6 @@
 import { Reveal } from './reveal'
 import { StartBuildingButton } from './google-cta'
-import { PixelField } from './pixel-field'
+import styles from './hero.module.css'
 
 export function Hero() {
   return (
@@ -10,7 +10,7 @@ export function Hero() {
       aria-labelledby="hero-h"
     >
       <div className="relative flex w-full flex-col items-center px-10 pb-16 pt-24 max-md:px-8 max-md:pb-12 max-md:pt-16">
-        <PixelField />
+        <div className={styles.daylight} aria-hidden="true" />
         <div className="relative flex w-full max-w-5xl flex-col items-center justify-center text-center">
           <Reveal>
             <h1

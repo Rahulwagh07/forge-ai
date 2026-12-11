@@ -1,0 +1,50 @@
+.daylight {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  mask-image: linear-gradient(transparent, black 22%, black 72%, transparent);
+}
+
+.daylight::before,
+.daylight::after {
+  content: '';
+  position: absolute;
+  inset: -15% -10%;
+  background: linear-gradient(
+    122deg,
+    transparent 10%,
+    currentColor 19%,
+    transparent 23%,
+    currentColor 26%,
+    transparent 36%,
+    transparent 70%,
+    currentColor 79%,
+    transparent 82%,
+    currentColor 89%,
+    transparent 95%
+  );
+  opacity: 0.052;
+  filter: blur(14px);
+}
+
+.daylight::after {
+  transform: scaleX(-1);
+  opacity: 0.025;
+  filter: blur(32px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .daylight::before {
+    animation: drift 16s ease-in-out infinite alternate;
+  }
+
+  .daylight::after {
+    animation: drift 23s ease-in-out infinite alternate-reverse;
+  }
+}
+
+@keyframes drift {
+  from { translate: -4% 0; }
+  to { translate: 4% 3%; }
+}
