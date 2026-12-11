@@ -10,6 +10,7 @@ import { prisma } from '@repo/db'
 import type { SessionSummary } from '@/lib/api'
 
 export const metadata: Metadata = {
+  icons: { icon: '/forge.svg' },
   title: 'Forge - AI software engineer',
   description:
     'Forge is an AI software engineer. Describe the task, it reads your repo, writes the code in an isolated sandbox, runs the tests, and opens a PR for you to review.',

@@ -1,5 +1,6 @@
 'use client'
 import { useEffect, useState } from 'react'
+import { ForgeMark } from '@/components/forge-mark'
 
 const TAGLINES = [
   'Build something new with Forge',
@@ -18,15 +19,7 @@ export function Welcome({ userName }: { userName: string | null }) {
 
   return (
     <div className="animate-in fade-in mb-8 flex flex-col items-center text-center duration-1000">
-      <div className="flex h-12 w-12 items-center justify-center">
-        <img
-          src="/logo.png"
-          alt="Forge"
-          width={48}
-          height={48}
-          className="h-12 w-12 rounded-2xl object-cover"
-        />
-      </div>
+      <ForgeMark size={48} />
       <div className="relative mt-5 h-6 w-full">
         {items.map((item, i) => (
           <span

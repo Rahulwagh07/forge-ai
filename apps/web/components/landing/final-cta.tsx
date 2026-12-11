@@ -21,7 +21,7 @@ export function FinalCta() {
           </p>
         </Reveal>
         <Reveal delay={90}>
-          <StartBuildingButton />
+          <StartBuildingButton label="Start building" />
         </Reveal>
       </div>
     </section>

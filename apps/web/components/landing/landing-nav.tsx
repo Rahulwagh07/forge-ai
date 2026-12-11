@@ -1,7 +1,8 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { LoginButton } from './login-modal'
+import { LoginDialog } from './login-modal'
+import { ForgeMark } from '@/components/forge-mark'
 
 const LINKS = [
   { label: 'How it works', href: '/#workflow' },
@@ -9,21 +10,9 @@ const LINKS = [
   { label: 'Examples', href: '/#examples' },
 ]
 
-export function ForgeMark() {
-  return (
-    <img
-      src="/logo-mark.png"
-      alt=""
-      width={24}
-      height={24}
-      className="size-6 shrink-0 object-contain"
-      aria-hidden="true"
-    />
-  )
-}
-
 export function LandingNav() {
   const [open, setOpen] = useState(false)
+  const [loginOpen, setLoginOpen] = useState(false)
 
   useEffect(() => {
     if (!open) return
@@ -45,6 +34,18 @@ export function LandingNav() {
 
   const button =
     'inline-flex min-h-10 items-center justify-center rounded-full px-4 py-2 text-sm transition-transform hover:-translate-y-px'
+  const loginButton = (
+    <button
+      type="button"
+      className={`${button} bg-brand-accent text-brand-accent-foreground`}
+      onClick={() => {
+        setOpen(false)
+        setLoginOpen(true)
+      }}
+    >
+      Login
+    </button>
+  )
 
   return (
     <nav
@@ -58,7 +59,7 @@ export function LandingNav() {
             href="#top"
             aria-label="Forge home"
           >
-            <ForgeMark />
+            <ForgeMark decorative />
             <span className="font-[var(--font-marketing)] text-lg leading-none">Forge</span>
           </a>
           <div className="flex items-center gap-1 max-lg:hidden">
@@ -73,12 +74,7 @@ export function LandingNav() {
             ))}
           </div>
         </div>
-        <div className="max-lg:hidden">
-          <LoginButton
-            label="Login"
-            className={`${button} bg-brand-accent text-brand-accent-foreground`}
-          />
-        </div>
+        <div className="max-lg:hidden">{loginButton}</div>
         <button
           className={`${button} bg-transparent px-3 lg:hidden`}
           onClick={() => setOpen((value) => !value)}
@@ -117,15 +113,11 @@ export function LandingNav() {
                 {link.label}
               </a>
             ))}
-            <div className="mt-8" onClick={() => setOpen(false)}>
-              <LoginButton
-                label="Login"
-                className={`${button} bg-brand-accent text-brand-accent-foreground`}
-              />
-            </div>
+            <div className="mt-8">{loginButton}</div>
           </nav>
         </div>
       )}
+      <LoginDialog open={loginOpen} onOpenChange={setLoginOpen} />
     </nav>
   )
 }
