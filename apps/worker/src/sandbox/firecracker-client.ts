@@ -1,0 +1,228 @@
+import { type KeyObject, randomUUID, sign } from 'node:crypto'
+import { type IncomingMessage, request } from 'node:http'
+import { z } from 'zod'
+
+export interface FirecrackerBinding {
+  host: { runner_id: string; boot_id: string }
+  attempt_id: string
+  reservation_id: string
+  generation: number
+}
+
+export interface FirecrackerResources {
+  vcpus: number
+  memory_mib: number
+  workspace_bytes: number
+}
+
+const VERSION = 1
+const GRANT_MS = 25_000
+const MAX_FILE = 8 * 1024 * 1024
+const MAX_OUTPUT = 1024 * 1024
+const MAX_FRAME = 20 * 1024
+const EMPTY = Buffer.alloc(0)
+const DOMAIN = Buffer.from('forge-firecracker-control-v1\0POST ')
+
+const streamFrame = z.object({
+  version: z.literal(VERSION),
+  body: z.discriminatedUnion('type', [
+    z.object({ type: z.literal('started') }),
+    z.object({
+      type: z.literal('output'),
+      channel: z.enum(['stdout', 'stderr']),
+      data: z.array(z.number().int().min(0).max(255)).min(1).max(4096),
+    }),
+    z.object({
+      type: z.literal('exit'),
+      code: z.number().int().nullable(),
+      signal: z.number().int().nullable(),
+      outcome: z.enum(['exited', 'cancelled', 'timed_out']),
+      truncated: z.boolean(),
+    }),
+    z.object({ type: z.literal('error'), reason: z.string() }),
+  ]),
+})
+
+type CommandExit = Extract<z.infer<typeof streamFrame>['body'], { type: 'exit' }>
+
+export interface FirecrackerCommandOptions {
+  operationId?: string
+  timeoutMs: number
+  signal?: AbortSignal
+  onOutput?: (channel: 'stdout' | 'stderr', data: Buffer) => void
+}
+
+/** Uses the private runner API for an already issued reservation. */
+export class FirecrackerClient {
+  constructor(
+    private readonly socketPath: string,
+    private readonly privateKey: KeyObject,
+    private readonly binding: FirecrackerBinding,
+  ) {}
+
+  async create(
+    operationId: string,
+    releaseSha256: readonly number[],
+    resources: FirecrackerResources,
+  ) {
+    await this.lifecycle('create', operationId, { release_sha256: releaseSha256, resources })
+  }
+
+  async destroy(operationId: string) {
+    await this.lifecycle('destroy', operationId)
+  }
+
+  async execute(argv: string[], options: FirecrackerCommandOptions) {
+    const operationId = options.operationId ?? randomUUID()
+    const response = await this.call(
+      '/v1/guest/execute',
+      {
+        binding: this.binding,
+        operation_id: operationId,
+        payload: { argv, timeout_ms: options.timeoutMs },
+      },
+      options.signal,
+    )
+    const stdout: Buffer[] = []
+    const stderr: Buffer[] = []
+    let bytes = 0
+    let started = false
+    let exit: CommandExit | undefined
+    try {
+      for await (const line of lines(response)) {
+        const frame = streamFrame.parse(JSON.parse(line)).body
+        if (frame.type === 'error')
+          throw new Error(`firecracker guest operation failed: ${frame.reason}`)
+        if (exit || (frame.type === 'started' ? started : !started)) {
+          throw new Error('unexpected guest stream frame')
+        }
+        if (frame.type === 'started') started = true
+        if (frame.type === 'output') {
+          const chunk = Buffer.from(frame.data)
+          bytes += chunk.length
+          if (bytes > MAX_OUTPUT) throw new Error('firecracker guest output exceeds limit')
+          const target = frame.channel === 'stdout' ? stdout : stderr
+          target.push(chunk)
+          options.onOutput?.(frame.channel, chunk)
+        }
+        if (frame.type === 'exit') exit = frame
+      }
+      if (!exit) throw new Error('firecracker command ended without an exit status')
+      return { ...exit, stdout: Buffer.concat(stdout), stderr: Buffer.concat(stderr) }
+    } finally {
+      response.destroy()
+    }
+  }
+
+  async upload(path: string, content: Uint8Array, operationId?: string) {
+    if (content.byteLength > MAX_FILE) throw new Error('firecracker guest upload exceeds limit')
+    await this.receive(
+      '/v1/guest/upload',
+      { path, base64: Buffer.from(content).toString('base64') },
+      0,
+      operationId,
+    )
+  }
+
+  async download(path: string): Promise<Buffer> {
+    return this.receive('/v1/guest/download', { path }, MAX_FILE)
+  }
+
+  async cancel(operationId: string) {
+    await this.receive('/v1/guest/cancel', { command: operationId }, 0)
+  }
+
+  async shutdown() {
+    await this.receive('/v1/guest/shutdown', {}, 0)
+  }
+
+  private async lifecycle(operation: 'create' | 'destroy', operationId: string, data = {}) {
+    const response = await this.call(`/v1/attempts/${operation}`, {
+      binding: this.binding,
+      operation_id: operationId,
+      action: { operation, ...data },
+    })
+    await read(response, MAX_FRAME)
+  }
+
+  private async receive(
+    path: string,
+    payload: object,
+    limit: number,
+    operationId: string = randomUUID(),
+  ) {
+    return read(
+      await this.call(path, { binding: this.binding, operation_id: operationId, payload }),
+      limit,
+    )
+  }
+
+  private async call(path: string, body: object, signal?: AbortSignal): Promise<IncomingMessage> {
+    const bytes = Buffer.from(JSON.stringify({ version: VERSION, body }))
+    const expiry = Date.now() + GRANT_MS
+    const timestamp = Buffer.alloc(8)
+    timestamp.writeBigUInt64BE(BigInt(expiry))
+    const message = Buffer.concat([DOMAIN, Buffer.from(`${path}\0`), timestamp, bytes])
+    const signature = sign(null, message, this.privateKey).toString('hex')
+    const deadline = AbortSignal.timeout(GRANT_MS)
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request(
+        {
+          socketPath: this.socketPath,
+          path,
+          method: 'POST',
+          signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+          headers: {
+            'content-type': 'application/json',
+            'content-length': bytes.length,
+            'x-forge-expires-ms': expiry,
+            'x-forge-signature': signature,
+          },
+        },
+        resolve,
+      )
+      req.once('error', reject)
+      req.end(bytes)
+    })
+    if (!response.statusCode || response.statusCode >= 300) {
+      response.destroy()
+      throw new Error(`firecracker runner returned HTTP ${response.statusCode}`)
+    }
+    return response
+  }
+}
+
+async function read(response: IncomingMessage, limit: number): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  let size = 0
+  try {
+    for await (const bytes of response) {
+      const chunk = Buffer.from(bytes)
+      size += chunk.length
+      if (size > limit) throw new Error('firecracker runner response exceeds limit')
+      chunks.push(chunk)
+    }
+    return Buffer.concat(chunks)
+  } finally {
+    response.destroy()
+  }
+}
+
+async function* lines(response: IncomingMessage) {
+  let remaining = EMPTY
+  for await (const bytes of response) {
+    const chunk = Buffer.from(bytes)
+    let start = 0
+    for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, start)) {
+      if (remaining.length + end - start > MAX_FRAME)
+        throw new Error('firecracker frame exceeds limit')
+      yield Buffer.concat([remaining, chunk.subarray(start, end)]).toString('utf8')
+      remaining = EMPTY
+      start = end + 1
+    }
+    if (remaining.length + chunk.length - start > MAX_FRAME)
+      throw new Error('firecracker frame exceeds limit')
+    remaining = Buffer.concat([remaining, chunk.subarray(start)])
+  }
+  if (remaining.length) throw new Error('incomplete firecracker frame')
+}

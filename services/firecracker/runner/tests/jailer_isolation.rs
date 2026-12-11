@@ -562,3 +562,102 @@ fn guest_agent_streams_transfers_cancels_and_shuts_down() {
     fixture.client("destroy", &intent, 10_000, true);
     fixture.assert_clean(intent.binding);
 }
+
+#[test]
+#[ignore = "requires the WSL worker runtime, root fixture, and real KVM"]
+fn worker_client_controls_guest_through_signed_api() {
+    use ed25519_dalek::SigningKey;
+    use nix::unistd::{Gid, Uid, chown};
+
+    let mut fixture = Fixture::new();
+    let destination = fixture.root.path().join("agent-rootfs");
+    fs::copy(env::var_os("FORGE_AGENT_ROOTFS").unwrap(), &destination).unwrap();
+    fixture.config.release.rootfs = Artifact {
+        source: destination,
+        sha256: hex::decode(env::var("FORGE_AGENT_ROOTFS_SHA256").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    };
+    fixture.config.guest_image = GuestImage::Agent;
+    fixture.enable_controllers();
+    fixture.start();
+    let intent = fixture.intent();
+    let api_dir = fixture.root.path().join("api");
+    let journal = api_dir.join("journal");
+    let socket = api_dir.join("worker.sock");
+    let uid = fixture.config.runner_uid;
+    for path in [&api_dir, &journal] {
+        fs::create_dir(path).unwrap();
+        chown(path, Some(Uid::from_raw(uid)), Some(Gid::from_raw(uid))).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let settings = api_dir.join("settings");
+    fs::write(
+        &settings,
+        serde_json::to_vec(&serde_json::json!({
+            "boot": fixture.config.boot,
+            "worker_key": SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+            "release_sha256": intent.release_sha256,
+            "capacity": intent.resources,
+            "socket": socket,
+            "journal": journal,
+            "jailer_socket": fixture.config.socket,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).unwrap();
+    let uid = uid.to_string();
+    let mut service = KillOnDrop(
+        Command::new("/usr/bin/setpriv")
+            .args(["--reuid", &uid, "--regid", &uid, "--clear-groups"])
+            .arg(env!("CARGO_BIN_EXE_forge-firecracker-worker-api"))
+            .arg(settings)
+            .spawn()
+            .unwrap(),
+    );
+    wait(Duration::from_secs(4), || {
+        assert!(
+            service.0.try_wait().unwrap().is_none(),
+            "worker API failed to start"
+        );
+        socket.exists()
+    });
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let worker = workspace.join("apps/worker");
+    let mut script = KillOnDrop(
+        Command::new("/usr/bin/setpriv")
+            .args(["--reuid", &uid, "--regid", &uid, "--clear-groups"])
+            .arg(env::var_os("FORGE_WORKER_NODE").unwrap())
+            .args(["--import", "tsx/esm", "tests/firecracker-guest-smoke.ts"])
+            .current_dir(worker)
+            .env("FORGE_WORKER_API_SOCKET", socket)
+            .env(
+                "FORGE_WORKER_API_BINDING",
+                serde_json::to_string(&intent.binding).unwrap(),
+            )
+            .env(
+                "FORGE_WORKER_API_RELEASE",
+                serde_json::to_string(&intent.release_sha256).unwrap(),
+            )
+            .spawn()
+            .unwrap(),
+    );
+    wait(Duration::from_secs(25), || {
+        script.0.try_wait().unwrap().is_some_and(|status| {
+            assert!(status.success(), "worker smoke exited with {status}");
+            true
+        })
+    });
+    fixture.assert_clean(intent.binding);
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}

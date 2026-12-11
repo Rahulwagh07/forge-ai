@@ -2,23 +2,31 @@
 use std::{io, os::unix::net::UnixStream, path::PathBuf, time::Instant};
 
 use forge_firecracker_protocol::guest::{
-    Action, Frame, MAX_CHUNK, MAX_FILE, MAX_OUTPUT, Request, wire::Socket,
+    Action, Frame, MAX_CHUNK, MAX_FILE, MAX_OUTPUT, Rejection, Request, wire::Socket,
 };
 use uuid::Uuid;
 
 use crate::firecracker_wire::connect_guest;
 
 pub struct GuestClient {
-    socket: PathBuf,
+    connect: Box<dyn Fn(Instant) -> io::Result<UnixStream>>,
 }
 
 impl GuestClient {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+        Self::from_connector(move |deadline| connect_guest(&socket, deadline))
+    }
+
+    pub(crate) fn from_connector(
+        connect: impl Fn(Instant) -> io::Result<UnixStream> + 'static,
+    ) -> Self {
+        Self {
+            connect: Box::new(connect),
+        }
     }
 
     fn start(&self, id: Uuid, action: Action, deadline: Instant) -> io::Result<Socket<UnixStream>> {
-        let mut socket = Socket::new(connect_guest(&self.socket, deadline)?)?;
+        let mut socket = Socket::new((self.connect)(deadline)?)?;
         socket.hello(&Uuid::new_v4().simple().to_string(), deadline)?;
         socket.send(&Request { id, action }, deadline)?;
         Ok(socket)
@@ -54,11 +62,21 @@ impl GuestClient {
     }
 
     pub fn upload(&self, path: String, contents: &[u8], deadline: Instant) -> io::Result<()> {
+        self.upload_with_id(Uuid::new_v4(), path, contents, deadline)
+    }
+
+    pub(crate) fn upload_with_id(
+        &self,
+        id: Uuid,
+        path: String,
+        contents: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
         let size = contents.len() as u64;
         if size > MAX_FILE {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut socket = self.start(Uuid::new_v4(), Action::Upload { path, size }, deadline)?;
+        let mut socket = self.start(id, Action::Upload { path, size }, deadline)?;
         expect(&mut socket, deadline, |frame| {
             matches!(frame, Frame::Started)
         })?;
@@ -75,7 +93,16 @@ impl GuestClient {
     }
 
     pub fn download(&self, path: String, deadline: Instant) -> io::Result<Vec<u8>> {
-        let mut socket = self.start(Uuid::new_v4(), Action::Download { path }, deadline)?;
+        self.download_with_id(Uuid::new_v4(), path, deadline)
+    }
+
+    pub(crate) fn download_with_id(
+        &self,
+        id: Uuid,
+        path: String,
+        deadline: Instant,
+    ) -> io::Result<Vec<u8>> {
+        let mut socket = self.start(id, Action::Download { path }, deadline)?;
         let Frame::File { size } = receive(&mut socket, deadline)? else {
             return Err(io::ErrorKind::InvalidData.into());
         };
@@ -107,6 +134,10 @@ pub struct CommandOutput {
 }
 
 impl CommandOutput {
+    pub(crate) fn ready(&self) -> io::Result<bool> {
+        self.socket.peer_closed()
+    }
+
     pub fn next(&mut self, deadline: Instant) -> io::Result<Option<Frame>> {
         if self.ended {
             return Ok(None);
@@ -127,9 +158,19 @@ impl CommandOutput {
 
 fn receive(socket: &mut Socket<UnixStream>, deadline: Instant) -> io::Result<Frame> {
     match socket.receive(deadline)? {
-        Frame::Error { reason } => Err(io::Error::other(format!(
-            "guest rejected operation: {reason:?}"
-        ))),
+        Frame::Error { reason } => {
+            let kind = match reason {
+                Rejection::Invalid => io::ErrorKind::InvalidInput,
+                Rejection::Duplicate => io::ErrorKind::AlreadyExists,
+                Rejection::UnknownCommand => io::ErrorKind::NotFound,
+                Rejection::Busy => io::ErrorKind::WouldBlock,
+                Rejection::Failed => io::ErrorKind::Other,
+            };
+            Err(io::Error::new(
+                kind,
+                format!("guest rejected operation: {reason:?}"),
+            ))
+        }
         frame => Ok(frame),
     }
 }

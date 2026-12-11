@@ -1,6 +1,8 @@
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, IoSlice, IoSliceMut, Read, Write},
+    mem::MaybeUninit,
+    os::fd::AsFd,
     os::unix::{
         fs::{FileTypeExt, MetadataExt, PermissionsExt, chown},
         net::{UnixListener, UnixStream},
@@ -15,6 +17,10 @@ use std::{
 
 use forge_firecracker_protocol::control::AttemptBinding;
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{CreateIntent, Host, release::remaining};
@@ -35,6 +41,16 @@ impl JailerHost {
     }
 
     fn send(&self, action: Action, deadline: Instant) -> io::Result<()> {
+        let mut stream = self.request(action, deadline)?;
+        let response = read_frame(&mut stream, deadline)?;
+        match response.as_slice() {
+            b"ok" => Ok(()),
+            b"failed" => Err(io::Error::other("jailer operation failed")),
+            _ => Err(io::Error::other("invalid jailer response")),
+        }
+    }
+
+    fn request(&self, action: Action, deadline: Instant) -> io::Result<UnixStream> {
         let expires_ns = Deadline::send(deadline)?;
         let mut stream = UnixStream::connect(&self.socket)?;
         if getsockopt(&stream, PeerCredentials)?.uid() != 0 {
@@ -45,12 +61,7 @@ impl JailerHost {
         }
         let bytes = serde_json::to_vec(&Request { action, expires_ns })?;
         write_frame(&mut stream, &bytes, deadline)?;
-        let response = read_frame(&mut stream, deadline)?;
-        match response.as_slice() {
-            b"ok" => Ok(()),
-            b"failed" => Err(io::Error::other("jailer operation failed")),
-            _ => Err(io::Error::other("invalid jailer response")),
-        }
+        Ok(stream)
     }
 }
 
@@ -61,6 +72,36 @@ impl Host for JailerHost {
 
     fn destroy(&self, binding: AttemptBinding, deadline: Instant) -> io::Result<()> {
         self.send(Action::Destroy(binding), deadline)
+    }
+
+    fn connect_guest(&self, binding: AttemptBinding, deadline: Instant) -> io::Result<UnixStream> {
+        let stream = self.request(Action::OpenGuest(binding), deadline)?;
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        let mut marker = [0];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut ancillary = RecvAncillaryBuffer::new(&mut space);
+        let message = recvmsg(
+            &stream,
+            &mut [IoSliceMut::new(&mut marker)],
+            &mut ancillary,
+            RecvFlags::CMSG_CLOEXEC,
+        )?;
+        let mut descriptors = ancillary
+            .drain()
+            .flat_map(|entry| match entry {
+                RecvAncillaryMessage::ScmRights(fds) => Some(fds),
+                _ => None,
+            })
+            .flatten();
+        let fd = descriptors.next().ok_or(io::ErrorKind::PermissionDenied)?;
+        if message.bytes != 1
+            || marker != [1]
+            || message.flags.contains(ReturnFlags::CTRUNC)
+            || descriptors.next().is_some()
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(UnixStream::from(fd))
     }
 }
 
@@ -76,6 +117,7 @@ struct Request {
 enum Action {
     Create(CreateIntent),
     Destroy(AttemptBinding),
+    OpenGuest(AttemptBinding),
 }
 
 pub(super) fn serve(helper: Helper) -> io::Result<()> {
@@ -133,6 +175,26 @@ fn handle(mut stream: UnixStream, helper: &Helper) -> io::Result<()> {
     let result = match request.action {
         Action::Create(intent) => helper.create(intent, deadline),
         Action::Destroy(binding) => helper.destroy(binding, deadline),
+        Action::OpenGuest(binding) => {
+            let guest = helper.connect_guest(binding, deadline)?;
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut ancillary = SendAncillaryBuffer::new(&mut space);
+            let descriptors = [guest.as_fd()];
+            if !ancillary.push(SendAncillaryMessage::ScmRights(&descriptors)) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            stream.set_write_timeout(Some(remaining(deadline.local()?)?))?;
+            if sendmsg(
+                &stream,
+                &[IoSlice::new(&[1])],
+                &mut ancillary,
+                SendFlags::NOSIGNAL,
+            )? != 1
+            {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            return Ok(());
+        }
     };
     let response = if result.is_ok() {
         b"ok".as_slice()

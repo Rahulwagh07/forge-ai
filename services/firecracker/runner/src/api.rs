@@ -21,6 +21,9 @@ use tokio::sync::Semaphore;
 
 use crate::{Failure, Registration, RegistrationStatus, Runner};
 
+#[cfg(target_os = "linux")]
+mod guest;
+
 const MAX_GRANT_TTL: Duration = Duration::from_secs(30);
 const EXPIRES_HEADER: &str = "x-forge-expires-ms";
 const SIGNATURE_HEADER: &str = "x-forge-signature";
@@ -49,7 +52,7 @@ const HEARTBEAT: &str = "/v1/runners/heartbeat";
 
 /// Mount on the private authenticated worker-to-runner transport.
 pub fn attempt_router(runner: Arc<Runner>) -> Router {
-    Router::new()
+    let router = Router::new()
         .route(CREATE.path, post(attempt).layer(Extension(CREATE)))
         .route(INSPECT.path, post(attempt).layer(Extension(INSPECT)))
         .route(DESTROY.path, post(attempt).layer(Extension(DESTROY)))
@@ -57,7 +60,10 @@ pub fn attempt_router(runner: Arc<Runner>) -> Router {
         .layer(Extension(Arc::new(Semaphore::new(
             MAX_CONCURRENT_OPERATIONS,
         ))))
-        .with_state(runner)
+        .with_state(runner.clone());
+    #[cfg(target_os = "linux")]
+    let router = router.merge(guest::router(runner));
+    router
 }
 
 /// Mount separately on the private control-plane listener for this enrollment.

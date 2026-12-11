@@ -45,6 +45,15 @@ pub trait Host: Send + Sync + 'static {
     /// Return success only after verifying that all attempt resources are absent.
     /// Use the binding to derive the same resource identities after a restart.
     fn destroy(&self, binding: AttemptBinding, deadline: Instant) -> io::Result<()>;
+
+    #[cfg(target_os = "linux")]
+    fn connect_guest(
+        &self,
+        _: AttemptBinding,
+        _: Instant,
+    ) -> io::Result<std::os::unix::net::UnixStream> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,6 +61,8 @@ struct Record {
     status: AttemptStatus,
     intent: Option<CreateIntent>,
     destroy_id: Option<Uuid>,
+    #[serde(default)]
+    guest_ready: bool,
 }
 
 pub struct Runner {
@@ -74,6 +85,7 @@ impl Runner {
             {
                 record.status.state = State::Cleaning;
                 record.status.recovery_required = true;
+                record.guest_ready = false;
             }
             Ok(())
         })?;
@@ -87,6 +99,53 @@ impl Runner {
 
     pub(crate) fn worker_key(&self) -> &VerifyingKey {
         &self.config.worker_key
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn guest(
+        self: &std::sync::Arc<Self>,
+        binding: AttemptBinding,
+        shutdown: bool,
+    ) -> crate::guest::GuestClient {
+        let runner = self.clone();
+        crate::guest::GuestClient::from_connector(move |deadline| {
+            let _mutation = runner
+                .begin_mutation(binding.attempt_id)
+                .map_err(io::Error::other)?;
+            let status = runner.status(binding).map_err(io::Error::other)?;
+            let ready = runner
+                .journal
+                .read(|records| records[&binding.attempt_id].guest_ready)?;
+            if binding.host != runner.config.boot || !ready || status.recovery_required {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if shutdown {
+                runner.journal.update(|records| -> io::Result<()> {
+                    let record = records
+                        .get_mut(&binding.attempt_id)
+                        .ok_or(io::ErrorKind::NotFound)?;
+                    record.guest_ready = false;
+                    record.status.state = State::Cleaning;
+                    record.status.recovery_required = true;
+                    Ok(())
+                })?;
+            }
+            runner.host.connect_guest(binding, deadline)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn authorize_guest(&self, binding: AttemptBinding) -> Result<(), Failure> {
+        let status = self.status(binding)?;
+        if binding.host != self.config.boot
+            || status.recovery_required
+            || !self
+                .journal
+                .read(|records| records[&binding.attempt_id].guest_ready)?
+        {
+            return Err(ControlError::StaleOwnership.into());
+        }
+        Ok(())
     }
 
     /// Retry cleanup of interrupted work, including work owned by a previous
@@ -227,6 +286,7 @@ impl Runner {
                     },
                     intent: Some(intent.clone()),
                     destroy_id: None,
+                    guest_ready: false,
                 },
             );
             Ok(None)
@@ -239,7 +299,13 @@ impl Runner {
             let _ = self.cleanup(binding, deadline);
             return Err(ControlError::TemporarilyUnavailable.into());
         }
-        self.status(binding)
+        self.journal.update(|records| {
+            let record = records
+                .get_mut(&binding.attempt_id)
+                .ok_or(ControlError::NotFound)?;
+            record.guest_ready = true;
+            Ok(record.status)
+        })
     }
 
     fn destroy(
@@ -268,6 +334,7 @@ impl Runner {
                 },
                 intent: None,
                 destroy_id: None,
+                guest_ready: false,
             });
             if record.status.binding != binding {
                 return Err(ControlError::StaleOwnership.into());
@@ -281,6 +348,7 @@ impl Runner {
             }
             record.status.state = transition(record.status.state, Observation::CleanupRequested)?;
             record.status.recovery_required = true;
+            record.guest_ready = false;
             Ok(None)
         })?;
         if let Some(status) = ended {

@@ -129,6 +129,30 @@ pub(super) struct Helper {
 }
 
 impl Helper {
+    pub fn connect_guest(
+        &self,
+        binding: AttemptBinding,
+        deadline: Deadline,
+    ) -> io::Result<std::os::unix::net::UnixStream> {
+        let paths = self.paths(binding)?;
+        let _change = self.begin(&paths.id)?;
+        if binding.host != self.config.boot
+            || !matches!(self.config.guest_image, GuestImage::Agent)
+            || lock(&self.recovered)?.contains(&paths.id)
+            || !self.journal.read(|records| {
+                records
+                    .get(&paths.id)
+                    .is_some_and(|entry| entry.binding == binding)
+            })?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        wire::connect_guest(
+            &paths.jail.join("root").join(VSOCK_SOCKET),
+            deadline.local()?,
+        )
+    }
+
     pub fn open(config: HelperConfig, executable: PathBuf) -> io::Result<Self> {
         if !geteuid().is_root()
             || config.runner_uid == 0
