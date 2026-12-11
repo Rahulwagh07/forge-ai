@@ -1,6 +1,6 @@
 import { Reveal } from './reveal'
 import { StartBuildingButton } from './google-cta'
-import { BlockGarden } from './block-garden'
+import { ForgeWorld } from './forge-world'
 
 export function Hero() {
   return (
@@ -9,8 +9,8 @@ export function Hero() {
       id="demo"
       aria-labelledby="hero-h"
     >
-      <div className="grid w-full max-w-7xl items-center gap-4 px-10 py-16 max-lg:px-6 max-lg:pt-12 max-lg:pb-6 lg:grid-cols-[1.05fr_1fr]">
-        <div className="flex flex-col items-center text-center lg:items-start lg:text-left">
+      <div className="flex w-full max-w-7xl flex-col items-center pt-16 max-md:pt-10">
+        <div className="flex flex-col items-center px-6 text-center">
           <Reveal>
             <h1
               className="w-full text-balance text-[clamp(2.2rem,4.6vw,4.25rem)] font-[380] leading-[1.04] tracking-[-0.045em] text-brand-text-primary"
@@ -22,7 +22,7 @@ export function Hero() {
             </h1>
           </Reveal>
           <Reveal delay={80}>
-            <p className="mt-6 max-w-lg text-pretty text-base leading-7 text-brand-text-primary/70">
+            <p className="mt-6 max-w-xl text-pretty text-base leading-7 text-brand-text-primary/70">
               Describe a task. Forge reads your repo, shows its plan before writing a line, edits
               inside an isolated sandbox, runs the tests, and opens a PR for your review.
             </p>
@@ -39,7 +39,7 @@ export function Hero() {
             </div>
           </Reveal>
         </div>
-        <BlockGarden />
+        <ForgeWorld />
       </div>
       <Reveal
         delay={220}
