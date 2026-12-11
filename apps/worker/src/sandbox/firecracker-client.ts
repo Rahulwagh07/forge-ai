@@ -43,6 +43,21 @@ const streamFrame = z.object({
   ]),
 })
 
+const drainStatus = z.object({
+  version: z.literal(VERSION),
+  body: z.object({
+    host: z.object({ runner_id: z.string().uuid(), boot_id: z.string().uuid() }),
+    active_attempts: z.number().int().nonnegative(),
+    cleaning_attempts: z.number().int().nonnegative(),
+  }),
+})
+
+interface CallOptions {
+  signal?: AbortSignal
+  expiresAtMs?: number
+  key?: KeyObject
+}
+
 type CommandExit = Extract<z.infer<typeof streamFrame>['body'], { type: 'exit' }>
 
 export interface FirecrackerCommandOptions {
@@ -64,8 +79,38 @@ export class FirecrackerClient {
     operationId: string,
     releaseSha256: readonly number[],
     resources: FirecrackerResources,
+    leaseExpiresMs?: number,
   ) {
-    await this.lifecycle('create', operationId, { release_sha256: releaseSha256, resources })
+    await this.lifecycle(
+      'create',
+      operationId,
+      { release_sha256: releaseSha256, resources },
+      leaseExpiresMs,
+    )
+  }
+
+  async renew(operationId: string, sequence: number, committedLeaseExpiresMs: number) {
+    if (!Number.isSafeInteger(sequence) || sequence <= 0)
+      throw new Error('invalid firecracker renewal sequence')
+    await this.lifecycle(
+      'renew',
+      operationId,
+      { sequence, lease_expires_ms: committedLeaseExpiresMs },
+      committedLeaseExpiresMs,
+    )
+  }
+
+  async drain(drainKey: KeyObject, operationId: string = randomUUID()) {
+    const response = await this.call(
+      '/v1/runners/drain',
+      {
+        scope: 'drain',
+        host: this.binding.host,
+        operation_id: operationId,
+      },
+      { key: drainKey },
+    )
+    return drainStatus.parse(JSON.parse((await read(response, MAX_FRAME)).toString('utf8'))).body
   }
 
   async destroy(operationId: string) {
@@ -81,7 +126,7 @@ export class FirecrackerClient {
         operation_id: operationId,
         payload: { argv, timeout_ms: options.timeoutMs },
       },
-      options.signal,
+      { signal: options.signal },
     )
     const stdout: Buffer[] = []
     const stderr: Buffer[] = []
@@ -136,12 +181,21 @@ export class FirecrackerClient {
     await this.receive('/v1/guest/shutdown', {}, 0)
   }
 
-  private async lifecycle(operation: 'create' | 'destroy', operationId: string, data = {}) {
-    const response = await this.call(`/v1/attempts/${operation}`, {
-      binding: this.binding,
-      operation_id: operationId,
-      action: { operation, ...data },
-    })
+  private async lifecycle(
+    operation: 'create' | 'destroy' | 'renew',
+    operationId: string,
+    data = {},
+    expiresAtMs?: number,
+  ) {
+    const response = await this.call(
+      `/v1/attempts/${operation}`,
+      {
+        binding: this.binding,
+        operation_id: operationId,
+        action: { operation, ...data },
+      },
+      { expiresAtMs },
+    )
     await read(response, MAX_FRAME)
   }
 
@@ -157,14 +211,22 @@ export class FirecrackerClient {
     )
   }
 
-  private async call(path: string, body: object, signal?: AbortSignal): Promise<IncomingMessage> {
+  private async call(
+    path: string,
+    body: object,
+    { signal, expiresAtMs, key = this.privateKey }: CallOptions = {},
+  ): Promise<IncomingMessage> {
     const bytes = Buffer.from(JSON.stringify({ version: VERSION, body }))
-    const expiry = Date.now() + GRANT_MS
+    const now = Date.now()
+    if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= now)) {
+      throw new Error('invalid or expired firecracker lease')
+    }
+    const expiry = Math.min(now + GRANT_MS, expiresAtMs ?? Number.MAX_SAFE_INTEGER)
     const timestamp = Buffer.alloc(8)
     timestamp.writeBigUInt64BE(BigInt(expiry))
     const message = Buffer.concat([DOMAIN, Buffer.from(`${path}\0`), timestamp, bytes])
-    const signature = sign(null, message, this.privateKey).toString('hex')
-    const deadline = AbortSignal.timeout(GRANT_MS)
+    const signature = sign(null, message, key).toString('hex')
+    const deadline = AbortSignal.timeout(expiry - now)
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
       const req = request(
         {

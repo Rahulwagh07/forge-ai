@@ -129,6 +129,25 @@ pub(super) struct Helper {
 }
 
 impl Helper {
+    pub fn renew(&self, grant: crate::LeaseRenewal, deadline: Deadline) -> io::Result<()> {
+        let paths = self.paths(grant.binding)?;
+        let _change = self.begin(&paths.id)?;
+        if grant.binding.host != self.config.boot
+            || lock(&self.recovered)?.contains(&paths.id)
+            || !self.journal.read(|records| {
+                records
+                    .get(&paths.id)
+                    .is_some_and(|entry| entry.binding == grant.binding)
+            })?
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        super::deadline::renew_guard(
+            &super::deadline::guard_socket(&paths.guard_ready),
+            grant,
+            deadline,
+        )
+    }
     pub fn connect_guest(
         &self,
         binding: AttemptBinding,
@@ -306,6 +325,7 @@ impl Helper {
                 || paths.guard_cgroup.try_exists()?
                 || paths.netns.try_exists()?
                 || paths.guard_ready.try_exists()?
+                || super::deadline::guard_socket(&paths.guard_ready).try_exists()?
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -511,6 +531,7 @@ impl Helper {
                 || paths.jail.try_exists()?
                 || paths.netns.try_exists()?
                 || paths.guard_ready.try_exists()?
+                || super::deadline::guard_socket(&paths.guard_ready).try_exists()?
             {
                 return Err(io::Error::other(
                     "refusing to destroy resources without ownership record",
@@ -538,6 +559,7 @@ impl Helper {
             Err(error) => return Err(error),
         }
         remove_file(&paths.guard_ready)?;
+        remove_file(&super::deadline::guard_socket(&paths.guard_ready))?;
         self.journal.update(|records| -> io::Result<()> {
             records.remove(&paths.id);
             Ok(())

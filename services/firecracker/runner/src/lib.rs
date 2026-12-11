@@ -17,7 +17,7 @@ mod runner;
 
 pub use api::{attempt_router, registration_router};
 pub use registration::{Registration, RegistrationStatus};
-pub use runner::{CreateIntent, Host, Runner, RunnerConfig};
+pub use runner::{CreateIntent, Host, LeaseRenewal, Runner, RunnerConfig};
 
 use forge_firecracker_protocol::control::ControlError;
 

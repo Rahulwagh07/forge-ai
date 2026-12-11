@@ -72,6 +72,7 @@ impl Fixture {
             RunnerConfig {
                 boot,
                 worker_key: SigningKey::from_bytes(&[7; 32]).verifying_key(),
+                drain_key: None,
                 release_sha256: host.host.artifacts.release_digest(),
                 capacity: resources(),
             },

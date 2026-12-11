@@ -23,7 +23,7 @@ use rustix::net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{CreateIntent, Host, release::remaining};
+use crate::{CreateIntent, Host, LeaseRenewal, release::remaining};
 
 use super::{deadline::Deadline, host::Helper};
 
@@ -46,6 +46,7 @@ impl JailerHost {
         match response.as_slice() {
             b"ok" => Ok(()),
             b"failed" => Err(io::Error::other("jailer operation failed")),
+            b"rejected" => Err(io::ErrorKind::PermissionDenied.into()),
             _ => Err(io::Error::other("invalid jailer response")),
         }
     }
@@ -72,6 +73,10 @@ impl Host for JailerHost {
 
     fn destroy(&self, binding: AttemptBinding, deadline: Instant) -> io::Result<()> {
         self.send(Action::Destroy(binding), deadline)
+    }
+
+    fn renew(&self, grant: LeaseRenewal, deadline: Instant) -> io::Result<()> {
+        self.send(Action::Renew(grant), deadline)
     }
 
     fn connect_guest(&self, binding: AttemptBinding, deadline: Instant) -> io::Result<UnixStream> {
@@ -117,6 +122,7 @@ struct Request {
 enum Action {
     Create(CreateIntent),
     Destroy(AttemptBinding),
+    Renew(LeaseRenewal),
     OpenGuest(AttemptBinding),
 }
 
@@ -175,6 +181,7 @@ fn handle(mut stream: UnixStream, helper: &Helper) -> io::Result<()> {
     let result = match request.action {
         Action::Create(intent) => helper.create(intent, deadline),
         Action::Destroy(binding) => helper.destroy(binding, deadline),
+        Action::Renew(grant) => helper.renew(grant, deadline),
         Action::OpenGuest(binding) => {
             let guest = helper.connect_guest(binding, deadline)?;
             let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
@@ -196,10 +203,10 @@ fn handle(mut stream: UnixStream, helper: &Helper) -> io::Result<()> {
             return Ok(());
         }
     };
-    let response = if result.is_ok() {
-        b"ok".as_slice()
-    } else {
-        b"failed".as_slice()
+    let response = match &result {
+        Ok(()) => b"ok".as_slice(),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => b"rejected".as_slice(),
+        Err(_) => b"failed".as_slice(),
     };
     write_frame(&mut stream, response, Instant::now() + IO_TIMEOUT)?;
     result

@@ -1,16 +1,17 @@
 use std::{
     collections::{BTreeMap, HashSet},
     io,
+    num::NonZeroU64,
     path::Path,
     sync::Mutex,
-    time::Instant,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ed25519_dalek::VerifyingKey;
 use forge_firecracker_protocol::{
     control::{
         AttemptAction, AttemptBinding, AttemptOperation, AttemptPermission, AttemptRequest,
-        AttemptStatus, ControlError, Resources, RunnerBoot,
+        AttemptStatus, ControlError, DrainStatus, Resources, RunnerBoot,
     },
     lifecycle::{Observation, State},
 };
@@ -24,6 +25,7 @@ const MAX_ATTEMPTS_PER_BOOT: usize = 2_048;
 pub struct RunnerConfig {
     pub boot: RunnerBoot,
     pub worker_key: VerifyingKey,
+    pub drain_key: Option<VerifyingKey>,
     pub release_sha256: [u8; 32],
     pub capacity: Resources,
 }
@@ -46,6 +48,10 @@ pub trait Host: Send + Sync + 'static {
     /// Use the binding to derive the same resource identities after a restart.
     fn destroy(&self, binding: AttemptBinding, deadline: Instant) -> io::Result<()>;
 
+    fn renew(&self, _: LeaseRenewal, _: Instant) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     #[cfg(target_os = "linux")]
     fn connect_guest(
         &self,
@@ -54,6 +60,15 @@ pub trait Host: Send + Sync + 'static {
     ) -> io::Result<std::os::unix::net::UnixStream> {
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeaseRenewal {
+    pub binding: AttemptBinding,
+    pub operation_id: Uuid,
+    pub sequence: NonZeroU64,
+    pub lease_expires_ms: u64,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -65,17 +80,58 @@ struct Record {
     guest_ready: bool,
 }
 
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RunnerState {
+    attempts: BTreeMap<Uuid, Record>,
+    draining_boot: Option<RunnerBoot>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+enum StoredState {
+    Current(RunnerState),
+    Legacy(BTreeMap<Uuid, Record>),
+}
+
+impl StoredState {
+    fn attempts(&self) -> &BTreeMap<Uuid, Record> {
+        match self {
+            Self::Current(state) => &state.attempts,
+            Self::Legacy(attempts) => attempts,
+        }
+    }
+
+    fn current(&mut self) -> &mut RunnerState {
+        if let Self::Legacy(attempts) = self {
+            *self = Self::Current(RunnerState {
+                attempts: std::mem::take(attempts),
+                draining_boot: None,
+            });
+        }
+        let Self::Current(state) = self else {
+            unreachable!()
+        };
+        state
+    }
+}
+
 pub struct Runner {
     config: RunnerConfig,
-    journal: Journal<BTreeMap<Uuid, Record>>,
+    journal: Journal<StoredState>,
     mutating: Mutex<HashSet<Uuid>>,
     host: Box<dyn Host>,
 }
 
 impl Runner {
     pub fn open(directory: &Path, config: RunnerConfig, host: impl Host) -> io::Result<Self> {
-        let journal = Journal::open(directory, BTreeMap::<Uuid, Record>::new())?;
-        journal.update(|records| -> io::Result<()> {
+        let journal = Journal::open(directory, StoredState::Current(RunnerState::default()))?;
+        journal.update(|stored| -> io::Result<()> {
+            let state = stored.current();
+            if state.draining_boot != Some(config.boot) {
+                state.draining_boot = None;
+            }
+            let records = &mut state.attempts;
             records.retain(|_, record| {
                 record.status.binding.host == config.boot || record.status.state != State::Ended
             });
@@ -101,6 +157,47 @@ impl Runner {
         &self.config.worker_key
     }
 
+    pub(crate) fn drain_key(&self) -> Option<&VerifyingKey> {
+        self.config
+            .drain_key
+            .as_ref()
+            .filter(|key| *key != &self.config.worker_key)
+    }
+
+    pub(crate) fn drain(
+        &self,
+        boot: RunnerBoot,
+        operation_id: Uuid,
+        deadline: Instant,
+    ) -> Result<DrainStatus, Failure> {
+        if boot != self.config.boot {
+            return Err(ControlError::StaleOwnership.into());
+        }
+        if operation_id.is_nil() {
+            return Err(ControlError::InvalidRequest.into());
+        }
+        self.journal.update(|stored| {
+            if deadline <= Instant::now() {
+                return Err(ControlError::PermissionDenied.into());
+            }
+            let state = stored.current();
+            state.draining_boot = Some(boot);
+            let mut status = DrainStatus {
+                host: boot,
+                active_attempts: 0,
+                cleaning_attempts: 0,
+            };
+            for record in state.attempts.values() {
+                match record.status.state {
+                    State::Ended => (),
+                    State::Cleaning => status.cleaning_attempts += 1,
+                    _ => status.active_attempts += 1,
+                }
+            }
+            Ok(status)
+        })
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn guest(
         self: &std::sync::Arc<Self>,
@@ -115,13 +212,15 @@ impl Runner {
             let status = runner.status(binding).map_err(io::Error::other)?;
             let ready = runner
                 .journal
-                .read(|records| records[&binding.attempt_id].guest_ready)?;
+                .read(|state| state.attempts()[&binding.attempt_id].guest_ready)?;
             if binding.host != runner.config.boot || !ready || status.recovery_required {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             if shutdown {
-                runner.journal.update(|records| -> io::Result<()> {
-                    let record = records
+                runner.journal.update(|stored| -> io::Result<()> {
+                    let record = stored
+                        .current()
+                        .attempts
                         .get_mut(&binding.attempt_id)
                         .ok_or(io::ErrorKind::NotFound)?;
                     record.guest_ready = false;
@@ -141,7 +240,7 @@ impl Runner {
             || status.recovery_required
             || !self
                 .journal
-                .read(|records| records[&binding.attempt_id].guest_ready)?
+                .read(|state| state.attempts()[&binding.attempt_id].guest_ready)?
         {
             return Err(ControlError::StaleOwnership.into());
         }
@@ -151,8 +250,9 @@ impl Runner {
     /// Retry cleanup of interrupted work, including work owned by a previous
     /// boot. Recovery runs with local authority rather than a stale grant.
     pub fn recover(&self, deadline: Instant) -> io::Result<()> {
-        let pending = self.journal.read(|records| {
-            records
+        let pending = self.journal.read(|state| {
+            state
+                .attempts()
                 .values()
                 .filter(|record| record.status.recovery_required)
                 .map(|record| record.status.binding)
@@ -163,10 +263,11 @@ impl Runner {
                 .begin_mutation(binding.attempt_id)
                 .map_err(io::Error::other)?;
             // A remote destroy may have completed while we acquired the guard.
-            if self
-                .journal
-                .read(|records| records[&binding.attempt_id].status.recovery_required)?
-            {
+            if self.journal.read(|state| {
+                state.attempts()[&binding.attempt_id]
+                    .status
+                    .recovery_required
+            })? {
                 self.cleanup(binding, deadline).map_err(io::Error::other)?;
             }
         }
@@ -191,8 +292,9 @@ impl Runner {
             operation_id,
             operation,
         };
-        let admitted = self.journal.read(|records| {
-            records
+        let admitted = self.journal.read(|state| {
+            state
+                .attempts()
                 .get(&binding.attempt_id)
                 .map(|record| record.status.binding)
         })?;
@@ -219,8 +321,54 @@ impl Runner {
                 deadline,
             ),
             AttemptAction::Destroy => self.destroy(binding, operation_id, deadline),
+            AttemptAction::Renew {
+                sequence,
+                lease_expires_ms,
+            } => self.renew(
+                LeaseRenewal {
+                    binding,
+                    operation_id,
+                    sequence,
+                    lease_expires_ms,
+                },
+                deadline,
+            ),
             _ => Err(ControlError::InvalidRequest.into()),
         }
+    }
+
+    fn renew(&self, grant: LeaseRenewal, deadline: Instant) -> Result<AttemptStatus, Failure> {
+        let status = self.status(grant.binding)?;
+        if status.recovery_required
+            || !self
+                .journal
+                .read(|state| state.attempts()[&grant.binding.attempt_id].guest_ready)?
+        {
+            return Err(ControlError::StaleOwnership.into());
+        }
+        let now_mono = Instant::now();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| ControlError::TemporarilyUnavailable)?;
+        let left = Duration::from_millis(grant.lease_expires_ms)
+            .checked_sub(now)
+            .filter(|left| !left.is_zero())
+            .ok_or(ControlError::PermissionDenied)?;
+        let capped = now_mono
+            .checked_add(left.min(deadline.saturating_duration_since(now_mono)))
+            .ok_or(ControlError::PermissionDenied)?;
+        if capped <= Instant::now() {
+            return Err(ControlError::PermissionDenied.into());
+        }
+        self.host
+            .renew(grant, capped)
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::PermissionDenied | io::ErrorKind::AlreadyExists => {
+                    Failure(ControlError::OperationConflict)
+                }
+                _ => error.into(),
+            })?;
+        Ok(status)
     }
 
     fn begin_mutation(&self, attempt_id: Uuid) -> Result<Mutation<'_>, Failure> {
@@ -240,7 +388,12 @@ impl Runner {
     fn status(&self, binding: AttemptBinding) -> Result<AttemptStatus, Failure> {
         let status = self
             .journal
-            .read(|records| records.get(&binding.attempt_id).map(|record| record.status))?
+            .read(|state| {
+                state
+                    .attempts()
+                    .get(&binding.attempt_id)
+                    .map(|record| record.status)
+            })?
             .ok_or(ControlError::NotFound)?;
         if status.binding != binding {
             return Err(ControlError::StaleOwnership.into());
@@ -250,7 +403,9 @@ impl Runner {
 
     fn create(&self, intent: CreateIntent, deadline: Instant) -> Result<AttemptStatus, Failure> {
         let binding = intent.binding;
-        let existing = self.journal.update::<_, Failure>(|records| {
+        let existing = self.journal.update::<_, Failure>(|stored| {
+            let state = stored.current();
+            let records = &mut state.attempts;
             if let Some(record) = records.get(&binding.attempt_id) {
                 if record.status.binding != binding {
                     return Err(ControlError::StaleOwnership.into());
@@ -259,6 +414,9 @@ impl Runner {
                     return Ok(Some(record.status));
                 }
                 return Err(ControlError::OperationConflict.into());
+            }
+            if state.draining_boot.is_some() {
+                return Err(ControlError::Draining.into());
             }
             if intent.release_sha256 != self.config.release_sha256 {
                 return Err(ControlError::ImageMismatch.into());
@@ -299,8 +457,10 @@ impl Runner {
             let _ = self.cleanup(binding, deadline);
             return Err(ControlError::TemporarilyUnavailable.into());
         }
-        self.journal.update(|records| {
-            let record = records
+        self.journal.update(|stored| {
+            let record = stored
+                .current()
+                .attempts
                 .get_mut(&binding.attempt_id)
                 .ok_or(ControlError::NotFound)?;
             record.guest_ready = true;
@@ -314,7 +474,8 @@ impl Runner {
         operation_id: Uuid,
         deadline: Instant,
     ) -> Result<AttemptStatus, Failure> {
-        let ended = self.journal.update::<_, Failure>(|records| {
+        let ended = self.journal.update::<_, Failure>(|stored| {
+            let records = &mut stored.current().attempts;
             if !records.contains_key(&binding.attempt_id) {
                 if records.len() >= MAX_ATTEMPTS_PER_BOOT {
                     return Err(ControlError::InsufficientCapacity.into());
@@ -358,8 +519,10 @@ impl Runner {
     }
 
     fn mark_recovery(&self, binding: AttemptBinding) -> Result<(), Failure> {
-        self.journal.update(|records| {
-            let record = records
+        self.journal.update(|stored| {
+            let record = stored
+                .current()
+                .attempts
                 .get_mut(&binding.attempt_id)
                 .ok_or(ControlError::NotFound)?;
             record.status.state = transition(record.status.state, Observation::CleanupRequested)?;
@@ -377,8 +540,10 @@ impl Runner {
             return Err(ControlError::TemporarilyUnavailable.into());
         }
         self.host.destroy(binding, deadline)?;
-        self.journal.update(|records| {
-            let record = records
+        self.journal.update(|stored| {
+            let record = stored
+                .current()
+                .attempts
                 .get_mut(&binding.attempt_id)
                 .ok_or(ControlError::NotFound)?;
             record.status.state = transition(record.status.state, Observation::ResourcesRemoved)?;

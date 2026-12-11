@@ -75,7 +75,10 @@ pub enum AttemptAction {
         resources: Resources,
     },
     Inspect,
-    Renew,
+    Renew {
+        sequence: NonZeroU64,
+        lease_expires_ms: u64,
+    },
     Cancel,
     Destroy,
 }
@@ -109,7 +112,7 @@ impl AttemptRequest {
         let operation = match self.action {
             AttemptAction::Create { .. } => AttemptOperation::Create,
             AttemptAction::Inspect => AttemptOperation::Inspect,
-            AttemptAction::Renew => AttemptOperation::Renew,
+            AttemptAction::Renew { .. } => AttemptOperation::Renew,
             AttemptAction::Cancel => AttemptOperation::Cancel,
             AttemptAction::Destroy => AttemptOperation::Destroy,
         };
@@ -142,6 +145,14 @@ pub struct AttemptStatus {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrainStatus {
+    pub host: RunnerBoot,
+    pub active_attempts: u32,
+    pub cleaning_attempts: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlError {
     InvalidRequest,
@@ -152,6 +163,7 @@ pub enum ControlError {
     ImageMismatch,
     OperationConflict,
     NotFound,
+    Draining,
     TemporarilyUnavailable,
 }
 

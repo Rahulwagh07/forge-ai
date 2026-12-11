@@ -10,13 +10,13 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use forge_firecracker_protocol::control::{AttemptBinding, Resources, RunnerBoot};
 use forge_firecracker_protocol::guest::{Channel, Frame, MAX_OUTPUT, Outcome};
 use forge_firecracker_runner::{
-    CreateIntent, Host,
+    CreateIntent, Host, LeaseRenewal,
     guest::GuestClient,
     jailer::{Artifact, GuestImage, HelperConfig, JailerHost, Release},
 };
@@ -309,6 +309,19 @@ fn jailer_client() {
     let result = match action.as_str() {
         "create" => client.create(&intent, deadline),
         "destroy" => client.destroy(intent.binding, deadline),
+        "renew" => client.renew(
+            LeaseRenewal {
+                binding: intent.binding,
+                operation_id: Uuid::new_v4(),
+                sequence: NonZeroU64::new(1).unwrap(),
+                lease_expires_ms: (SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+                    + Duration::from_millis(ttl_ms))
+                .as_millis()
+                .try_into()
+                .unwrap(),
+            },
+            deadline,
+        ),
         _ => unreachable!("unknown test action"),
     };
     let expect = env::var("FORGE_JAILER_EXPECT_SUCCESS").as_deref() == Ok("1");
@@ -345,8 +358,10 @@ fn watchdog_and_restart_recover_one_jail_while_another_runs() {
     fixture.start();
     let ended = fixture.intent();
     let live = fixture.intent();
+    let initial_expiry = Instant::now() + Duration::from_secs(6);
     fixture.client("create", &ended, 6_000, true);
     fixture.client("create", &live, 20_000, true);
+    fixture.client("renew", &ended, 9_000, true);
     fixture.assert_isolated(ended.binding, 0);
     fixture.assert_isolated(live.binding, 1);
     let (ended_jail, ended_cgroup, _) = fixture.paths(ended.binding);
@@ -366,7 +381,11 @@ fn watchdog_and_restart_recover_one_jail_while_another_runs() {
     pidfd_send_signal(&process, Signal::STOP).unwrap();
     fixture.stop();
 
-    wait(Duration::from_secs(8), || {
+    thread::sleep(
+        (initial_expiry + Duration::from_millis(350)).saturating_duration_since(Instant::now()),
+    );
+    fixture.assert_isolated(ended.binding, 0);
+    wait(Duration::from_secs(10), || {
         fs::read_to_string(ended_cgroup.join("cgroup.events"))
             .unwrap()
             .lines()
@@ -598,6 +617,7 @@ fn worker_client_controls_guest_through_signed_api() {
         serde_json::to_vec(&serde_json::json!({
             "boot": fixture.config.boot,
             "worker_key": SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
+            "drain_key": SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes(),
             "release_sha256": intent.release_sha256,
             "capacity": intent.resources,
             "socket": socket,

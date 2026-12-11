@@ -13,8 +13,8 @@ use axum::{
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use forge_firecracker_protocol::control::{
-    AttemptOperation, AttemptRequest, AttemptStatus, ControlError, Envelope, MAX_BODY_BYTES,
-    RunnerReport, VERSION,
+    AttemptOperation, AttemptRequest, AttemptStatus, ControlError, DrainStatus, Envelope,
+    MAX_BODY_BYTES, RunnerReport, RunnerRequest, VERSION,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -47,6 +47,11 @@ const DESTROY: AttemptEndpoint = AttemptEndpoint {
     path: "/v1/attempts/destroy",
     operation: AttemptOperation::Destroy,
 };
+const RENEW: AttemptEndpoint = AttemptEndpoint {
+    path: "/v1/attempts/renew",
+    operation: AttemptOperation::Renew,
+};
+const DRAIN: &str = "/v1/runners/drain";
 const REGISTER: &str = "/v1/runners/register";
 const HEARTBEAT: &str = "/v1/runners/heartbeat";
 
@@ -56,6 +61,8 @@ pub fn attempt_router(runner: Arc<Runner>) -> Router {
         .route(CREATE.path, post(attempt).layer(Extension(CREATE)))
         .route(INSPECT.path, post(attempt).layer(Extension(INSPECT)))
         .route(DESTROY.path, post(attempt).layer(Extension(DESTROY)))
+        .route(RENEW.path, post(attempt).layer(Extension(RENEW)))
+        .route(DRAIN, post(drain))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(Extension(Arc::new(Semaphore::new(
             MAX_CONCURRENT_OPERATIONS,
@@ -64,6 +71,25 @@ pub fn attempt_router(runner: Arc<Runner>) -> Router {
     #[cfg(target_os = "linux")]
     let router = router.merge(guest::router(runner));
     router
+}
+
+async fn drain(
+    State(runner): State<Arc<Runner>>,
+    Extension(operations): Extension<Arc<Semaphore>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Envelope<DrainStatus>>, Failure> {
+    let key = runner.drain_key().ok_or(ControlError::PermissionDenied)?;
+    let deadline = verify(key, DRAIN, &headers, &bytes)?;
+    let RunnerRequest::Drain { host, operation_id } = Envelope::<RunnerRequest>::decode(&bytes)?
+    else {
+        return Err(ControlError::InvalidRequest.into());
+    };
+    let status = blocking(operations, move || {
+        runner.drain(host, operation_id, deadline)
+    })
+    .await?;
+    Ok(versioned(status))
 }
 
 /// Mount separately on the private control-plane listener for this enrollment.
@@ -207,7 +233,9 @@ impl IntoResponse for Failure {
             | ControlError::ImageMismatch
             | ControlError::OperationConflict => StatusCode::CONFLICT,
             ControlError::InsufficientCapacity => StatusCode::TOO_MANY_REQUESTS,
-            ControlError::TemporarilyUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ControlError::TemporarilyUnavailable | ControlError::Draining => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
         };
         (status, versioned(ErrorResponse { error: self.0 })).into_response()
     }

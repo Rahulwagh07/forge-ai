@@ -86,6 +86,7 @@ fn config(boot: RunnerBoot, signer: &SigningKey) -> RunnerConfig {
     RunnerConfig {
         boot,
         worker_key: signer.verifying_key(),
+        drain_key: Some(SigningKey::from_bytes(&[9; 32]).verifying_key()),
         release_sha256: RELEASE,
         capacity: resources(),
     }
@@ -160,6 +161,73 @@ async fn payload<T: DeserializeOwned>(response: Response) -> T {
         .await
         .unwrap();
     Envelope::<T>::decode(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn drain_is_boot_scoped_and_survives_a_daemon_restart() {
+    let dir = private_dir();
+    // Previous versions stored only the attempt map.
+    std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+    let worker = SigningKey::from_bytes(&[7; 32]);
+    let operator = SigningKey::from_bytes(&[9; 32]);
+    let enrolled = boot(2);
+    let report = |host| RunnerRequest::Drain {
+        host,
+        operation_id: Uuid::from_u128(99),
+    };
+    {
+        let runner = Runner::open(
+            dir.path(),
+            config(enrolled, &worker),
+            Arc::new(HostFixture::default()),
+        )
+        .unwrap();
+        let router = attempt_router(Arc::new(runner));
+        assert_eq!(
+            call(&router, DRAIN, report(enrolled), &worker)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&router, DRAIN, report(boot(3)), &operator)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let status: DrainStatus =
+            payload(call(&router, DRAIN, report(enrolled), &operator).await).await;
+        assert_eq!(status.active_attempts, 0);
+    }
+    {
+        let runner = Runner::open(
+            dir.path(),
+            config(enrolled, &worker),
+            Arc::new(HostFixture::default()),
+        )
+        .unwrap();
+        let router = attempt_router(Arc::new(runner));
+        assert_eq!(
+            call(&router, CREATE.path, create(binding(enrolled)), &worker)
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    let next = boot(3);
+    let runner = Runner::open(
+        dir.path(),
+        config(next, &worker),
+        Arc::new(HostFixture::default()),
+    )
+    .unwrap();
+    let router = attempt_router(Arc::new(runner));
+    assert_eq!(
+        call(&router, CREATE.path, create(binding(next)), &worker)
+            .await
+            .status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

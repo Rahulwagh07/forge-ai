@@ -23,6 +23,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     struct Settings {
         boot: RunnerBoot,
         worker_key: [u8; 32],
+        #[serde(default)]
+        drain_key: Option<[u8; 32]>,
         release_sha256: [u8; 32],
         capacity: Resources,
         socket: PathBuf,
@@ -81,6 +83,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         RunnerConfig {
             boot: config.boot,
             worker_key: VerifyingKey::from_bytes(&config.worker_key)?,
+            drain_key: config
+                .drain_key
+                .as_ref()
+                .map(VerifyingKey::from_bytes)
+                .transpose()?,
             release_sha256: config.release_sha256,
             capacity: config.capacity,
         },

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { createPrivateKey, randomUUID } from 'node:crypto'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { FirecrackerClient, type FirecrackerBinding } from '../src/sandbox/firecracker-client.ts'
 
 const socket = process.env.FORGE_WORKER_API_SOCKET!
@@ -22,7 +23,26 @@ const stale = new FirecrackerClient(socket, key(7), {
 const unauthorized = new FirecrackerClient(socket, key(9), binding)
 const resources = { vcpus: 1, memory_mib: 128, workspace_bytes: 16 * 1024 * 1024 }
 
-await client.create(randomUUID(), digest, resources)
+const initialExpiry = Date.now() + 6500
+await client.create(randomUUID(), digest, resources, initialExpiry)
+const renewalId = randomUUID()
+const renewalExpiry = Date.now() + 16_000
+await assert.rejects(stale.renew(randomUUID(), 1, renewalExpiry), /HTTP 409/)
+await client.renew(renewalId, 2, renewalExpiry)
+await client.renew(renewalId, 2, renewalExpiry)
+await assert.rejects(client.renew(randomUUID(), 1, renewalExpiry), /HTTP 409/)
+await assert.rejects(client.renew(renewalId, 2, renewalExpiry + 1000), /HTTP 409/)
+
+await assert.rejects(client.drain(key(7)), /HTTP 403/)
+const drainId = randomUUID()
+assert.equal((await client.drain(key(8), drainId)).active_attempts, 1)
+await client.renew(randomUUID(), 3, renewalExpiry + 1000)
+const newcomer = new FirecrackerClient(socket, key(7), {
+  ...binding,
+  attempt_id: randomUUID(),
+  reservation_id: randomUUID(),
+})
+await assert.rejects(newcomer.create(randomUUID(), digest, resources), /HTTP 503/)
 await assert.rejects(unauthorized.upload('unauthorized', Buffer.from('no')), /HTTP 403/)
 await assert.rejects(stale.upload('stale', Buffer.from('no')), /HTTP 409/)
 
@@ -70,6 +90,16 @@ await Promise.race([
 ])
 await client.cancel(operationId)
 assert.equal((await running).outcome, 'cancelled')
+await sleep(Math.max(0, initialExpiry + 250 - Date.now()))
+assert.equal(
+  (await client.execute(sh('printf renewed'), { timeoutMs: 2000 })).stdout.toString(),
+  'renewed',
+)
 await client.shutdown()
 await assert.rejects(client.download('input'), /HTTP 409/)
 await client.destroy(randomUUID())
+assert.deepEqual(await client.drain(key(8), drainId), {
+  host: binding.host,
+  active_attempts: 0,
+  cleaning_attempts: 0,
+})
