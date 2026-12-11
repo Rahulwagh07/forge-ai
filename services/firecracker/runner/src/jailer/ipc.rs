@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use forge_firecracker_protocol::control::AttemptBinding;
+use forge_firecracker_protocol::control::{AttemptBinding, RunnerBoot};
 use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
 use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
@@ -38,6 +38,21 @@ pub struct JailerHost {
 impl JailerHost {
     pub fn new(socket: PathBuf) -> Self {
         Self { socket }
+    }
+
+    pub fn check_release(
+        &self,
+        boot: RunnerBoot,
+        release_sha256: [u8; 32],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        self.send(
+            Action::CheckRelease {
+                boot,
+                release_sha256,
+            },
+            deadline,
+        )
     }
 
     fn send(&self, action: Action, deadline: Instant) -> io::Result<()> {
@@ -120,6 +135,10 @@ struct Request {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    CheckRelease {
+        boot: RunnerBoot,
+        release_sha256: [u8; 32],
+    },
     Create(CreateIntent),
     Destroy(AttemptBinding),
     Renew(LeaseRenewal),
@@ -179,6 +198,16 @@ fn handle(mut stream: UnixStream, helper: &Helper) -> io::Result<()> {
     let request: Request = serde_json::from_slice(&bytes)?;
     let deadline = Deadline::receive(request.expires_ns)?;
     let result = match request.action {
+        Action::CheckRelease {
+            boot,
+            release_sha256,
+        } => {
+            if helper.config.boot == boot && helper.config.release_digest() == release_sha256 {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
         Action::Create(intent) => helper.create(intent, deadline),
         Action::Destroy(binding) => helper.destroy(binding, deadline),
         Action::Renew(grant) => helper.renew(grant, deadline),

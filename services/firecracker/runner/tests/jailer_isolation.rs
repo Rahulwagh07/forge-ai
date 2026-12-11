@@ -17,6 +17,7 @@ use forge_firecracker_protocol::control::{AttemptBinding, Resources, RunnerBoot}
 use forge_firecracker_protocol::guest::{Channel, Frame, MAX_OUTPUT, Outcome};
 use forge_firecracker_runner::{
     CreateIntent, Host, LeaseRenewal,
+    artifacts::{self, Manifest, Object, Selection},
     guest::GuestClient,
     jailer::{Artifact, GuestImage, HelperConfig, JailerHost, Release},
 };
@@ -92,6 +93,7 @@ impl Fixture {
             slots: 2,
             guest_image: GuestImage::BootProbe,
             release,
+            guest_cache: None,
         };
         Self {
             root,
@@ -148,7 +150,7 @@ impl Fixture {
                 generation: NonZeroU32::new(1).unwrap(),
             },
             operation_id: Uuid::new_v4(),
-            release_sha256: self.config.release.digest(),
+            release_sha256: self.config.release_digest(),
             resources: Resources {
                 vcpus: NonZeroU16::new(1).unwrap(),
                 memory_mib: NonZeroU32::new(128).unwrap(),
@@ -254,6 +256,63 @@ impl Fixture {
         assert!(!cgroup.try_exists().unwrap());
         assert!(!guard.try_exists().unwrap());
         assert!(!netns.try_exists().unwrap());
+    }
+
+    fn install_agent(&mut self) {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let source = self.root.path().join("guest-source");
+        fs::create_dir(&source).unwrap();
+        let cache = self.root.path().join("guest-cache");
+        fs::create_dir(&cache).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(&self.config.release.kernel.source, source.join("vmlinux")).unwrap();
+        fs::copy(
+            env::var_os("FORGE_AGENT_ROOTFS").unwrap(),
+            source.join("rootfs.ext4"),
+        )
+        .unwrap();
+        let object = |sha256, bytes| Object {
+            sha256,
+            bytes,
+            version_id: "fixture-version".into(),
+        };
+        let rootfs_sha = hex::decode(env::var("FORGE_AGENT_ROOTFS_SHA256").unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let manifest = Manifest {
+            version: 1,
+            architecture: "x86_64".into(),
+            protocol_version: 1,
+            firecracker_version: "1.18.0".into(),
+            source_revision: "a".repeat(40),
+            kernel: object(
+                self.config.release.kernel.sha256,
+                source.join("vmlinux").metadata().unwrap().len(),
+            ),
+            rootfs: object(
+                rootfs_sha,
+                source.join("rootfs.ext4").metadata().unwrap().len(),
+            ),
+            sbom: object([1; 32], 1),
+            provenance: object([2; 32], 1),
+        };
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let signer = SigningKey::from_bytes(&[42; 32]);
+        let selection = Selection {
+            directory: cache,
+            manifest_sha256: Sha256::digest(&bytes).into(),
+            verification_key: signer.verifying_key().to_bytes(),
+        };
+        let signature = signer
+            .sign(&artifacts::signing_input(&bytes).unwrap())
+            .to_bytes();
+        let installed = artifacts::install(&selection, &bytes, &signature, &source).unwrap();
+        self.config.release.rootfs = installed.rootfs;
+        self.config.release.kernel = installed.kernel;
+        self.config.guest_cache = Some(selection);
+        self.config.guest_image = GuestImage::Agent;
     }
 }
 
@@ -427,21 +486,23 @@ fn helper_rejects_missing_cgroup_controls_and_tampered_images() {
 #[ignore = "requires a dedicated root WSL/Linux fixture with KVM and the guest agent image"]
 fn guest_agent_streams_transfers_cancels_and_shuts_down() {
     let mut fixture = Fixture::new();
-    let rootfs =
-        PathBuf::from(env::var_os("FORGE_AGENT_ROOTFS").expect("missing agent root filesystem"));
-    let destination = fixture.root.path().join("agent-rootfs");
-    fs::copy(rootfs, &destination).unwrap();
-    let digest = hex::decode(env::var("FORGE_AGENT_ROOTFS_SHA256").unwrap()).unwrap();
-    fixture.config.release.rootfs = Artifact {
-        source: destination,
-        sha256: digest.try_into().unwrap(),
-    };
-    fixture.config.guest_image = GuestImage::Agent;
+    fixture.install_agent();
     fixture.enable_controllers();
     fixture.start();
     let intent = fixture.intent();
     fixture.client("create", &intent, 29_000, true);
     let (root, cgroup, _) = fixture.paths(intent.binding);
+    assert_eq!(
+        root.join("images/rootfs.ext4").metadata().unwrap().ino(),
+        fixture
+            .config
+            .release
+            .rootfs
+            .source
+            .metadata()
+            .unwrap()
+            .ino(),
+    );
     let client = GuestClient::new(root.join("run/guest.sock"));
     let deadline = || Instant::now() + Duration::from_secs(5);
     let shell = |script: &str| vec!["/bin/sh".into(), "-c".into(), script.into()];
@@ -589,16 +650,7 @@ fn worker_client_controls_guest_through_signed_api() {
     use nix::unistd::{Gid, Uid, chown};
 
     let mut fixture = Fixture::new();
-    let destination = fixture.root.path().join("agent-rootfs");
-    fs::copy(env::var_os("FORGE_AGENT_ROOTFS").unwrap(), &destination).unwrap();
-    fixture.config.release.rootfs = Artifact {
-        source: destination,
-        sha256: hex::decode(env::var("FORGE_AGENT_ROOTFS_SHA256").unwrap())
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    };
-    fixture.config.guest_image = GuestImage::Agent;
+    fixture.install_agent();
     fixture.enable_controllers();
     fixture.start();
     let intent = fixture.intent();

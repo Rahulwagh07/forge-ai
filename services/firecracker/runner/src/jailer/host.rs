@@ -59,6 +59,22 @@ pub struct HelperConfig {
     #[serde(default)]
     pub guest_image: GuestImage,
     pub release: Release,
+    #[serde(default)]
+    pub guest_cache: Option<crate::artifacts::Selection>,
+}
+
+impl HelperConfig {
+    pub fn release_digest(&self) -> [u8; 32] {
+        let assets = self.release.digest();
+        let Some(cache) = &self.guest_cache else {
+            return assets;
+        };
+        let mut hash = Sha256::new();
+        hash.update(b"forge-jailer-cached-release-v1\0");
+        hash.update(assets);
+        hash.update(cache.manifest_sha256);
+        hash.finalize().into()
+    }
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -172,7 +188,7 @@ impl Helper {
         )
     }
 
-    pub fn open(config: HelperConfig, executable: PathBuf) -> io::Result<Self> {
+    pub fn open(mut config: HelperConfig, executable: PathBuf) -> io::Result<Self> {
         if !geteuid().is_root()
             || config.runner_uid == 0
             || !(1..=128).contains(&config.slots)
@@ -195,6 +211,25 @@ impl Helper {
                 .parent()
                 .ok_or_else(|| io::Error::other("socket has no trusted parent"))?,
         )?;
+        if let Some(selection) = &config.guest_cache {
+            trusted(&selection.directory)?;
+            let cached = crate::artifacts::load(selection)?;
+            if cached.kernel.sha256 != config.release.kernel.sha256
+                || cached.rootfs.sha256 != config.release.rootfs.sha256
+                || cached.kernel.source.metadata()?.dev() != config.state_dir.metadata()?.dev()
+                || cached.rootfs.source.metadata()?.dev() != config.state_dir.metadata()?.dev()
+            {
+                return Err(io::Error::other(
+                    "verified guest does not match the selected release or jail volume",
+                ));
+            }
+            config.release.kernel = cached.kernel;
+            config.release.rootfs = cached.rootfs;
+        } else if matches!(config.guest_image, GuestImage::Agent) {
+            return Err(io::Error::other(
+                "agent images require a signed guest cache selection",
+            ));
+        }
         for image in [
             &config.release.jailer,
             &config.release.firecracker,
@@ -302,7 +337,7 @@ impl Helper {
 
     pub fn create(&self, intent: CreateIntent, deadline: Deadline) -> io::Result<()> {
         if intent.binding.host != self.config.boot
-            || intent.release_sha256 != self.config.release.digest()
+            || intent.release_sha256 != self.config.release_digest()
             || intent.binding.attempt_id.is_nil()
             || intent.binding.reservation_id.is_nil()
             || intent.resources.vcpus.get() > MAX_VCPUS
@@ -358,18 +393,20 @@ impl Helper {
         for dir in [&paths.jail, &root, &root.join("images")] {
             mkdir(dir, 0o755)?;
         }
-        self.config.release.kernel.stage(
-            &root.join("images/vmlinux"),
-            64 * MIB,
-            0o444,
-            deadline.local()?,
-        )?;
-        self.config.release.rootfs.stage(
-            &root.join("images/rootfs.ext4"),
-            512 * MIB,
-            0o444,
-            deadline.local()?,
-        )?;
+        for (name, artifact, limit) in [
+            ("images/vmlinux", &self.config.release.kernel, 64 * MIB),
+            ("images/rootfs.ext4", &self.config.release.rootfs, 512 * MIB),
+        ] {
+            let destination = root.join(name);
+            deadline.local()?;
+            if self.config.guest_cache.is_some() {
+                // The verified cache and the jail share a block device. Both
+                // image paths stay root-owned and the guest drive is read-only.
+                fs::hard_link(&artifact.source, destination)?;
+            } else {
+                artifact.stage(&destination, limit, 0o444, deadline.local()?)?;
+            }
+        }
         OpenOptions::new()
             .write(true)
             .create_new(true)

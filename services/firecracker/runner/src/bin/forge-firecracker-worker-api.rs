@@ -78,6 +78,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    let host = JailerHost::new(config.jailer_socket);
+    host.check_release(
+        config.boot,
+        config.release_sha256,
+        Instant::now() + Duration::from_secs(2),
+    )?;
     let runner = Runner::open(
         &config.journal,
         RunnerConfig {
@@ -91,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             release_sha256: config.release_sha256,
             capacity: config.capacity,
         },
-        JailerHost::new(config.jailer_socket),
+        host,
     )?;
     match config.socket.symlink_metadata() {
         Ok(metadata)
