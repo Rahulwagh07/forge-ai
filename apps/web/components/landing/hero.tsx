@@ -1,6 +1,7 @@
 import { Reveal } from './reveal'
 import { StartBuildingButton } from './google-cta'
 import { ForgeWorld } from './forge-world'
+import { SessionPreview } from './session-preview'
 
 export function Hero() {
   return (
@@ -45,11 +46,7 @@ export function Hero() {
         delay={220}
         className="w-[min(75rem,calc(100%-5rem))] pb-4 max-md:w-[calc(100%-4rem)]"
       >
-        <img
-          className="block w-full rounded-xl border border-brand-border"
-          src="/landing/media/dashboard.png"
-          alt=""
-        />
+        <SessionPreview />
       </Reveal>
     </section>
   )

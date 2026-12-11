@@ -16,6 +16,27 @@
   --font-heading: var(--font-sans);
 }
 
+html:has(.landing-root) {
+  scroll-padding-top: 5rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html:has(.landing-root) {
+    scroll-behavior: smooth;
+  }
+
+  .landing-root .session-content {
+    animation: session-enter 260ms ease-out;
+  }
+}
+
+@keyframes session-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
 .landing-root {
   --brand-background: oklch(100% 0 0);
   --brand-surface: oklch(98.2% 0.001 75);
