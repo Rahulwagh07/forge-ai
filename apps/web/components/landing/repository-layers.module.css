@@ -9,6 +9,7 @@
 }
 
 .stack {
+  --angle: -32deg;
   position: absolute;
   width: clamp(12rem, 18vw, 20rem);
   aspect-ratio: 1.65;
@@ -16,13 +17,14 @@
   top: 68%;
 
   transform-style: preserve-3d;
-  transform: translate(-50%, -50%) perspective(950px) rotateX(56deg) rotateZ(-32deg);
+  transform: translate(-50%, calc(-50% + var(--drift, 0px))) perspective(950px)
+    rotateY(var(--yaw, 0deg)) rotateX(calc(56deg + var(--pitch, 0deg))) rotateZ(var(--angle));
   container-type: inline-size;
 }
 
 .stack:last-child {
   left: 88%;
-  transform: translate(-50%, -50%) perspective(950px) rotateX(56deg) rotateZ(32deg);
+  --angle: 32deg;
 }
 
 .sheet {
@@ -63,6 +65,10 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .stack {
+    transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   .sheet:not(:nth-child(2)) {
     animation: assemble 13s ease-in-out infinite;
   }
