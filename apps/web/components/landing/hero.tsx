@@ -1,6 +1,6 @@
 import { Reveal } from './reveal'
 import { StartBuildingButton } from './google-cta'
-import { ForgeWorld } from './forge-world'
+import { RepositoryLayers } from './repository-layers'
 
 export function Hero() {
   return (
@@ -10,7 +10,7 @@ export function Hero() {
       aria-labelledby="hero-h"
     >
       <div className="relative flex w-full flex-col items-center pt-16 pb-12 max-md:pt-10 max-md:pb-8">
-        <ForgeWorld />
+        <RepositoryLayers />
         <div className="relative flex flex-col items-center px-6 text-center">
           <Reveal>
             <h1

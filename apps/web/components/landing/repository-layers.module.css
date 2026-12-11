@@ -1,0 +1,102 @@
+.scene {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+  opacity: 0.44;
+  mask-image: linear-gradient(to right, black 12%, transparent 30%, transparent 70%, black 88%);
+}
+
+.stack {
+  position: absolute;
+  width: clamp(12rem, 18vw, 20rem);
+  aspect-ratio: 1.65;
+  left: 12%;
+  top: 68%;
+
+  transform-style: preserve-3d;
+  transform: translate(-50%, -50%) perspective(950px) rotateX(56deg) rotateZ(-32deg);
+  container-type: inline-size;
+}
+
+.stack:last-child {
+  left: 88%;
+  transform: translate(-50%, -50%) perspective(950px) rotateX(56deg) rotateZ(32deg);
+}
+
+.sheet {
+  --height: 0px;
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border: 1px solid var(--brand-text-muted);
+  border-radius: 4cqw;
+  background: var(--brand-background);
+  box-shadow:
+    0 3px var(--brand-border),
+    0 12px 24px rgb(0 0 0 / 9%);
+  transform: translateZ(var(--height));
+}
+
+.sheet:first-child {
+  --height: -25cqw;
+}
+
+.sheet:last-child {
+  --height: 25cqw;
+}
+
+.title,
+.sheet pre {
+  padding: 3cqw 5cqw;
+  font:
+    4cqw/1.5 ui-monospace,
+    Consolas,
+    monospace;
+}
+
+.title {
+  border-bottom: 1px solid var(--brand-border);
+  background: var(--brand-surface);
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sheet:not(:nth-child(2)) {
+    animation: assemble 13s ease-in-out infinite;
+  }
+
+  .stack:last-child .sheet {
+    animation-delay: -5s;
+  }
+}
+
+@keyframes assemble {
+  0%,
+  18%,
+  100% {
+    transform: translateZ(var(--height));
+  }
+  53%,
+  62% {
+    transform: translateZ(calc(var(--height) * 0.22));
+  }
+}
+
+@media (max-width: 900px) {
+  .scene {
+    opacity: 0.3;
+    mask-image: linear-gradient(to right, black, transparent 21%, transparent 79%, black);
+  }
+
+  .stack {
+    top: 72%;
+    left: 0;
+    width: 25vw;
+  }
+
+  .stack:last-child {
+    left: 100%;
+  }
+}
