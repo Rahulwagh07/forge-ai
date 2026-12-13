@@ -26,6 +26,8 @@ export function loadFirecrackerWorker() {
   if (key.asymmetricKeyType !== 'ed25519')
     throw new Error('Firecracker requires an Ed25519 worker key')
   const storage = settings.checkpoints
+  if (process.env.NODE_ENV === 'production' && storage?.type !== 's3')
+    throw new Error('Production requires S3 checkpoints')
   const checkpointStore =
     storage &&
     new CheckpointStore(
@@ -44,6 +46,15 @@ export function loadFirecrackerWorker() {
     checkpointStore,
     runner: { runnerId: settings.runnerId, bootId: settings.bootId },
     release: [...Buffer.from(settings.releaseSha256, 'hex')],
+    async cleanup(attemptId: string, reservationId: string, generation: number) {
+      const client = new FirecrackerClient(settings.socket, key, {
+        host: { runner_id: settings.runnerId, boot_id: settings.bootId },
+        attempt_id: attemptId,
+        reservation_id: reservationId,
+        generation,
+      })
+      await client.destroy(attemptId)
+    },
     createSandbox(lease: AttemptLease) {
       if (
         !lease.firecracker ||

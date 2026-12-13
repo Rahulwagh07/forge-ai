@@ -19,6 +19,7 @@ export interface WorkerController {
   start(modelUrl?: string, traceStartup?: boolean): Promise<void>
   startupTiming(sessionId: string): StartupTiming | undefined
   stop(): Promise<void>
+  crash(): Promise<void>
 }
 
 export function createWorkerController(): WorkerController {
@@ -132,6 +133,15 @@ export function createWorkerController(): WorkerController {
       return child !== null && child.exitCode === null
     },
     start,
+    async crash() {
+      const running = child
+      if (!running || running.exitCode !== null) throw new Error('Worker is not active')
+      await new Promise<void>((resolve, reject) => {
+        running.once('exit', () => resolve())
+        if (!running.kill('SIGKILL')) reject(new Error('Worker kill failed'))
+      })
+      child = null
+    },
     startupTiming: (sessionId) => startupTimings.get(sessionId),
     stop,
   }

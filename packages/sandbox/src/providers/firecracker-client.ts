@@ -197,7 +197,26 @@ export class FirecrackerClient {
       },
       { expiresAtMs },
     )
-    await read(response, MAX_FRAME)
+    const body = await read(response, MAX_FRAME)
+    if (operation === 'destroy') {
+      const { host, attempt_id, reservation_id, generation } = this.binding
+      z.object({
+        version: z.literal(VERSION),
+        body: z.object({
+          binding: z.object({
+            host: z.object({
+              runner_id: z.literal(host.runner_id),
+              boot_id: z.literal(host.boot_id),
+            }),
+            attempt_id: z.literal(attempt_id),
+            reservation_id: z.literal(reservation_id),
+            generation: z.literal(generation),
+          }),
+          state: z.literal('ended'),
+          recovery_required: z.literal(false),
+        }),
+      }).parse(JSON.parse(body.toString('utf8')))
+    }
   }
 
   private async receive(

@@ -23,7 +23,6 @@ export type FirecrackerPrepareMark =
 export class FirecrackerSandbox implements SandboxHandle {
   private mightExist = false
   private ready = false
-  private readonly destroyId = randomUUID()
   private renewalSequence = 0
   private destroying?: Promise<void>
   private readonly changes = new Map<string, { bytes: number; digest: string }>()
@@ -218,7 +217,7 @@ export class FirecrackerSandbox implements SandboxHandle {
 
   destroy(): Promise<void> {
     if (!this.mightExist) return Promise.resolve()
-    this.destroying ??= this.client.destroy(this.destroyId).then(
+    this.destroying ??= this.client.destroy(this.id).then(
       () => {
         this.mightExist = false
       },

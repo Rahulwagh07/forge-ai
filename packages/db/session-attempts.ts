@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { prisma } from './db'
-import type { Prisma } from './generated/prisma/client'
+import { Prisma } from './generated/prisma/client'
 
 export interface AttemptLease {
   sessionId: string
@@ -28,18 +28,44 @@ export async function claimSessionAttempt(
       `
       if (!slot?.available) return null
     }
+    // Hold the owner lock through reservation and recheck the active cap
+    // in a separate statement after acquiring the lock.
+    const [owner] = runner
+      ? await tx.$queryRaw<{ id: string }[]>`
+      SELECT u."id" FROM "User" u
+      JOIN (
+        SELECT DISTINCT ON (s."userId") s."userId",s."createdAt",s."id" FROM "Session" s
+        WHERE s."status"='QUEUED'
+          AND s."publicationId" IS NULL AND s."nextEligibleAt"<=timezone('UTC',now())
+        ORDER BY s."userId",s."createdAt",s."id"
+      ) q ON q."userId"=u."id"
+      WHERE NOT EXISTS (
+        SELECT FROM "SessionAttempt" a JOIN "Session" active ON active."id"=a."sessionId"
+        WHERE active."userId"=u."id" AND a."status"<>'ENDED'
+      )
+      ORDER BY u."lastDispatchAt" NULLS FIRST,q."createdAt",q."id"
+      LIMIT 1 FOR UPDATE OF u SKIP LOCKED
+    `
+      : []
+    if (runner && !owner) return null
+    const scope = owner ? Prisma.sql`s."userId"=${owner.id}` : Prisma.sql`TRUE`
+    const activeScope = owner
+      ? Prisma.sql`active."userId"=${owner.id}`
+      : Prisma.sql`active."id"=s."id"`
     const [session] = await tx.$queryRaw<{ id: string }[]>`
       SELECT s."id" FROM "Session" s
-      WHERE s."status" = 'QUEUED'
+      WHERE s."status" = 'QUEUED' AND s."publicationId" IS NULL AND ${scope}
         AND s."nextEligibleAt" <= timezone('UTC', clock_timestamp())
         AND NOT EXISTS (
-          SELECT 1 FROM "SessionAttempt" a
-          WHERE a."sessionId" = s."id" AND a."status" <> 'ENDED'
+          SELECT FROM "SessionAttempt" a JOIN "Session" active ON active."id"=a."sessionId"
+          WHERE ${activeScope} AND a."status" <> 'ENDED'
         )
       ORDER BY s."createdAt", s."id"
       LIMIT 1 FOR UPDATE OF s SKIP LOCKED
     `
     if (!session) return null
+    if (owner)
+      await tx.$executeRaw`UPDATE "User" SET "lastDispatchAt"=timezone('UTC',clock_timestamp()) WHERE "id"=${owner.id}`
     const { generation } = await tx.session.update({
       where: { id: session.id },
       data: { status: 'RUNNING', generation: { increment: 1 }, lastActiveAt: new Date() },
@@ -150,7 +176,7 @@ export async function withAttemptLease<T>(
         AND "sessionId" = ${lease.sessionId}
         AND "generation" = ${lease.generation}
         AND "workerId" = ${lease.workerId}
-        AND "status" <> 'ENDED'
+        AND "status" = 'EXECUTING'
         AND "leaseExpiresAt" > timezone('UTC', clock_timestamp())
       FOR UPDATE
     `

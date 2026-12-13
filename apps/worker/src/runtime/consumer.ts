@@ -1,3 +1,4 @@
+import { reconcileRunner } from './reconcile.ts'
 import { randomUUID } from 'node:crypto'
 import { setTimeout } from 'node:timers/promises'
 import {
@@ -63,6 +64,19 @@ export class Consumer {
       ? startCheckpointCleanup(this.firecracker.checkpointStore)
       : undefined
     const controlTimer = setInterval(() => void this.pollControls(), POLL_INTERVAL_MS)
+    let sweep: Promise<void> | undefined
+    const reconcile = () => {
+      const runner = this.firecracker
+      if (runner && !sweep)
+        sweep = reconcileRunner(runner)
+          .then((recovered) => {
+            if (recovered) wake()
+          })
+          .catch(() => log.warn('runner cleanup awaiting confirmation'))
+          .finally(() => {
+            sweep = undefined
+          })
+    }
     let hinted = false
     let waiting: AbortController | undefined
     const hasRoom = () => this.activeProcesses.size < env.WORKER_CONCURRENCY
@@ -70,6 +84,8 @@ export class Consumer {
       hinted = true
       if (hasRoom()) waiting?.abort()
     }
+    const recoveryTimer = this.firecracker ? setInterval(reconcile, 10000) : undefined
+    reconcile()
     const unsubscribe = this.firecracker && onSessionQueued(wake)
     log.info('consumer started', { name: this.name })
     try {
@@ -108,6 +124,8 @@ export class Consumer {
         }
       }
     } finally {
+      clearInterval(recoveryTimer)
+      await sweep
       unsubscribe?.()
       await Promise.all(this.activeProcesses)
       clearInterval(controlTimer)

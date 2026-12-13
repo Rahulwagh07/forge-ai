@@ -58,6 +58,7 @@ enum WorkspaceCheckpointStatus {
 }
 
 model User {
+  lastDispatchAt DateTime?
   id            String               @id @default(cuid())
   googleId      String               @unique
   email         String               @unique
@@ -158,6 +159,7 @@ model Session {
 }
 
 model SessionAttempt {
+  cleanupRetryAt DateTime?
   id              String                @id @default(uuid()) @db.Uuid
   sessionId       String
   session         Session               @relation(fields: [sessionId], references: [id], onDelete: Restrict)

@@ -65,7 +65,7 @@ export function readAttemptControls(workerId: string, attemptIds: string[]) {
     JOIN "GithubInstallation" i ON i."id" = r."installationId"
     WHERE a."id" IN (${Prisma.join(attemptIds.map((id) => Prisma.sql`${id}::uuid`))})
       AND a."workerId" = ${workerId}
-      AND a."status" <> 'ENDED'
+      AND a."status" = 'EXECUTING'
       AND a."leaseExpiresAt" > timezone('UTC', clock_timestamp())
   `
 }
@@ -74,11 +74,13 @@ export function renewAttemptLeases(workerId: string, attemptIds: string[], lease
   return prisma.$queryRaw<{ id: string; expiresAt: Date }[]>`
     UPDATE "SessionAttempt" a
     SET "leaseExpiresAt" = timezone('UTC', clock_timestamp()) + ${leaseMs} * interval '1 millisecond'
-    FROM "Session" s
-    WHERE a."id" IN (${Prisma.join(attemptIds.map((id) => Prisma.sql`${id}::uuid`))})
+    FROM "Session" s JOIN "Repo" r ON r."id"=s."repoId"
+      JOIN "GithubInstallation" i ON i."id"=r."installationId"
+    WHERE i."userId"=s."userId" AND i."revokedAt" IS NULL AND r."removedAt" IS NULL
+      AND a."id" IN (${Prisma.join(attemptIds.map((id) => Prisma.sql`${id}::uuid`))})
       AND a."workerId" = ${workerId}
       AND a."sessionId" = s."id" AND a."generation" = s."generation"
-      AND a."status" <> 'ENDED'
+      AND a."status" = 'EXECUTING'
       AND a."leaseExpiresAt" > timezone('UTC', clock_timestamp())
     RETURNING a."id", a."leaseExpiresAt" AS "expiresAt"
   `
