@@ -5,6 +5,7 @@ import { env } from './env.ts'
 export { FirecrackerClient, RunnerConnection } from './providers/firecracker-client.ts'
 export type {
   FirecrackerBinding,
+  RunnerTlsEndpoint,
   FirecrackerCommandOptions,
   FirecrackerResources,
 } from './providers/firecracker-client.ts'

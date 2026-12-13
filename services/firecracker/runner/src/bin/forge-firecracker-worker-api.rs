@@ -1,4 +1,7 @@
 #[cfg(target_os = "linux")]
+mod worker_api_tls;
+
+#[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::{
@@ -28,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         release_sha256: [u8; 32],
         capacity: Resources,
         socket: PathBuf,
+        tls: Option<worker_api_tls::Settings>,
         journal: PathBuf,
         jailer_socket: PathBuf,
     }
@@ -119,7 +123,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = tokio::net::UnixListener::bind(&config.socket)?;
     fs::set_permissions(&config.socket, fs::Permissions::from_mode(0o600))?;
     runner.recover(Instant::now() + Duration::from_secs(25))?;
-    axum::serve(server, attempt_router(Arc::new(runner))).await?;
+    let app = attempt_router(Arc::new(runner));
+    if let Some(tls) = config.tls {
+        tokio::select! {
+            result = tls.serve(app.clone()) => result?,
+            result = axum::serve(server, app) => result?,
+        }
+    } else {
+        axum::serve(server, app).await?;
+    }
     Ok(())
 }
 

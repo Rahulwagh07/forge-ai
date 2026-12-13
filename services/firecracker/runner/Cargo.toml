@@ -21,6 +21,8 @@ sha2 = "0.10"
 kvm-proof = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
+axum-server = { version = "0.8", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 nix = { version = "0.30", features = ["fs", "mount", "socket", "time", "user"] }
 rustix = { version = "1", features = ["process", "event", "net"] }
 

@@ -11,14 +11,27 @@ import { z } from 'zod'
 import type { AttemptLease } from '@repo/db'
 import { CheckpointStore, checkpointStoreConfig } from './checkpoint-store.ts'
 
-const configSchema = z.strictObject({
-  runnerId: z.uuid(),
-  bootId: z.uuid(),
-  socket: z.string().refine(isAbsolute),
-  releaseSha256: z.string().regex(/^[0-9a-f]{64}$/),
-  keyFile: z.string().refine(isAbsolute),
-  checkpoints: checkpointStoreConfig.optional(),
-})
+const configSchema = z
+  .strictObject({
+    runnerId: z.uuid(),
+    bootId: z.uuid(),
+    socket: z.string().refine(isAbsolute).optional(),
+    tls: z
+      .strictObject({
+        url: z.url(),
+        caFile: z.string().refine(isAbsolute),
+        certFile: z.string().refine(isAbsolute),
+        keyFile: z.string().refine(isAbsolute),
+      })
+      .optional(),
+    releaseSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    keyFile: z.string().refine(isAbsolute),
+    checkpoints: checkpointStoreConfig.optional(),
+  })
+  .refine(
+    (config) => Boolean(config.socket) !== Boolean(config.tls),
+    'Configure exactly one runner transport',
+  )
 
 export function loadFirecrackerWorker() {
   if (!usesFirecracker()) {
@@ -51,7 +64,16 @@ export function loadFirecrackerWorker() {
           )
         : undefined,
     )
-  const connection = new RunnerConnection(settings.socket, key)
+  const tls = settings.tls
+  const endpoint = tls
+    ? {
+        url: new URL(tls.url),
+        ca: readProtected(tls.caFile),
+        cert: readProtected(tls.certFile),
+        key: readProtected(tls.keyFile),
+      }
+    : settings.socket!
+  const connection = new RunnerConnection(endpoint, key)
   const host = { runner_id: settings.runnerId, boot_id: settings.bootId }
   const release = [...Buffer.from(settings.releaseSha256, 'hex')]
   return {
@@ -73,7 +95,7 @@ export function loadFirecrackerWorker() {
     },
     release,
     async cleanup(attemptId: string, reservationId: string, generation: number) {
-      const client = new FirecrackerClient(settings.socket, key, {
+      const client = new FirecrackerClient(endpoint, key, {
         host: { runner_id: settings.runnerId, boot_id: settings.bootId },
         attempt_id: attemptId,
         reservation_id: reservationId,
@@ -89,7 +111,7 @@ export function loadFirecrackerWorker() {
       ) {
         throw new Error('Firecracker attempt does not reserve the configured runner boot')
       }
-      const client = new FirecrackerClient(settings.socket, key, {
+      const client = new FirecrackerClient(endpoint, key, {
         host: { runner_id: settings.runnerId, boot_id: settings.bootId },
         attempt_id: lease.attemptId,
         reservation_id: lease.firecracker.reservationId,

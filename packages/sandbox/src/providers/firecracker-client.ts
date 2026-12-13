@@ -1,5 +1,6 @@
 import { type KeyObject, randomUUID, sign } from 'node:crypto'
 import { type IncomingMessage, request } from 'node:http'
+import { request as requestTls } from 'node:https'
 import { z } from 'zod'
 
 export interface FirecrackerBinding {
@@ -79,11 +80,30 @@ export const guestResources = {
   workspace_bytes: 128 * 1024 ** 2,
 } as const
 
+export interface RunnerTlsEndpoint {
+  url: URL
+  ca: string
+  cert: string
+  key: string
+}
+
 export class RunnerConnection {
   constructor(
-    private readonly socketPath: string,
+    private readonly endpoint: string | RunnerTlsEndpoint,
     private readonly privateKey: KeyObject,
-  ) {}
+  ) {
+    if (
+      typeof endpoint !== 'string' &&
+      (endpoint.url.protocol !== 'https:' ||
+        endpoint.url.username ||
+        endpoint.url.password ||
+        endpoint.url.pathname !== '/' ||
+        endpoint.url.search ||
+        endpoint.url.hash)
+    ) {
+      throw new Error('Runner TLS endpoint must be an HTTPS origin')
+    }
+  }
   async admission(host: FirecrackerBinding['host'], release: readonly number[]) {
     const response = await this.call(
       '/v1/runners/admission',
@@ -135,10 +155,25 @@ export class RunnerConnection {
     const message = Buffer.concat([DOMAIN, Buffer.from(`${path}\0`), timestamp, bytes])
     const signature = sign(null, message, key).toString('hex')
     const deadline = AbortSignal.timeout(expiry - now)
+    const target = this.endpoint
+    const connection =
+      typeof target === 'string'
+        ? { socketPath: target }
+        : {
+            hostname: target.url.hostname,
+            port: target.url.port || 443,
+            ca: target.ca,
+            cert: target.cert,
+            key: target.key,
+            minVersion: 'TLSv1.3' as const,
+            rejectUnauthorized: true,
+            agent: false as const,
+          }
+    const send = typeof target === 'string' ? request : requestTls
     const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      const req = request(
+      const req = send(
         {
-          socketPath: this.socketPath,
+          ...connection,
           path,
           method: 'POST',
           signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
@@ -165,11 +200,11 @@ export class RunnerConnection {
 /** Uses the private runner API for an already issued reservation. */
 export class FirecrackerClient extends RunnerConnection {
   constructor(
-    socketPath: string,
+    endpoint: string | RunnerTlsEndpoint,
     privateKey: KeyObject,
     private readonly binding: FirecrackerBinding,
   ) {
-    super(socketPath, privateKey)
+    super(endpoint, privateKey)
   }
   async create(
     operationId: string,
