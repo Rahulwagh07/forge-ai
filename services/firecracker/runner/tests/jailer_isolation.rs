@@ -113,8 +113,12 @@ impl Fixture {
     fn helper_command(&self) -> Command {
         let config = self.root.path().join("config.json");
         fs::write(&config, serde_json::to_vec(&self.config).unwrap()).unwrap();
-        let mut command = Command::new(self.root.path().join("helper"));
-        command.arg("serve").arg(config);
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "umask 077; exec \"$@\"", "forge-jailer"]);
+        command
+            .arg(self.root.path().join("helper"))
+            .arg("serve")
+            .arg(config);
         command
     }
 
@@ -309,6 +313,10 @@ impl Fixture {
             .sign(&artifacts::signing_input(&bytes).unwrap())
             .to_bytes();
         let installed = artifacts::install(&selection, &bytes, &signature, &source).unwrap();
+        // Simulate a cache created by the older service under its private umask.
+        for path in [&installed.kernel.source, &installed.rootfs.source] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+        }
         self.config.release.rootfs = installed.rootfs;
         self.config.release.kernel = installed.kernel;
         self.config.guest_cache = Some(selection);

@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -71,6 +71,7 @@ impl Artifact {
                 "boot artifact digest mismatch",
             ));
         }
+        target.set_permissions(std::fs::Permissions::from_mode(mode))?;
         Ok(())
     }
 

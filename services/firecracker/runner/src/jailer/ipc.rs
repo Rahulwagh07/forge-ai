@@ -23,7 +23,10 @@ use rustix::net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{CreateIntent, Host, LeaseRenewal, release::remaining};
+use crate::{
+    CreateIntent, Host, LeaseRenewal,
+    release::{pause, remaining},
+};
 
 use super::{deadline::Deadline, host::Helper};
 
@@ -46,13 +49,26 @@ impl JailerHost {
         release_sha256: [u8; 32],
         deadline: Instant,
     ) -> io::Result<()> {
-        self.send(
-            Action::CheckRelease {
-                boot,
-                release_sha256,
-            },
-            deadline,
-        )
+        loop {
+            let result = self.send(
+                Action::CheckRelease {
+                    boot,
+                    release_sha256,
+                },
+                deadline,
+            );
+            match result {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    pause(deadline)?
+                }
+                result => return result,
+            }
+        }
     }
 
     fn send(&self, action: Action, deadline: Instant) -> io::Result<()> {

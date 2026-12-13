@@ -15,10 +15,7 @@ use std::{
 use forge_firecracker_protocol::control::{AttemptBinding, RunnerBoot};
 use nix::{
     mount::umount,
-    sys::{
-        stat::{major, minor},
-        statfs::{CGROUP2_SUPER_MAGIC, statfs},
-    },
+    sys::statfs::{CGROUP2_SUPER_MAGIC, statfs},
     unistd::geteuid,
 };
 use rustix::{
@@ -223,6 +220,13 @@ impl Helper {
                     "verified guest does not match the selected release or jail volume",
                 ));
             }
+            // Older caches installed under umask 077 may contain owner-only images.
+            // Only the verified files gain read access, inside the private cache.
+            for image in [&cached.kernel, &cached.rootfs] {
+                if image.source.metadata()?.permissions().mode() & 0o777 != 0o444 {
+                    fs::set_permissions(&image.source, fs::Permissions::from_mode(0o444))?;
+                }
+            }
             config.release.kernel = cached.kernel;
             config.release.rootfs = cached.rootfs;
         } else if matches!(config.guest_image, GuestImage::Agent) {
@@ -253,12 +257,7 @@ impl Helper {
         }
         cgroup::verify_parent(&config.cgroup_parent)?;
         let device = config.state_dir.metadata()?.dev();
-        let io_device = format!("{}:{}", major(device), minor(device));
-        if !Path::new("/sys/dev/block").join(&io_device).exists() {
-            return Err(io::Error::other(
-                "jail storage must have a cgroup I/O-controllable block device",
-            ));
-        }
+        let io_device = cgroup::io_device(Path::new("/sys/dev/block"), device)?;
         let journal = Journal::open(&config.state_dir, BTreeMap::<String, Allocation>::new())?;
         for name in ["j", "j/firecracker", "n"] {
             let path = config.state_dir.join(name);
@@ -659,7 +658,8 @@ pub(super) fn trusted(path: &Path) -> io::Result<()> {
 }
 
 fn mkdir(path: &Path, mode: u32) -> io::Result<()> {
-    fs::DirBuilder::new().mode(mode).create(path)
+    fs::DirBuilder::new().mode(mode).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
