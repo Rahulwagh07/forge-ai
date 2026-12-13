@@ -1,3 +1,4 @@
+import { queueFull, overloaded } from '@/lib/admission'
 import { createHash } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 import { appendSessionEvent, Prisma, prisma } from '@repo/db'
@@ -79,6 +80,17 @@ export async function POST(request: NextRequest) {
 
     try {
       const dbSession = await prisma.$transaction(async (tx) => {
+        if (await queueFull(tx, userId)) {
+          if (!enqueueKey) return overloaded()
+          const prior = await tx.session.findFirst({
+            where: { ...ownedSessionScope(userId), enqueueKey },
+            select: { id: true, status: true, enqueueDigest: true },
+          })
+          if (!prior) return overloaded()
+          return prior.enqueueDigest === enqueueDigest
+            ? NextResponse.json({ sessionId: prior.id, status: prior.status })
+            : NextResponse.json({ error: 'Idempotency key is already in use' }, { status: 409 })
+        }
         const session = await tx.session.create({
           data: {
             prompt,
@@ -95,6 +107,7 @@ export async function POST(request: NextRequest) {
         await appendSessionEvent(tx, session.id, null, 'queued', {})
         return session
       })
+      if (dbSession instanceof NextResponse) return dbSession
       notifySessionQueue()
       return NextResponse.json(
         { sessionId: dbSession.id, status: dbSession.status },

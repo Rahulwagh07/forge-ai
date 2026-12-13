@@ -1,3 +1,4 @@
+import { queueFull, overloaded } from '@/lib/admission'
 import { NextRequest, NextResponse } from 'next/server'
 import { appendSessionEvent, prisma } from '@repo/db'
 import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
@@ -26,6 +27,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       if (session.status === 'QUEUED') {
         return NextResponse.json({ error: 'Session is not running' }, { status: 400 })
       }
+
+      if (session.status !== 'RUNNING' && (await queueFull(tx, user.data.userId)))
+        return overloaded()
 
       const lastStep = await tx.sessionStep.findFirst({
         where: { sessionId },

@@ -1,7 +1,8 @@
 import 'server-only'
 import { prisma } from '@repo/db'
 import type { SessionStatus } from '@repo/db'
-import { ownedSessionScope } from './auth-guards'
+import { queueFull } from './admission'
+import { lockOwnedSession } from './auth-guards'
 import { notifySessionQueue } from './session-stream'
 
 export async function requeueSession(
@@ -9,23 +10,18 @@ export async function requeueSession(
   userId: string,
   fromStatuses: SessionStatus[],
   nextStatus: SessionStatus,
-): Promise<{ status: string; queued: boolean }> {
-  const updated = await prisma.session.updateMany({
-    where: {
-      id: sessionId,
-      publicationId: null,
-      ...ownedSessionScope(userId),
-      status: { in: fromStatuses },
-    },
-    data: { status: nextStatus, completedAt: null, lastActiveAt: new Date() },
-  })
-  if (updated.count === 0) {
-    const current = await prisma.session.findFirst({
-      where: { id: sessionId, ...ownedSessionScope(userId) },
-      select: { status: true },
+) {
+  const result = await prisma.$transaction(async (tx) => {
+    const session = await lockOwnedSession(tx, sessionId, userId)
+    if (!session || session.publicationId || !fromStatuses.includes(session.status))
+      return { status: session?.status ?? '', queued: false }
+    if (await queueFull(tx, userId)) return null
+    await tx.session.update({
+      where: { id: sessionId },
+      data: { status: nextStatus, completedAt: null, lastActiveAt: new Date() },
     })
-    return { status: current?.status ?? '', queued: false }
-  }
-  if (nextStatus === 'QUEUED') notifySessionQueue()
-  return { status: nextStatus, queued: true }
+    return { status: nextStatus, queued: true }
+  })
+  if (result?.queued) notifySessionQueue()
+  return result
 }

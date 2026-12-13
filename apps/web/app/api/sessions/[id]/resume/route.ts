@@ -1,3 +1,4 @@
+import { overloaded } from '@/lib/admission'
 import { NextResponse } from 'next/server'
 import { requireOwnedSession, requireUser } from '@/lib/auth-guards'
 import { requeueSession } from '@/lib/session-resume'
@@ -28,11 +29,6 @@ export async function POST(request: Request, { params }: { params: Promise<{ id:
   }
 
   // state transition is the idempotency guard: a double click or retry requeues at most once
-  const { status, queued } = await requeueSession(
-    sessionId,
-    user.data.userId,
-    fromStatuses,
-    'QUEUED',
-  )
-  return NextResponse.json({ sessionId, status, queued })
+  const result = await requeueSession(sessionId, user.data.userId, fromStatuses, 'QUEUED')
+  return result ? NextResponse.json({ sessionId, ...result }) : overloaded()
 }
