@@ -62,7 +62,11 @@ export function loadFirecrackerWorker() {
       return !inventory.active_attempts && !inventory.cleaning_attempts
     },
     checkpointStore,
-    runner: { runnerId: settings.runnerId, bootId: settings.bootId },
+    runner: {
+      runnerId: settings.runnerId,
+      bootId: settings.bootId,
+      releaseSha256: settings.releaseSha256,
+    },
     release,
     async cleanup(attemptId: string, reservationId: string, generation: number) {
       const client = new FirecrackerClient(settings.socket, key, {

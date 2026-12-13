@@ -62,9 +62,10 @@ export function readSessionStreamPage(sessionId: string, userId: string, cursor:
   const page = prisma.$queryRaw<ReplayPage[]>`
     SELECT s."generation", s."status", s."eventSequence"::text AS head,
       (SELECT CASE
-         WHEN a."status"='CLEANING' OR a."leaseExpiresAt"<=timezone('UTC',now()) THEN 'Recovering workspace'
+         WHEN a."leaseExpiresAt"<=timezone('UTC',now()) THEN 'Recovering workspace'
+         WHEN a."status"='CLEANING' THEN 'Cleaning up sandbox'
          WHEN a."stopRequestedAt" IS NOT NULL THEN 'Stopping'
-         WHEN s."sandboxId" IS NULL AND a."sandboxRunnerId" IS NOT NULL THEN 'Preparing sandbox'
+         WHEN a."status" IN ('RESERVED','BOOTING') THEN 'Preparing sandbox'
          ELSE NULL END FROM "SessionAttempt" a
        WHERE a."sessionId"=s."id" AND a."status"<>'ENDED' LIMIT 1) AS activity,
       (SELECT to_char(c."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')

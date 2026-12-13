@@ -16,7 +16,12 @@ import { commitProgress, publishEvent } from '../runtime/events.ts'
 import { WorkspaceCheckpointError, WorkspaceCheckpoints } from '../sandbox/checkpoint.ts'
 import type { CheckpointStore } from '../sandbox/checkpoint-store.ts'
 import type { FirecrackerStartupTiming } from '../runtime/startup-timing.ts'
-import { assertActiveAttempt, requireAttemptCleanup, writeAttempt } from '../runtime/attempt.ts'
+import {
+  requireAttempt,
+  assertActiveAttempt,
+  requireAttemptCleanup,
+  writeAttempt,
+} from '../runtime/attempt.ts'
 import { log } from '../runtime/log.ts'
 import { getChangeStats, ensureBaseBranch } from '../sandbox/git/index.ts'
 import {
@@ -69,7 +74,15 @@ export async function runSession(
   const askMode = session.mode === 'ASK'
   const resumeMode = !askMode && session.branchPushed
 
-  await publishEvent(sessionId, { type: 'status', status: 'RUNNING' })
+  if (firecracker) {
+    const { attemptId } = requireAttempt(sessionId)
+    await commitProgress(sessionId, { type: 'sandbox_preparing' }, (tx) =>
+      tx.sessionAttempt.update({
+        where: { id: attemptId, status: 'RESERVED' },
+        data: { status: 'BOOTING' },
+      }),
+    )
+  } else await publishEvent(sessionId, { type: 'status', status: 'RUNNING' })
   firecracker?.timing?.mark('runningCommitted')
 
   try {
@@ -215,22 +228,31 @@ async function prepareSession(
       }
     }
 
-    await writeAttempt(sessionId, (tx) =>
-      tx.session.update({
-        where: { id: sessionId },
-        data: {
-          sandboxId: acquired.sandbox.id,
-          lastActiveAt: new Date(),
-          ...(askMode ? {} : { branchName }),
-          ...(pinnedCommit ? { sandboxBaseCommit: pinnedCommit, baseBranch } : {}),
-        },
-      }),
+    await commitProgress(
+      sessionId,
+      {
+        type: 'sandbox_created',
+        sandboxId: acquired.sandbox.id,
+        branch: branchName,
+      },
+      async (tx) => {
+        if (firecracker) {
+          await tx.sessionAttempt.update({
+            where: { id: requireAttempt(sessionId).attemptId, status: 'BOOTING' },
+            data: { status: 'EXECUTING' },
+          })
+        }
+        await tx.session.update({
+          where: { id: sessionId },
+          data: {
+            sandboxId: acquired.sandbox.id,
+            lastActiveAt: new Date(),
+            ...(askMode ? {} : { branchName }),
+            ...(pinnedCommit ? { sandboxBaseCommit: pinnedCommit, baseBranch } : {}),
+          },
+        })
+      },
     )
-    await publishEvent(sessionId, {
-      type: 'sandbox_created',
-      sandboxId: acquired.sandbox.id,
-      branch: branchName,
-    })
     firecracker?.timing?.mark('workspaceCommitted')
   } catch (error) {
     await destroySandbox(sessionId, acquired.sandbox).catch(() => {})

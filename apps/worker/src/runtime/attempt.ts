@@ -65,7 +65,7 @@ export function readAttemptControls(workerId: string, attemptIds: string[]) {
     JOIN "GithubInstallation" i ON i."id" = r."installationId"
     WHERE a."id" IN (${Prisma.join(attemptIds.map((id) => Prisma.sql`${id}::uuid`))})
       AND a."workerId" = ${workerId}
-      AND a."status" = 'EXECUTING'
+      AND a."status" IN ('RESERVED','BOOTING','EXECUTING')
       AND a."leaseExpiresAt" > timezone('UTC', clock_timestamp())
   `
 }
@@ -80,7 +80,7 @@ export function renewAttemptLeases(workerId: string, attemptIds: string[], lease
       AND a."id" IN (${Prisma.join(attemptIds.map((id) => Prisma.sql`${id}::uuid`))})
       AND a."workerId" = ${workerId}
       AND a."sessionId" = s."id" AND a."generation" = s."generation"
-      AND a."status" = 'EXECUTING'
+      AND a."status" IN ('RESERVED','BOOTING','EXECUTING')
       AND a."leaseExpiresAt" > timezone('UTC', clock_timestamp())
     RETURNING a."id", a."leaseExpiresAt" AS "expiresAt"
   `

@@ -13,7 +13,7 @@ export interface AttemptLease {
 export async function claimSessionAttempt(
   workerId: string,
   leaseMs: number,
-  runner?: { runnerId: string; bootId: string },
+  runner?: { runnerId: string; bootId: string; releaseSha256: string },
 ) {
   return prisma.$transaction(async (tx) => {
     if (runner) {
@@ -86,9 +86,10 @@ export async function claimSessionAttempt(
         generation,
         workerId,
         leaseExpiresAt: clock.expiry,
-        status: 'EXECUTING',
+        status: firecracker ? 'RESERVED' : 'EXECUTING',
         ...(firecracker && {
           sandboxRunnerId: firecracker.runnerId,
+          sandboxReleaseSha256: firecracker.releaseSha256,
           sandboxBootId: firecracker.bootId,
           sandboxReservationId: firecracker.reservationId,
         }),
@@ -103,10 +104,10 @@ export async function claimSessionAttempt(
 }
 
 export async function endSessionAttempt(lease: AttemptLease) {
-  return withAttemptLease(lease, async (tx) => {
+  return lockedAttempt(lease, true, async (tx) => {
     const completed = await tx.sessionAttempt.updateMany({
-      where: { id: lease.attemptId, status: 'EXECUTING' },
-      data: { status: 'ENDED', endedAt: new Date() },
+      where: { id: lease.attemptId, status: lease.firecracker ? 'CLEANING' : 'EXECUTING' },
+      data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null },
     })
     if (completed.count !== 1) throw new AttemptLeaseLostError()
     if (lease.firecracker) {
@@ -162,6 +163,14 @@ export async function withAttemptLease<T>(
   lease: AttemptLease,
   write: (tx: Prisma.TransactionClient) => Promise<T>,
 ): Promise<T> {
+  return lockedAttempt(lease, false, write)
+}
+
+function lockedAttempt<T>(
+  lease: AttemptLease,
+  ending: boolean,
+  write: (tx: Prisma.TransactionClient) => Promise<T>,
+) {
   return prisma.$transaction(async (tx) => {
     const session = await tx.$queryRaw<{ id: string }[]>`
       SELECT "id" FROM "Session"
@@ -176,7 +185,7 @@ export async function withAttemptLease<T>(
         AND "sessionId" = ${lease.sessionId}
         AND "generation" = ${lease.generation}
         AND "workerId" = ${lease.workerId}
-        AND "status" = 'EXECUTING'
+        AND ${ending && lease.firecracker ? Prisma.sql`"status"='CLEANING'` : Prisma.sql`"status" IN ('RESERVED','BOOTING','EXECUTING')`}
         AND "leaseExpiresAt" > timezone('UTC', clock_timestamp())
       FOR UPDATE
     `

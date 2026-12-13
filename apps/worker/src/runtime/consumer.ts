@@ -174,18 +174,22 @@ export class Consumer {
       })
     } finally {
       this.controls.delete(lease.attemptId)
+      if (sandbox && control.valid) {
+        await withAttemptLease(
+          lease,
+          (tx) => tx.$executeRaw`
+          UPDATE "SessionAttempt" SET "status"='CLEANING',
+            "cleanupRetryAt"=timezone('UTC',clock_timestamp())+interval '30 seconds'
+          WHERE "id"=${lease.attemptId}::uuid
+        `,
+        ).catch(() => {
+          control.valid = false
+        })
+      }
       const cleaned = await sandbox?.destroy().then(
         () => true,
         () => false,
       )
-      if (cleaned === false && control.valid) {
-        await withAttemptLease(lease, (tx) =>
-          tx.sessionAttempt.update({
-            where: { id: lease.attemptId },
-            data: { status: 'CLEANING', terminalReason: 'firecracker cleanup unconfirmed' },
-          }),
-        ).catch(() => {})
-      }
       const settled =
         cleaned !== false &&
         control.valid &&

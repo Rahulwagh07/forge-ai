@@ -7,7 +7,11 @@ async function check() {
   assert.equal(url.hostname, '127.0.0.1')
   assert.equal(url.pathname, '/forge_dispatch_test')
   assert.equal(await prisma.user.count(), 0, 'Use an empty migrated test database')
-  const hosts = Array.from({ length: 8 }, () => ({ runnerId: randomUUID(), bootId: randomUUID() }))
+  const hosts = Array.from({ length: 8 }, () => ({
+    runnerId: randomUUID(),
+    bootId: randomUUID(),
+    releaseSha256: 'a'.repeat(64),
+  }))
   const users: string[] = []
   const oldest = new Set<string>()
   try {
@@ -58,9 +62,24 @@ async function check() {
     assert.equal(new Set(claims.map((l) => l.firecracker?.runnerId)).size, 8)
     assert.ok((await race()).every((row) => !row))
     assert.equal(
-      await claimSessionAttempt('spare', 30000, { runnerId: randomUUID(), bootId: randomUUID() }),
+      await claimSessionAttempt('spare', 30000, {
+        runnerId: randomUUID(),
+        bootId: randomUUID(),
+        releaseSha256: 'a'.repeat(64),
+      }),
       null,
     )
+    assert.equal(
+      await prisma.sessionAttempt.count({
+        where: { status: 'RESERVED', sandboxReleaseSha256: 'a'.repeat(64) },
+      }),
+      8,
+    )
+    await prisma.sessionAttempt.updateMany({
+      where: { id: { in: claims.map((c) => c.attemptId) } },
+      data: { status: 'CLEANING' },
+    })
+    assert.ok((await race()).every((row) => !row))
     await Promise.all(claims.map(endSessionAttempt))
     const next = await prisma.user.update({
       where: { id: users[7]! },
@@ -70,6 +89,10 @@ async function check() {
     assert(first)
     assert.equal(first.lease.sessionId, next.id + '-1')
     assert(next.lastDispatchAt)
+    await prisma.sessionAttempt.update({
+      where: { id: first.lease.attemptId },
+      data: { status: 'CLEANING' },
+    })
     await endSessionAttempt(first.lease)
     console.log('Eight owners, eight runner bindings, sixteen claimers and one spare passed')
   } finally {

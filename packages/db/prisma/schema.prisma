@@ -172,6 +172,7 @@ model SessionAttempt {
   endedAt         DateTime?
   terminalReason  String?
   sandboxRunnerId String?              @db.Uuid
+  sandboxReleaseSha256 String?
   sandboxBootId String?                @db.Uuid
   sandboxReservationId String?         @unique @db.Uuid
   checkpoints     WorkspaceCheckpoint[]
