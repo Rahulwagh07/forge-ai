@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { claimSessionAttempt, endSessionAttempt, prisma } from './index.ts'
+import {
+  beginRunnerDrain,
+  claimSessionAttempt,
+  endSessionAttempt,
+  prisma,
+  recordRunnerReady,
+  retireDrainedRunner,
+} from './index.ts'
 
 async function check() {
   const url = new URL(process.env.DATABASE_URL!)
@@ -52,6 +59,16 @@ async function check() {
         })),
       })
     }
+    assert.ok((await Promise.all(hosts.map(recordRunnerReady))).every(Boolean))
+    const replacement = { ...hosts[0]!, bootId: randomUUID() }
+    assert.equal(await recordRunnerReady(replacement), false)
+    assert.equal(await recordRunnerReady({ ...hosts[0]!, releaseSha256: 'b'.repeat(64) }), false)
+    await prisma.runnerEnrollment.update({
+      where: { runnerId_bootId: { runnerId: hosts[0]!.runnerId, bootId: hosts[0]!.bootId } },
+      data: { lastReadyAt: new Date(0) },
+    })
+    assert.equal(await claimSessionAttempt('stale', 30000, hosts[0]!), null)
+    assert.ok(await recordRunnerReady(hosts[0]!))
     const race = () =>
       Promise.all(
         [...hosts, ...hosts].map((runner, i) => claimSessionAttempt('race-' + i, 30000, runner)),
@@ -80,12 +97,23 @@ async function check() {
       data: { status: 'CLEANING' },
     })
     assert.ok((await race()).every((row) => !row))
+    assert.ok(await beginRunnerDrain(hosts[0]!))
+    assert.equal(await retireDrainedRunner(hosts[0]!), false)
+    assert.equal(await recordRunnerReady(replacement), false)
     await Promise.all(claims.map(endSessionAttempt))
+    assert.equal(await claimSessionAttempt('draining', 30000, hosts[0]!), null)
+    assert.ok(await retireDrainedRunner(hosts[0]!))
+    assert.equal(await recordRunnerReady(hosts[0]!), false)
+    assert.ok(await recordRunnerReady(replacement))
+    console.log(
+      'Stale, conflicting and draining boots fenced. Replacement admitted after retirement.',
+    )
+
     const next = await prisma.user.update({
       where: { id: users[7]! },
       data: { lastDispatchAt: new Date(0) },
     })
-    const first = await claimSessionAttempt('next', 30000, hosts[0]!)
+    const first = await claimSessionAttempt('next', 30000, replacement)
     assert(first)
     assert.equal(first.lease.sessionId, next.id + '-1')
     assert(next.lastDispatchAt)
@@ -98,10 +126,13 @@ async function check() {
       where: { id: { in: users } },
       data: { revokedAt: new Date() },
     })
-    assert.equal(await claimSessionAttempt('revoked', 30000, hosts[0]!), null)
+    assert.equal(await claimSessionAttempt('revoked', 30000, replacement), null)
     console.log('Revoked installations cannot reserve queued work')
     console.log('Eight owners, eight runner bindings, sixteen claimers and one spare passed')
   } finally {
+    await prisma.runnerEnrollment.deleteMany({
+      where: { runnerId: { in: hosts.map((host) => host.runnerId) } },
+    })
     await prisma.sessionAttempt.deleteMany({ where: { session: { userId: { in: users } } } })
     await prisma.session.deleteMany({ where: { userId: { in: users } } })
     await prisma.repo.deleteMany({ where: { id: { in: users } } })

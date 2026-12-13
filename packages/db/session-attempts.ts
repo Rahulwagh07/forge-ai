@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { prisma } from './db'
+import { runnerSlotAvailable, type EnrolledRunnerBoot } from './runner-enrollment'
 import { Prisma } from './generated/prisma/client'
 
 export interface AttemptLease {
@@ -13,21 +14,10 @@ export interface AttemptLease {
 export async function claimSessionAttempt(
   workerId: string,
   leaseMs: number,
-  runner?: { runnerId: string; bootId: string; releaseSha256: string },
+  runner?: EnrolledRunnerBoot,
 ) {
   return prisma.$transaction(async (tx) => {
-    if (runner) {
-      const [slot] = await tx.$queryRaw<{ available: boolean }[]>`
-        WITH runner_lock AS MATERIALIZED (
-          SELECT pg_try_advisory_xact_lock(hashtextextended(${runner.runnerId}::text, 0)) AS acquired
-        )
-        SELECT acquired AND NOT EXISTS (
-          SELECT 1 FROM "SessionAttempt"
-          WHERE "sandboxRunnerId" = ${runner.runnerId}::uuid AND "status" <> 'ENDED'
-        ) AS available FROM runner_lock
-      `
-      if (!slot?.available) return null
-    }
+    if (runner && !(await runnerSlotAvailable(tx, runner))) return null
     const authorized = Prisma.sql`EXISTS (
       SELECT FROM "Repo" r JOIN "GithubInstallation" i ON i."id"=r."installationId"
       WHERE r."id"=s."repoId" AND r."removedAt" IS NULL

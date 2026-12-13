@@ -97,6 +97,28 @@ export class RunnerConnection {
       throw new Error('Wrong runner boot')
     return inventory
   }
+  async drainBoot(
+    host: FirecrackerBinding['host'],
+    drainKey: KeyObject,
+    operationId: string = randomUUID(),
+  ) {
+    const response = await this.call(
+      '/v1/runners/drain',
+      {
+        scope: 'drain',
+        host: host,
+        operation_id: operationId,
+      },
+      { key: drainKey },
+    )
+    const status = drainStatus.parse(
+      JSON.parse((await read(response, MAX_FRAME)).toString('utf8')),
+    ).body
+    if (status.host.runner_id !== host.runner_id || status.host.boot_id !== host.boot_id)
+      throw new Error('Wrong runner boot')
+    return status
+  }
+
   protected async call(
     path: string,
     body: object,
@@ -195,16 +217,7 @@ export class FirecrackerClient extends RunnerConnection {
   }
 
   async drain(drainKey: KeyObject, operationId: string = randomUUID()) {
-    const response = await this.call(
-      '/v1/runners/drain',
-      {
-        scope: 'drain',
-        host: this.binding.host,
-        operation_id: operationId,
-      },
-      { key: drainKey },
-    )
-    return drainStatus.parse(JSON.parse((await read(response, MAX_FRAME)).toString('utf8'))).body
+    return this.drainBoot(this.binding.host, drainKey, operationId)
   }
 
   async destroy(operationId: string) {

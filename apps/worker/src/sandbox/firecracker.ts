@@ -52,13 +52,17 @@ export function loadFirecrackerWorker() {
         : undefined,
     )
   const connection = new RunnerConnection(settings.socket, key)
+  const host = { runner_id: settings.runnerId, boot_id: settings.bootId }
   const release = [...Buffer.from(settings.releaseSha256, 'hex')]
   return {
+    drain(drainKeyFile: string) {
+      if (!isAbsolute(drainKeyFile)) throw new Error('Drain key path must be absolute')
+      const drainKey = createPrivateKey(readProtected(drainKeyFile))
+      if (drainKey.asymmetricKeyType !== 'ed25519') throw new Error('Drain key must be Ed25519')
+      return connection.drainBoot(host, drainKey)
+    },
     async available() {
-      const inventory = await connection.admission(
-        { runner_id: settings.runnerId, boot_id: settings.bootId },
-        release,
-      )
+      const inventory = await connection.admission(host, release)
       return !inventory.active_attempts && !inventory.cleaning_attempts
     },
     checkpointStore,

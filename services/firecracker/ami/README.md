@@ -32,6 +32,31 @@ Provision these files on each instance using the control-plane enrollment identi
 
 The cache and jail state must reside on the same local block filesystem. The cache retains two immutable releases so an approved rollback can reuse verified bytes. When full, it rejects further installs. Remove a retired release only after draining the host and confirming no VM uses it. An invalid cache entry blocks startup and requires operator repair.
 
+## Drain and replace an enrolled boot
+
+The worker records readiness in PostgreSQL after its signed admission request
+succeeds against the configured runner socket. Keep the runner ID stable and
+give each new boot a fresh boot ID. An earlier boot holds the runner identity
+until it is retired. An expired readiness report stops new reservations and
+does not release existing ones.
+
+Run the drain command from `apps/worker` with the original boot's
+`FORGE_FIRECRACKER_CONFIG` and the authorized PostgreSQL connection. Supply
+the separate drain key in a private file owned by the operator process.
+
+```bash
+bun run drain-runner /absolute/path/to/drain-key.pem
+```
+
+The command disables database admission before contacting the runner. Keep the
+original boot and its reconciler reachable while outstanding attempts finish.
+Exit code 2 means the drain is in progress. Run the command again after
+cleanup. A successful exit confirms an empty runner inventory and no live
+database reservations. The replacement can then enroll through its own
+configured worker. PostgreSQL retains the old boot identity to reject delayed
+readiness reports. A permanently unreachable host requires separate verified
+termination evidence before any reservation can be released.
+
 ## Compare cached boot with a golden snapshot
 
 Run the ignored benchmark on a disposable Linux x86-64 KVM host with the pinned

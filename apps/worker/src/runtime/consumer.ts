@@ -5,6 +5,7 @@ import {
   claimSessionAttempt,
   endSessionAttempt,
   prisma,
+  recordRunnerReady,
   withAttemptLease,
   type AttemptLease,
 } from '@repo/db'
@@ -19,6 +20,7 @@ import { log } from './log.ts'
 import { onSessionQueued } from './events.ts'
 import { startFirecrackerTiming, startupNow } from './startup-timing.ts'
 
+const READINESS_REPORT_INTERVAL_MS = 5_000
 const POLL_INTERVAL_MS = 1_000
 const LEASE_MS = 120_000
 const RENEW_INTERVAL_MS = 15_000
@@ -77,6 +79,7 @@ export class Consumer {
             sweep = undefined
           })
     }
+    let nextReadinessReport = 0
     let nextWarning = 0
     let hinted = false
     let waiting: AbortController | undefined
@@ -95,8 +98,15 @@ export class Consumer {
         hinted = false
         if (hasRoom()) {
           try {
-            if (this.firecracker && !(await this.firecracker.available()))
-              throw new Error('Runner occupied')
+            if (this.firecracker) {
+              if (!(await this.firecracker.available())) throw new Error('Runner occupied')
+              if (performance.now() >= nextReadinessReport) {
+                const observedAt = performance.now()
+                if (!(await recordRunnerReady(this.firecracker.runner)))
+                  throw new Error('Runner boot is not ready for scheduling')
+                nextReadinessReport = observedAt + READINESS_REPORT_INTERVAL_MS
+              }
+            }
             if (!this.running) break
             const claimStarted = startupNow()
             const claim = await claimSessionAttempt(

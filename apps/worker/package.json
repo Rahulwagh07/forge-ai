@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node --import tsx/esm --watch src/index.ts",
     "start": "node --import tsx/esm src/index.ts",
+    "drain-runner": "node --import tsx/esm src/drain-runner.ts",
     "publisher": "node --import tsx/esm src/publish.ts --watch",
     "check-types": "tsc --noEmit"
   },

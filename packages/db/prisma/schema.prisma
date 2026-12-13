@@ -291,3 +291,19 @@ model Publication {
   @@index([state,createdAt])
   @@index([sessionId,createdAt])
 }
+
+enum RunnerBootState {
+  READY
+  DRAINING
+  RETIRED
+}
+
+model RunnerEnrollment {
+  runnerId String @db.Uuid
+  bootId String @db.Uuid
+  releaseSha256 String
+  state RunnerBootState
+  lastReadyAt DateTime
+
+  @@id([runnerId,bootId])
+}
