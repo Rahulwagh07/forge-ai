@@ -55,8 +55,16 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
    task roles, application secrets, GitHub OIDC deploy role, VPC flow logs.
    Requires `GithubRepository` (owner/repo) and `GithubOidcThumbprint`.
    Deploy once; it is the bootstrap stack.
-2. **`database.yaml`** — private RDS PostgreSQL. Requires database subnets and
-   the database/migration security group IDs from foundation outputs.
+2. **Database — RDS or Neon.** `database.yaml` deploys a private encrypted
+   RDS PostgreSQL instance when you want everything inside the VPC. For an
+   external managed Postgres such as Neon, skip `database.yaml` entirely:
+   create a Neon project in `ap-southeast-2`, copy the **pooled** connection
+   string, and store it in the `forge/<env>/database-url` secret as
+   `postgresql://user:pass@<host>-pooler.<region>.aws.neon.tech/<db>?sslmode=require`.
+   The migration task and all services read `DATABASE_URL` from that secret,
+   so no template changes are needed. Neon compute scales to zero when idle,
+   which suits intermittent beta deployments; expect a cold-start delay on
+   the first query after inactivity.
 3. **`artifacts.yaml`** — checkpoint bucket + KMS, ECR repository, scoped IAM
    policies for the worker and publisher task roles.
 4. **Populate secrets.** Every `forge/<env>/*` secret created by foundation is
