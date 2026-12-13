@@ -134,7 +134,7 @@ export async function prepareReadOnlyCheckout(
       }
       if (
         !path ||
-        /[\\\x00-\x1f\x7f]/.test(path) ||
+        /[\\\p{Cc}]/u.test(path) ||
         path.split('/').some((part) => !part || /^(\.{1,2}|\.git)$/i.test(part))
       ) {
         throw new Error('Checkout contains an unsupported repository entry')
@@ -150,6 +150,7 @@ export async function prepareReadOnlyCheckout(
       MAX_TAR,
       files.map(({ hash }) => hash + '\n').join(''),
     )
+    const originals = new Map<string, Buffer>()
     const tar = pack()
     let offset = 0
     for (const file of files) {
@@ -160,6 +161,7 @@ export async function prepareReadOnlyCheckout(
       const start = offset + header.length
       const end = start + file.size
       if (blobs[end] !== 10) throw new Error('Git returned a truncated checkout object')
+      originals.set(file.path, blobs.subarray(start, end))
       tar.entry(
         { name: file.path, type: 'file', mode: file.mode, size: file.size },
         blobs.subarray(start, end),
@@ -172,7 +174,7 @@ export async function prepareReadOnlyCheckout(
     for await (const chunk of tar) chunks.push(chunk)
     const archive = Buffer.concat(chunks)
     if (archive.length > MAX_TAR) throw new Error('Checkout exceeds guest transfer limit')
-    return { archive, commit }
+    return { archive, commit, originals }
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

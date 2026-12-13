@@ -21,6 +21,8 @@ export async function DELETE(
     return await prisma.$transaction(async (tx) => {
       const session = await lockOwnedSession(tx, sessionId, user.data.userId)
       if (!session) return NextResponse.json({ error: 'Session not found' }, { status: 404 })
+      if (session.publicationId)
+        return NextResponse.json({ error: 'Publication in progress' }, { status: 409 })
 
       const attempts = await tx.sessionAttempt.findMany({
         where: { sessionId },

@@ -29,6 +29,7 @@ export class FirecrackerSandbox implements SandboxHandle {
   private readonly changes = new Map<string, { bytes: number; digest: string }>()
   private revision = 0
   private writable = false
+  private originals = new Map<string, Buffer>()
   private writeUncertain = false
 
   get workspaceRevision() {
@@ -90,7 +91,8 @@ export class FirecrackerSandbox implements SandboxHandle {
     if (bootResult.status === 'rejected') throw bootResult.reason
     if (checkoutResult.status === 'rejected') throw checkoutResult.reason
     signal.throwIfAborted()
-    const { archive, commit } = checkoutResult.value
+    const { archive, commit, originals } = checkoutResult.value
+    this.originals = originals
     const temporary = `.forge-checkout-${randomUUID()}.tar`
     mark?.('transferStarted', { archiveBytes: archive.length, transferBytes: archive.length })
     await this.client.upload(temporary, archive)
@@ -154,7 +156,7 @@ export class FirecrackerSandbox implements SandboxHandle {
       if (data.length !== expected.bytes || fileDigest(data) !== expected.digest) {
         throw new Error('Guest file did not match its confirmed write')
       }
-      files.push({ path, data })
+      files.push({ path, data, original: this.originals.get(path) })
     }
     return files
   }
@@ -252,7 +254,7 @@ function writablePath(path: string) {
   const relative = repoPath(path)
   if (
     Buffer.byteLength(relative) > 768 ||
-    /[\\\x00-\x1f\x7f]/.test(relative) ||
+    /[\\\p{Cc}]/u.test(relative) ||
     relative.split('/').some((part) => /^node_modules$/i.test(part)) ||
     /^\.forge(?:-tool-output|\/tool-output)(?:\/|$)/i.test(relative)
   ) {

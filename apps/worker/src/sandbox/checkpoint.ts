@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import { prisma, type Prisma } from '@repo/db'
+import { buildReview } from './review.ts'
+import { appendSessionEvent, prisma, type Prisma } from '@repo/db'
 import type { FirecrackerSandbox } from '@repo/sandbox'
 import { z } from 'zod'
 import { requireAttempt, writeAttempt, assertActiveAttempt } from '../runtime/attempt.ts'
@@ -31,6 +32,7 @@ export class WorkspaceCheckpointError extends Error {
 export class WorkspaceCheckpoints {
   private readonly scope: string
   private savedRevision = 0
+  private previousReview?: ReturnType<typeof buildReview>
 
   constructor(
     private readonly store: CheckpointStore,
@@ -126,6 +128,7 @@ export class WorkspaceCheckpoints {
     try {
       await assertActiveAttempt(this.sessionId)
       const files = await this.sandbox.captureFiles()
+      const review = buildReview(files)
       const body = Buffer.from(
         JSON.stringify({
           version: FORMAT,
@@ -143,9 +146,10 @@ export class WorkspaceCheckpoints {
       )
       const object = await this.store.put(this.key(id), body)
       return {
-        commit: (tx: Prisma.TransactionClient) => this.commit(tx, id, attemptId, object),
+        commit: (tx: Prisma.TransactionClient) => this.commit(tx, id, attemptId, object, review),
         acknowledge: () => {
           this.savedRevision = revision
+          this.previousReview = review
         },
       }
     } catch (error) {
@@ -168,7 +172,36 @@ export class WorkspaceCheckpoints {
     id: string,
     attemptId: string,
     object: CheckpointObject,
+    review: ReturnType<typeof buildReview>,
   ) {
+    const sessionId = this.sessionId
+    const priorFiles = new Map(this.previousReview?.map((f) => [f.path, f]))
+    const changed = review.filter(
+      (row) => JSON.stringify(priorFiles.get(row.path)) !== JSON.stringify(row),
+    )
+    const retained = new Set(review.map((f) => f.path))
+    const obsolete = [...priorFiles.keys()].filter((path) => !retained.has(path))
+    const replaced = [
+      ...obsolete,
+      ...changed.filter((f) => priorFiles.has(f.path)).map((f) => f.path),
+    ]
+    if (!this.previousReview || replaced.length)
+      await tx.sessionDiffFile.deleteMany({
+        where: { sessionId, ...(this.previousReview ? { path: { in: replaced } } : {}) },
+      })
+    if (changed.length)
+      await tx.sessionDiffFile.createMany({ data: changed.map((row) => ({ ...row, sessionId })) })
+    await appendSessionEvent(tx, sessionId, requireAttempt(sessionId).generation, 'stream', {
+      type: 'diff',
+      files: review.map(({ path, status, additions, deletions, binary, contentTooLarge }) => ({
+        path,
+        status,
+        additions,
+        deletions,
+        binary,
+        contentTooLarge,
+      })),
+    })
     const { eventSequence } = await tx.session.findUniqueOrThrow({
       where: { id: this.sessionId },
       select: { eventSequence: true },

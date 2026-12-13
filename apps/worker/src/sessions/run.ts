@@ -222,7 +222,7 @@ async function prepareSession(
           sandboxId: acquired.sandbox.id,
           lastActiveAt: new Date(),
           ...(askMode ? {} : { branchName }),
-          ...(pinnedCommit ? { sandboxBaseCommit: pinnedCommit } : {}),
+          ...(pinnedCommit ? { sandboxBaseCommit: pinnedCommit, baseBranch } : {}),
         },
       }),
     )

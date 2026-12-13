@@ -74,8 +74,8 @@ export async function lockOwnedSession(
   sessionId: string,
   userId: string,
 ) {
-  const [session] = await tx.$queryRaw<{ status: SessionStatus }[]>`
-    SELECT s."status" FROM "Session" s
+  const [session] = await tx.$queryRaw<{ status: SessionStatus; publicationId: string | null }[]>`
+    SELECT s."status",s."publicationId" FROM "Session" s
     JOIN "Repo" r ON r."id" = s."repoId"
     JOIN "GithubInstallation" i ON i."id" = r."installationId"
     WHERE s."id" = ${sessionId} AND s."userId" = ${userId} AND i."userId" = ${userId}

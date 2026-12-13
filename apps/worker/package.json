@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "node --import tsx/esm --watch src/index.ts",
     "start": "node --import tsx/esm src/index.ts",
+    "publisher": "node --import tsx/esm src/publish.ts --watch",
     "check-types": "tsc --noEmit"
   },
   "dependencies": {
@@ -14,6 +15,7 @@
     "@repo/github": "workspace:*",
     "@repo/redis": "workspace:*",
     "@repo/sandbox": "workspace:*",
+    "diff": "8.0.4",
     "dotenv": "^17.4.2",
     "zod": "^4.5.4"
   },

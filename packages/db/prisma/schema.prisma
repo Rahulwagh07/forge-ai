@@ -132,6 +132,7 @@ model Session {
   branchPushed   Boolean       @default(false)
   baseBranch     String?
   sandboxBaseCommit String?
+  publicationId String? @db.Uuid
   prUrl          String?
   userId         String
   user           User          @relation(fields: [userId], references: [id])
@@ -248,4 +249,42 @@ model SessionStep {
 
   @@index([sessionId, stepNumber])
   @@index([sessionId, type, consumedAt])
+}
+
+enum PublicationState {
+  APPROVED
+  PREPARING
+  CREATING_REF
+  CREATING_PR
+  PUBLISHED
+  BLOCKED
+  AMBIGUOUS
+}
+
+model Publication {
+  id String @id @db.Uuid
+  sessionId String
+  userId String
+  repoId String
+  githubRepoId BigInt
+  installationId String
+  installationRevision Int
+  fullName String
+  base String
+  baseCommit String
+  destination String
+  generation Int
+  checkpointId String @db.Uuid
+  digest String
+  reviewDigest String
+  state PublicationState @default(APPROVED)
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  commitSha String?
+  prNumber Int?
+  updatedAt DateTime @updatedAt
+
+  @@unique([githubRepoId,destination])
+  @@index([state,createdAt])
+  @@index([sessionId,createdAt])
 }

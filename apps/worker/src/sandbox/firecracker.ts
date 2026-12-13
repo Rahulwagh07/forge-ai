@@ -63,7 +63,7 @@ export function loadFirecrackerWorker() {
   }
 }
 
-function readProtected(file: string) {
+export function readProtected(file: string) {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = fstatSync(fd)

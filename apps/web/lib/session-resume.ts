@@ -11,7 +11,12 @@ export async function requeueSession(
   nextStatus: SessionStatus,
 ): Promise<{ status: string; queued: boolean }> {
   const updated = await prisma.session.updateMany({
-    where: { id: sessionId, ...ownedSessionScope(userId), status: { in: fromStatuses } },
+    where: {
+      id: sessionId,
+      publicationId: null,
+      ...ownedSessionScope(userId),
+      status: { in: fromStatuses },
+    },
     data: { status: nextStatus, completedAt: null, lastActiveAt: new Date() },
   })
   if (updated.count === 0) {
