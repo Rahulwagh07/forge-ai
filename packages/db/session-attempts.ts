@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { prisma } from './db'
 import type { Prisma } from './generated/prisma/client'
 
@@ -6,10 +7,27 @@ export interface AttemptLease {
   attemptId: string
   generation: number
   workerId: string
+  firecracker?: { runnerId: string; bootId: string; reservationId: string; expiresAtMs: number }
 }
 
-export async function claimSessionAttempt(workerId: string, leaseMs: number) {
+export async function claimSessionAttempt(
+  workerId: string,
+  leaseMs: number,
+  runner?: { runnerId: string; bootId: string },
+) {
   return prisma.$transaction(async (tx) => {
+    if (runner) {
+      const [slot] = await tx.$queryRaw<{ available: boolean }[]>`
+        WITH runner_lock AS MATERIALIZED (
+          SELECT pg_try_advisory_xact_lock(hashtextextended(${runner.runnerId}::text, 0)) AS acquired
+        )
+        SELECT acquired AND NOT EXISTS (
+          SELECT 1 FROM "SessionAttempt"
+          WHERE "sandboxRunnerId" = ${runner.runnerId}::uuid AND "status" <> 'ENDED'
+        ) AS available FROM runner_lock
+      `
+      if (!slot?.available) return null
+    }
     const [session] = await tx.$queryRaw<{ id: string }[]>`
       SELECT s."id" FROM "Session" s
       WHERE s."status" = 'QUEUED'
@@ -31,6 +49,11 @@ export async function claimSessionAttempt(workerId: string, leaseMs: number) {
       SELECT timezone('UTC', clock_timestamp()) + ${leaseMs} * interval '1 millisecond' AS expiry
     `
     if (!clock) throw new Error('Could not determine lease expiry')
+    const firecracker = runner && {
+      ...runner,
+      reservationId: randomUUID(),
+      expiresAtMs: clock.expiry.getTime(),
+    }
     const attempt = await tx.sessionAttempt.create({
       data: {
         sessionId: session.id,
@@ -38,12 +61,17 @@ export async function claimSessionAttempt(workerId: string, leaseMs: number) {
         workerId,
         leaseExpiresAt: clock.expiry,
         status: 'EXECUTING',
+        ...(firecracker && {
+          sandboxRunnerId: firecracker.runnerId,
+          sandboxBootId: firecracker.bootId,
+          sandboxReservationId: firecracker.reservationId,
+        }),
       },
       select: { id: true },
     })
     await appendSessionEvent(tx, session.id, generation, 'attempt_started', {})
     return {
-      lease: { sessionId: session.id, attemptId: attempt.id, generation, workerId },
+      lease: { sessionId: session.id, attemptId: attempt.id, generation, workerId, firecracker },
     }
   })
 }
@@ -55,6 +83,12 @@ export async function endSessionAttempt(lease: AttemptLease) {
       data: { status: 'ENDED', endedAt: new Date() },
     })
     if (completed.count !== 1) throw new AttemptLeaseLostError()
+    if (lease.firecracker) {
+      await tx.session.updateMany({
+        where: { id: lease.sessionId, sandboxId: lease.attemptId },
+        data: { sandboxId: null },
+      })
+    }
     const session = await tx.session.findUniqueOrThrow({
       where: { id: lease.sessionId },
       select: { status: true },

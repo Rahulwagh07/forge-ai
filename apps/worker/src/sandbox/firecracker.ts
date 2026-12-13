@@ -1,0 +1,64 @@
+import { createPrivateKey } from 'node:crypto'
+import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
+import { isAbsolute } from 'node:path'
+import { FirecrackerClient, FirecrackerSandbox, usesFirecracker } from '@repo/sandbox'
+import { z } from 'zod'
+import type { AttemptLease } from '@repo/db'
+
+const configSchema = z.strictObject({
+  runnerId: z.uuid(),
+  bootId: z.uuid(),
+  socket: z.string().refine(isAbsolute),
+  releaseSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  keyFile: z.string().refine(isAbsolute),
+})
+
+export function loadFirecrackerWorker() {
+  if (!usesFirecracker()) return null
+  const file = process.env.FORGE_FIRECRACKER_CONFIG
+  if (process.platform !== 'linux' || !file || !isAbsolute(file)) {
+    throw new Error('Firecracker requires Linux and an absolute FORGE_FIRECRACKER_CONFIG path')
+  }
+  const settings = configSchema.parse(JSON.parse(readProtected(file)))
+  const key = createPrivateKey(readProtected(settings.keyFile))
+  if (key.asymmetricKeyType !== 'ed25519')
+    throw new Error('Firecracker requires an Ed25519 worker key')
+  return {
+    runner: { runnerId: settings.runnerId, bootId: settings.bootId },
+    release: [...Buffer.from(settings.releaseSha256, 'hex')],
+    createSandbox(lease: AttemptLease) {
+      if (
+        !lease.firecracker ||
+        lease.firecracker.runnerId !== settings.runnerId ||
+        lease.firecracker.bootId !== settings.bootId
+      ) {
+        throw new Error('Firecracker attempt does not reserve the configured runner boot')
+      }
+      const client = new FirecrackerClient(settings.socket, key, {
+        host: { runner_id: settings.runnerId, boot_id: settings.bootId },
+        attempt_id: lease.attemptId,
+        reservation_id: lease.firecracker.reservationId,
+        generation: lease.generation,
+      })
+      return new FirecrackerSandbox(lease.attemptId, client)
+    },
+  }
+}
+
+function readProtected(file: string) {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+  try {
+    const stat = fstatSync(fd)
+    if (
+      !stat.isFile() ||
+      stat.mode & 0o077 ||
+      stat.size > 16_384 ||
+      stat.uid !== process.getuid?.()
+    ) {
+      throw new Error('Firecracker configuration and key files must be private and worker-owned')
+    }
+    return readFileSync(fd, 'utf8')
+  } finally {
+    closeSync(fd)
+  }
+}

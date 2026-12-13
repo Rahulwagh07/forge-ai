@@ -71,7 +71,7 @@ export function readAttemptControls(workerId: string, attemptIds: string[]) {
 }
 
 export function renewAttemptLeases(workerId: string, attemptIds: string[], leaseMs: number) {
-  return prisma.$queryRaw<{ id: string }[]>`
+  return prisma.$queryRaw<{ id: string; expiresAt: Date }[]>`
     UPDATE "SessionAttempt" a
     SET "leaseExpiresAt" = timezone('UTC', clock_timestamp()) + ${leaseMs} * interval '1 millisecond'
     FROM "Session" s
@@ -80,6 +80,6 @@ export function renewAttemptLeases(workerId: string, attemptIds: string[], lease
       AND a."sessionId" = s."id" AND a."generation" = s."generation"
       AND a."status" <> 'ENDED'
       AND a."leaseExpiresAt" > timezone('UTC', clock_timestamp())
-    RETURNING a."id"
+    RETURNING a."id", a."leaseExpiresAt" AS "expiresAt"
   `
 }

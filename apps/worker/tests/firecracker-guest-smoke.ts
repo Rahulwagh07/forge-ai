@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createPrivateKey, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { FirecrackerClient, type FirecrackerBinding } from '../src/sandbox/firecracker-client.ts'
+import { FirecrackerClient, type FirecrackerBinding } from '@repo/sandbox'
 
 const socket = process.env.FORGE_WORKER_API_SOCKET!
 const binding: FirecrackerBinding = JSON.parse(process.env.FORGE_WORKER_API_BINDING!)

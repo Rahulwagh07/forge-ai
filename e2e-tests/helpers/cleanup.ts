@@ -6,7 +6,7 @@ import {
   mintInstallationToken,
   parseRepoRef,
 } from '@repo/github'
-import { getSandboxProvider } from '@repo/sandbox'
+import { getSandboxProvider, usesFirecracker } from '@repo/sandbox'
 import {
   createAppApi,
   deleteAppSession,
@@ -76,8 +76,10 @@ async function cleanupScope(scope: string): Promise<void> {
     for (const session of sessions) await deleteSession(api, session.id)
   } finally {
     await api.dispose()
-    await destroySessionContainers(sessions.map((session) => session.id))
-    await deleteGithubBranches(sessions.map((session) => `${GITHUB_BRANCH_PREFIX}${session.id}`))
+    if (!usesFirecracker()) {
+      await destroySessionContainers(sessions.map((session) => session.id))
+      await deleteGithubBranches(sessions.map((session) => `${GITHUB_BRANCH_PREFIX}${session.id}`))
+    }
   }
 }
 

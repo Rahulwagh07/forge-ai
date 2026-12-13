@@ -1,10 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout } from 'node:timers/promises'
-import { claimSessionAttempt, endSessionAttempt, prisma, type AttemptLease } from '@repo/db'
+import {
+  claimSessionAttempt,
+  endSessionAttempt,
+  prisma,
+  withAttemptLease,
+  type AttemptLease,
+} from '@repo/db'
 import { env } from '../env.ts'
 import { runSession } from '../sessions/run.ts'
 import { startSandboxCleanup } from '../sandbox/manager.ts'
 import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
+import type { FirecrackerSandbox } from '@repo/sandbox'
+import { loadFirecrackerWorker } from '../sandbox/firecracker.ts'
 import { log } from './log.ts'
 
 const POLL_INTERVAL_MS = 1_000
@@ -15,9 +23,11 @@ const CONTROL_BATCH_SIZE = 100
 interface AttemptControl {
   controller: AbortController
   valid: boolean
+  sandbox?: FirecrackerSandbox
 }
 
 export class Consumer {
+  private readonly firecracker = loadFirecrackerWorker()
   private readonly workerId: string
   private running = false
   private readonly activeProcesses = new Set<Promise<void>>()
@@ -45,14 +55,18 @@ export class Consumer {
       throw new Error(
         'Drain legacy workers and settle their running sessions before switching claimers',
       )
-    const stopSandboxCleanup = startSandboxCleanup()
+    const stopSandboxCleanup = this.firecracker ? undefined : startSandboxCleanup()
     const controlTimer = setInterval(() => void this.pollControls(), POLL_INTERVAL_MS)
     log.info('consumer started', { name: this.name })
     try {
       while (this.running) {
         if (this.activeProcesses.size < env.WORKER_CONCURRENCY) {
           try {
-            const claim = await claimSessionAttempt(this.workerId, LEASE_MS)
+            const claim = await claimSessionAttempt(
+              this.workerId,
+              LEASE_MS,
+              this.firecracker?.runner,
+            )
             if (claim) {
               const process = this.process(claim.lease)
               this.activeProcesses.add(process)
@@ -68,19 +82,31 @@ export class Consumer {
     } finally {
       await Promise.all(this.activeProcesses)
       clearInterval(controlTimer)
-      stopSandboxCleanup()
+      stopSandboxCleanup?.()
     }
   }
 
   private async process(lease: AttemptLease): Promise<void> {
     const controller = new AbortController()
-    const control = { controller, valid: true }
+    const sandbox = this.firecracker?.createSandbox(lease)
+    const control: AttemptControl = { controller, valid: true, sandbox }
     this.controls.set(lease.attemptId, control)
     try {
       await runWithAttempt(
         lease,
         () => control.valid,
-        () => runSession(lease.sessionId, controller),
+        () =>
+          runSession(
+            lease.sessionId,
+            controller,
+            this.firecracker && lease.firecracker && sandbox
+              ? {
+                  sandbox,
+                  release: this.firecracker.release,
+                  expiresAtMs: lease.firecracker.expiresAtMs,
+                }
+              : undefined,
+          ),
       )
     } catch {
       log.error('session attempt failed', {
@@ -89,7 +115,20 @@ export class Consumer {
       })
     } finally {
       this.controls.delete(lease.attemptId)
+      const cleaned = await sandbox?.destroy().then(
+        () => true,
+        () => false,
+      )
+      if (cleaned === false && control.valid) {
+        await withAttemptLease(lease, (tx) =>
+          tx.sessionAttempt.update({
+            where: { id: lease.attemptId },
+            data: { status: 'CLEANING', terminalReason: 'firecracker cleanup unconfirmed' },
+          }),
+        ).catch(() => {})
+      }
       const settled =
+        cleaned !== false &&
         control.valid &&
         (await endSessionAttempt(lease).then(
           () => true,
@@ -114,21 +153,27 @@ export class Consumer {
       for (let offset = 0; offset < active.length; offset += CONTROL_BATCH_SIZE) {
         const batch = active.slice(offset, offset + CONTROL_BATCH_SIZE)
         if (renew) {
-          const renewed = new Set(
-            (
-              await renewAttemptLeases(
-                this.workerId,
-                batch.map(([id]) => id),
-                LEASE_MS,
-              )
-            ).map(({ id }) => id),
+          const rows = await renewAttemptLeases(
+            this.workerId,
+            batch.map(([id]) => id),
+            LEASE_MS,
           )
-          for (const [id, control] of batch) {
-            if (!renewed.has(id)) {
-              control.valid = false
-              control.controller.abort()
-            }
-          }
+          const renewed = new Map(rows.map(({ id, expiresAt }) => [id, expiresAt]))
+          await Promise.all(
+            batch.map(async ([id, control]) => {
+              const expiry = renewed.get(id)
+              if (!expiry) {
+                control.valid = false
+                control.controller.abort()
+                return
+              }
+              try {
+                await control.sandbox?.renew(expiry.getTime())
+              } catch {
+                control.controller.abort()
+              }
+            }),
+          )
         }
         const pending = batch.filter(([, control]) => !control.controller.signal.aborted)
         if (!pending.length) continue

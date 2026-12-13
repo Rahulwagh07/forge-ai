@@ -25,7 +25,7 @@ export const SESSION_URL_PATTERN = /\/sessions\/[A-Za-z0-9]+$/
 
 export async function createSessionViaHome(
   page: Page,
-  input: { prompt: string; mode: SessionMode; baseBranch?: string },
+  input: { prompt: string; mode: SessionMode; baseBranch?: string; beforeSend?: () => void },
 ): Promise<void> {
   await page.goto('/')
   await page.getByRole('button', { name: MODE_LABEL[input.mode], exact: true }).click()
@@ -45,6 +45,7 @@ export async function createSessionViaHome(
   )
 
   await page.getByPlaceholder(PLACEHOLDER[input.mode]).fill(input.prompt)
+  input.beforeSend?.()
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(SESSION_URL_PATTERN)
   await liveUpdatesOpened

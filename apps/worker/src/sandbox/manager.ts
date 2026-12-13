@@ -5,7 +5,8 @@ import type { SandboxHandle, SandboxProvider } from '@repo/sandbox'
 import { log } from '../runtime/log.ts'
 import { GIT_IDENTITY } from '../constants.ts'
 
-const sandboxProvider: SandboxProvider = getSandboxProvider()
+let provider: SandboxProvider | undefined
+const getProvider = () => (provider ??= getSandboxProvider())
 
 export type ManagedSandbox = {
   sandbox: SandboxHandle
@@ -77,7 +78,7 @@ async function destroyIdleSandboxes(): Promise<void> {
 
 async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Promise<void> {
   try {
-    const orphans = await sandboxProvider.listSandboxes()
+    const orphans = await getProvider().listSandboxes()
     for (const orphan of orphans) {
       const managed = managedSandboxes.get(orphan.sessionId)
       if (managed?.sandbox.id === orphan.id) continue // this process still owns it
@@ -96,7 +97,7 @@ async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Pr
       )
         continue
 
-      await sandboxProvider.destroySandbox(orphan.id)
+      await getProvider().destroySandbox(orphan.id)
       await markSessionPaused(orphan.sessionId, session.generation, orphan.id).catch((error) =>
         log.warn('failed to mark orphan session paused', {
           sessionId: orphan.sessionId,
@@ -152,7 +153,7 @@ export async function acquireSandbox(
   }
 
   log.info('creating sandbox', { sessionId, askMode, resumeMode, branchName, baseBranch })
-  const sandbox = await sandboxProvider.create({
+  const sandbox = await getProvider().create({
     repoCloneUrl,
     ...(askMode
       ? baseBranch

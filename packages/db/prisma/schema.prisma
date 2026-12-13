@@ -131,6 +131,7 @@ model Session {
   branchName     String?
   branchPushed   Boolean       @default(false)
   baseBranch     String?
+  sandboxBaseCommit String?
   prUrl          String?
   userId         String
   user           User          @relation(fields: [userId], references: [id])
@@ -167,6 +168,9 @@ model SessionAttempt {
   createdAt       DateTime              @default(now())
   endedAt         DateTime?
   terminalReason  String?
+  sandboxRunnerId String?              @db.Uuid
+  sandboxBootId String?                @db.Uuid
+  sandboxReservationId String?         @unique @db.Uuid
   checkpoints     WorkspaceCheckpoint[]
 
   @@unique([sessionId, generation])

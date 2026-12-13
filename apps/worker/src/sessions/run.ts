@@ -7,7 +7,7 @@ import {
   parseRepoRef,
   type RepoRef,
 } from '@repo/github'
-import type { SandboxHandle } from '@repo/sandbox'
+import type { FirecrackerSandbox, SandboxHandle } from '@repo/sandbox'
 import { acquireSandbox, destroySandbox, touchSandbox } from '../sandbox/manager.ts'
 import type { ManagedSandbox } from '../sandbox/manager.ts'
 import { runAgentLoopForSession } from './loop/run.ts'
@@ -39,7 +39,17 @@ interface SessionResources {
   askMode: boolean
 }
 
-export async function runSession(sessionId: string, controller: AbortController): Promise<void> {
+type FirecrackerRun = {
+  sandbox: FirecrackerSandbox
+  release: number[]
+  expiresAtMs: number
+}
+
+export async function runSession(
+  sessionId: string,
+  controller: AbortController,
+  firecracker?: FirecrackerRun,
+): Promise<void> {
   let sandbox: SandboxHandle | undefined
 
   log.info('starting session', { sessionId })
@@ -53,7 +63,15 @@ export async function runSession(sessionId: string, controller: AbortController)
   await publishEvent(sessionId, { type: 'status', status: 'RUNNING' })
 
   try {
-    const resources = await prepareSession(session, sessionId, askMode, resumeMode)
+    if (firecracker && !askMode) throw new Error('Firecracker currently supports Ask sessions only')
+    const resources = await prepareSession(
+      session,
+      sessionId,
+      askMode,
+      resumeMode,
+      controller.signal,
+      firecracker,
+    )
     if (!resources) return
     sandbox = resources.sandbox
 
@@ -83,6 +101,10 @@ export async function runSession(sessionId: string, controller: AbortController)
     log.info('agent loop completed', { sessionId, stoppedBy: loopResult.stoppedBy })
     await completeSessionRun(sessionId, session, resources, loopResult, commitRequested)
   } catch (error) {
+    if (firecracker && !sandbox && controller.signal.aborted) {
+      await finalizeStopped({ sessionId, askMode: true, branchName: '', authUrl: '' })
+      return
+    }
     await failSession(sessionId, sandbox, error)
   } finally {
     clearSessionToken(sessionId)
@@ -94,6 +116,8 @@ async function prepareSession(
   sessionId: string,
   askMode: boolean,
   resumeMode: boolean,
+  signal: AbortSignal,
+  firecracker?: FirecrackerRun,
 ): Promise<SessionResources | null> {
   const installation = session.repo.installation
   if (installation.userId !== session.userId || installation.revokedAt || session.repo.removedAt) {
@@ -110,15 +134,31 @@ async function prepareSession(
   const cloneUrl = tokenEmbedUrl(token, repoRef)
   const branchName = session.branchName ?? `agent/session-${sessionId}`
   const baseBranch = session.baseBranch ?? session.repo.defaultBranch
-  const acquired = await acquireSandbox({
-    sessionId,
-    askMode,
-    resumeMode,
-    repoCloneUrl: cloneUrl,
-    branchName,
-    baseBranch,
-    gitToken: token,
-  })
+  let pinnedCommit: string | undefined
+  let acquired: Awaited<ReturnType<typeof acquireSandbox>>
+  if (firecracker) {
+    await assertActiveAttempt(sessionId)
+    const { sandbox, release, expiresAtMs } = firecracker
+    pinnedCommit = await sandbox.prepare(
+      cloneUrl,
+      baseBranch,
+      session.sandboxBaseCommit,
+      release,
+      expiresAtMs,
+      signal,
+    )
+    acquired = { sandbox, managed: { sandbox, lastUsedAt: Date.now() } }
+  } else {
+    acquired = await acquireSandbox({
+      sessionId,
+      askMode,
+      resumeMode,
+      repoCloneUrl: cloneUrl,
+      branchName,
+      baseBranch,
+      gitToken: token,
+    })
+  }
 
   try {
     if (!askMode && !resumeMode) {
@@ -143,6 +183,7 @@ async function prepareSession(
           sandboxId: acquired.sandbox.id,
           lastActiveAt: new Date(),
           ...(askMode ? {} : { branchName }),
+          ...(pinnedCommit ? { sandboxBaseCommit: pinnedCommit } : {}),
         },
       }),
     )

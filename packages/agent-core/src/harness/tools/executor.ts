@@ -79,10 +79,12 @@ async function invokeToolCall(
       const searchPath = requireString(call.input.path) ?? REPO_ROOT
       const blocked = assertSafePath(searchPath)
       if (blocked) return badInput(blocked)
-      const searchResult = await sandbox.runCommand(
-        `rg -n --no-heading --max-count 100 -- ${quoteShellArgument(pattern)} ${quoteShellArgument(searchPath)}`,
-        { signal: options.signal },
-      )
+      const searchResult = sandbox.search
+        ? await sandbox.search('grep', pattern, searchPath, options.signal)
+        : await sandbox.runCommand(
+            `rg -n --no-heading --max-count 100 -- ${quoteShellArgument(pattern)} ${quoteShellArgument(searchPath)}`,
+            { signal: options.signal },
+          )
       if (searchResult.exitCode === 1 && !searchResult.stdout.trim()) {
         return success('no matches')
       }
@@ -97,10 +99,12 @@ async function invokeToolCall(
       const searchPath = requireString(call.input.path) ?? REPO_ROOT
       const blocked = assertSafePath(searchPath)
       if (blocked) return badInput(blocked)
-      const searchResult = await sandbox.runCommand(
-        `find ${quoteShellArgument(searchPath)} -name ${quoteShellArgument(pattern)} | head -n 100`,
-        { signal: options.signal },
-      )
+      const searchResult = sandbox.search
+        ? await sandbox.search('find', pattern, searchPath, options.signal)
+        : await sandbox.runCommand(
+            `find ${quoteShellArgument(searchPath)} -name ${quoteShellArgument(pattern)} | head -n 100`,
+            { signal: options.signal },
+          )
       if (searchResult.exitCode !== 0) {
         return badInput(searchResult.stderr || 'find failed')
       }
