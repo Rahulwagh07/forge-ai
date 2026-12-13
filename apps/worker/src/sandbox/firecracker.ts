@@ -25,6 +25,13 @@ const configSchema = z
       })
       .optional(),
     releaseSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    instance: z
+      .strictObject({
+        account: z.string().regex(/^\d{12}$/),
+        region: z.string().regex(/^[a-z0-9-]{3,24}$/),
+        id: z.string().regex(/^i-[a-f0-9]{17}$/),
+      })
+      .optional(),
     keyFile: z.string().refine(isAbsolute),
     checkpoints: checkpointStoreConfig.optional(),
   })
@@ -44,6 +51,8 @@ export function loadFirecrackerWorker() {
     throw new Error('Firecracker requires Linux and an absolute FORGE_FIRECRACKER_CONFIG path')
   }
   const settings = configSchema.parse(JSON.parse(readProtected(file)))
+  if (settings.instance && !settings.tls)
+    throw new Error('EC2 runner enrollment requires mutual TLS')
   const key = createPrivateKey(readProtected(settings.keyFile))
   if (key.asymmetricKeyType !== 'ed25519')
     throw new Error('Firecracker requires an Ed25519 worker key')
@@ -92,6 +101,7 @@ export function loadFirecrackerWorker() {
       runnerId: settings.runnerId,
       bootId: settings.bootId,
       releaseSha256: settings.releaseSha256,
+      instance: settings.instance,
     },
     release,
     async cleanup(attemptId: string, reservationId: string, generation: number) {

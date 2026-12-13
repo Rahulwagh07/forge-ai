@@ -303,6 +303,9 @@ model RunnerEnrollment {
   bootId String @db.Uuid
   releaseSha256 String
   state RunnerBootState
+  ec2Account String?
+  ec2Region String?
+  ec2InstanceId String?
   lastReadyAt DateTime
 
   @@id([runnerId,bootId])

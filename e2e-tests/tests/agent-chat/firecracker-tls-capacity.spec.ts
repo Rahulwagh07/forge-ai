@@ -50,7 +50,7 @@ function runner(path: string) {
   }
 }
 
-test('two mutually authenticated Firecracker runners sustain eight live guests', async ({}, testInfo) => {
+test('two mutually authenticated Firecracker runners sustain eight live guests', async (_fixtures, testInfo) => {
   const primary = process.env.FORGE_FIRECRACKER_CONFIG
   const peer = process.env.FORGE_SECOND_TEST_RUNNER
   const rogueCert = process.env.FORGE_UNTRUSTED_TLS_CERT

@@ -9,4 +9,9 @@ export {
 } from './session-attempts'
 export type { AttemptLease } from './session-attempts'
 export { publicationReview } from './publication'
-export { beginRunnerDrain, recordRunnerReady, retireDrainedRunner } from './runner-enrollment'
+export {
+  beginRunnerDrain,
+  recordRunnerReady,
+  retireDrainedRunner,
+  retireTerminatedRunner,
+} from './runner-enrollment'

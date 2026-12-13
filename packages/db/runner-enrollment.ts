@@ -1,3 +1,4 @@
+import { appendSessionEvent } from './session-attempts'
 import { prisma } from './db'
 import type { Prisma } from './generated/prisma/client'
 
@@ -5,6 +6,7 @@ export interface EnrolledRunnerBoot {
   runnerId: string
   bootId: string
   releaseSha256: string
+  instance?: { account: string; region: string; id: string }
 }
 
 const READY_TTL_MS = 12_000
@@ -18,12 +20,13 @@ export async function tryLockRunner(tx: Prisma.TransactionClient, runnerId: stri
 
 /** The caller reports readiness only after the configured runner accepts signed admission. */
 export function recordRunnerReady(runner: EnrolledRunnerBoot) {
-  const { runnerId, bootId, releaseSha256 } = runner
+  const { runnerId, bootId, releaseSha256, instance } = runner
   return prisma.$transaction(async (tx) => {
     if (!(await tryLockRunner(tx, runnerId))) return false
     const updated = await tx.$executeRaw`
-      INSERT INTO "RunnerEnrollment" ("runnerId", "bootId", "releaseSha256", "state", "lastReadyAt")
-      SELECT ${runnerId}::uuid, ${bootId}::uuid, ${releaseSha256}, 'READY', timezone('UTC', clock_timestamp())
+      INSERT INTO "RunnerEnrollment" ("runnerId", "bootId", "releaseSha256", "state", "lastReadyAt", "ec2Account", "ec2Region", "ec2InstanceId")
+      SELECT ${runnerId}::uuid, ${bootId}::uuid, ${releaseSha256}, 'READY', timezone('UTC', clock_timestamp()),
+        ${instance?.account ?? null}, ${instance?.region ?? null}, ${instance?.id ?? null}
       WHERE NOT EXISTS (
         SELECT FROM "RunnerEnrollment" WHERE "runnerId" = ${runnerId}::uuid
           AND "bootId" <> ${bootId}::uuid AND "state" <> 'RETIRED'
@@ -34,6 +37,9 @@ export function recordRunnerReady(runner: EnrolledRunnerBoot) {
       ON CONFLICT ("runnerId", "bootId") DO UPDATE SET "lastReadyAt" = EXCLUDED."lastReadyAt"
       WHERE "RunnerEnrollment"."state" = 'READY'
         AND "RunnerEnrollment"."releaseSha256" = EXCLUDED."releaseSha256"
+        AND "RunnerEnrollment"."ec2Account" IS NOT DISTINCT FROM EXCLUDED."ec2Account"
+        AND "RunnerEnrollment"."ec2Region" IS NOT DISTINCT FROM EXCLUDED."ec2Region"
+        AND "RunnerEnrollment"."ec2InstanceId" IS NOT DISTINCT FROM EXCLUDED."ec2InstanceId"
     `
     return updated === 1
   })
@@ -49,6 +55,9 @@ export async function runnerSlotAvailable(
       SELECT FROM "RunnerEnrollment" WHERE "runnerId" = ${runner.runnerId}::uuid
         AND "bootId" = ${runner.bootId}::uuid AND "releaseSha256" = ${runner.releaseSha256}
         AND "state" = 'READY'
+        AND "ec2Account" IS NOT DISTINCT FROM ${runner.instance?.account ?? null}::text
+        AND "ec2Region" IS NOT DISTINCT FROM ${runner.instance?.region ?? null}::text
+        AND "ec2InstanceId" IS NOT DISTINCT FROM ${runner.instance?.id ?? null}::text
         AND "lastReadyAt" > timezone('UTC', clock_timestamp()) - ${READY_TTL_MS} * interval '1 millisecond'
     ) AND NOT EXISTS (
       SELECT FROM "SessionAttempt" WHERE "sandboxRunnerId" = ${runner.runnerId}::uuid AND "status" <> 'ENDED'
@@ -61,7 +70,12 @@ export function beginRunnerDrain(runner: EnrolledRunnerBoot) {
   return prisma.$transaction(async (tx) => {
     if (!(await tryLockRunner(tx, runner.runnerId))) return false
     const result = await tx.runnerEnrollment.updateMany({
-      where: { ...runner, state: { in: ['READY', 'DRAINING'] } },
+      where: {
+        runnerId: runner.runnerId,
+        bootId: runner.bootId,
+        releaseSha256: runner.releaseSha256,
+        state: { in: ['READY', 'DRAINING'] },
+      },
       data: { state: 'DRAINING' },
     })
     return result.count === 1
@@ -78,9 +92,71 @@ export function retireDrainedRunner(runner: EnrolledRunnerBoot) {
     })
     if (active) return false
     const result = await tx.runnerEnrollment.updateMany({
-      where: { ...runner, state: 'DRAINING' },
+      where: {
+        runnerId: runner.runnerId,
+        bootId: runner.bootId,
+        releaseSha256: runner.releaseSha256,
+        state: 'DRAINING',
+      },
       data: { state: 'RETIRED' },
     })
     return result.count === 1
+  })
+}
+
+/** Call after a trusted provider lookup confirms that the exact enrolled instance terminated. */
+export function retireTerminatedRunner(runner: EnrolledRunnerBoot) {
+  const { runnerId, bootId, instance } = runner
+  if (!instance) throw new Error('No enrolled EC2 instance')
+  return prisma.$transaction(async (tx) => {
+    if (!(await tryLockRunner(tx, runnerId))) return false
+    const retired = await tx.runnerEnrollment.updateMany({
+      where: {
+        runnerId,
+        bootId,
+        releaseSha256: runner.releaseSha256,
+        ec2Account: instance.account,
+        ec2Region: instance.region,
+        ec2InstanceId: instance.id,
+        state: { not: 'RETIRED' },
+      },
+      data: { state: 'RETIRED' },
+    })
+    if (!retired.count) return false
+    const attempt = await tx.sessionAttempt.findFirst({
+      where: { sandboxRunnerId: runnerId, sandboxBootId: bootId, status: { not: 'ENDED' } },
+    })
+    if (!attempt) return true
+    const [session] = await tx.$queryRaw<{ status: string }[]>`
+      SELECT "status" FROM "Session" WHERE "id" = ${attempt.sessionId}
+        AND "generation" = ${attempt.generation} FOR UPDATE
+    `
+    if (!session) throw new Error('Attempt generation changed during retirement')
+    const ended = await tx.sessionAttempt.updateMany({
+      where: { id: attempt.id, status: { not: 'ENDED' } },
+      data: {
+        status: 'ENDED',
+        endedAt: new Date(),
+        cleanupRetryAt: null,
+        terminalReason: 'EC2 instance termination verified',
+      },
+    })
+    if (ended.count) {
+      const interrupted = session.status === 'RUNNING'
+      await tx.session.update({
+        where: { id: attempt.sessionId },
+        data: { sandboxId: null, ...(interrupted ? { status: 'PAUSED', completedAt: null } : {}) },
+      })
+      if (interrupted)
+        await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'stream', {
+          type: 'status',
+          status: 'PAUSED',
+          error: 'Runner terminated. Resume from the last saved workspace.',
+        })
+      await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'attempt_ended', {
+        status: interrupted ? 'PAUSED' : session.status,
+      })
+    }
+    return true
   })
 }
