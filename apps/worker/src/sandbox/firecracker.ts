@@ -4,6 +4,7 @@ import { isAbsolute } from 'node:path'
 import { FirecrackerClient, FirecrackerSandbox, usesFirecracker } from '@repo/sandbox'
 import { z } from 'zod'
 import type { AttemptLease } from '@repo/db'
+import { CheckpointStore, checkpointStoreConfig } from './checkpoint-store.ts'
 
 const configSchema = z.strictObject({
   runnerId: z.uuid(),
@@ -11,6 +12,7 @@ const configSchema = z.strictObject({
   socket: z.string().refine(isAbsolute),
   releaseSha256: z.string().regex(/^[0-9a-f]{64}$/),
   keyFile: z.string().refine(isAbsolute),
+  checkpoints: checkpointStoreConfig.optional(),
 })
 
 export function loadFirecrackerWorker() {
@@ -23,7 +25,23 @@ export function loadFirecrackerWorker() {
   const key = createPrivateKey(readProtected(settings.keyFile))
   if (key.asymmetricKeyType !== 'ed25519')
     throw new Error('Firecracker requires an Ed25519 worker key')
+  const storage = settings.checkpoints
+  const checkpointStore =
+    storage &&
+    new CheckpointStore(
+      storage,
+      storage.type === 'local'
+        ? Buffer.from(
+            z
+              .string()
+              .regex(/^[0-9a-f]{64}$/)
+              .parse(readProtected(storage.keyFile).trim()),
+            'hex',
+          )
+        : undefined,
+    )
   return {
+    checkpointStore,
     runner: { runnerId: settings.runnerId, bootId: settings.bootId },
     release: [...Buffer.from(settings.releaseSha256, 'hex')],
     createSandbox(lease: AttemptLease) {

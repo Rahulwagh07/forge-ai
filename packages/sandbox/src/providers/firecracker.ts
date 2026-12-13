@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { CommandResult, SandboxHandle } from '../provider.ts'
 import { FirecrackerClient } from './firecracker-client.ts'
 import { prepareReadOnlyCheckout } from './checkout.ts'
@@ -6,6 +6,9 @@ import { prepareReadOnlyCheckout } from './checkout.ts'
 const REPO = '/workspace/repo'
 const FILES = '/bin/busybox'
 const TOOL_TIMEOUT_MS = 5_000
+const MAX_EDIT_FILES = 128
+const MAX_EDIT_BYTES = 4 * 1024 * 1024
+const MAX_EDIT_FILE_BYTES = 1024 * 1024
 
 export class FirecrackerSandbox implements SandboxHandle {
   private mightExist = false
@@ -13,6 +16,18 @@ export class FirecrackerSandbox implements SandboxHandle {
   private readonly destroyId = randomUUID()
   private renewalSequence = 0
   private destroying?: Promise<void>
+  private readonly changes = new Map<string, { bytes: number; digest: string }>()
+  private revision = 0
+  private writable = false
+  private writeUncertain = false
+
+  get workspaceRevision() {
+    return this.revision
+  }
+
+  enableWorkspaceWrites() {
+    this.writable = true
+  }
 
   constructor(
     readonly id: string,
@@ -96,11 +111,83 @@ export class FirecrackerSandbox implements SandboxHandle {
   }
 
   async runCommand(): Promise<CommandResult> {
-    throw new Error('Shell commands are disabled for read-only Firecracker sessions')
+    throw new Error('Shell commands are disabled for single-host Firecracker sessions')
   }
 
-  async writeFile(): Promise<void> {
-    throw new Error('File writes are disabled for read-only Firecracker sessions')
+  async writeFile(path: string, content: string): Promise<void> {
+    if (!this.writable) throw new Error('File writes are disabled for this Firecracker session')
+    if (Buffer.byteLength(content) > MAX_EDIT_FILE_BYTES)
+      throw new Error('Firecracker checkpoint write limit exceeded')
+    await this.applyFile(writablePath(path), Buffer.from(content))
+  }
+
+  async captureFiles() {
+    if (this.writeUncertain) throw new Error('A Firecracker file write could not be confirmed')
+    const signal = AbortSignal.timeout(12_000)
+    const files = []
+    for (const [path, expected] of this.changes) {
+      const data = await this.client.download(path, signal)
+      if (data.length !== expected.bytes || fileDigest(data) !== expected.digest) {
+        throw new Error('Guest file did not match its confirmed write')
+      }
+      files.push({ path, data })
+    }
+    return files
+  }
+
+  async restoreFiles(files: { path: string; data: Buffer }[], stopSignal: AbortSignal) {
+    if (!this.writable || this.revision !== 0)
+      throw new Error('Restore requires a fresh writable Firecracker workspace')
+    const names = new Set<string>()
+    let bytes = 0
+    for (const { path, data } of files) {
+      if (path !== writablePath(path) || names.has(path) || data.length > MAX_EDIT_FILE_BYTES) {
+        throw new Error('Invalid checkpoint file')
+      }
+      names.add(path)
+      bytes += data.length
+    }
+    for (const name of names) {
+      const components = name.split('/')
+      if (
+        components.some((_, index) => index > 0 && names.has(components.slice(0, index).join('/')))
+      ) {
+        throw new Error('Conflicting checkpoint paths')
+      }
+    }
+    if (names.size > MAX_EDIT_FILES || bytes > MAX_EDIT_BYTES)
+      throw new Error('Checkpoint exceeds workspace limits')
+    const signal = AbortSignal.any([stopSignal, AbortSignal.timeout(15_000)])
+    for (const { path, data } of files) await this.applyFile(path, data, signal)
+  }
+
+  private async applyFile(path: string, data: Buffer, signal?: AbortSignal) {
+    signal?.throwIfAborted()
+    if (this.writeUncertain) throw new Error('This Firecracker workspace requires recovery')
+    const prior = this.changes.get(path)
+    const total = [...this.changes.values()].reduce((sum, entry) => sum + entry.bytes, 0)
+    if (
+      data.length > MAX_EDIT_FILE_BYTES ||
+      (!prior && this.changes.size >= MAX_EDIT_FILES) ||
+      total - (prior?.bytes ?? 0) + data.length > MAX_EDIT_BYTES
+    ) {
+      throw new Error('Firecracker checkpoint write limit exceeded')
+    }
+    const digest = fileDigest(data)
+    if (prior?.digest === digest) return
+    const slash = path.lastIndexOf('/')
+    if (slash >= 0) {
+      const result = await this.execute(
+        [FILES, 'mkdir', '-p', '--', `./${path.slice(0, slash)}`],
+        signal,
+      )
+      if (result.exitCode !== 0) throw new Error('Could not create repository directory')
+    }
+    this.revision += 1
+    this.writeUncertain = true
+    await this.client.upload(path, data, undefined, signal)
+    this.changes.set(path, { bytes: data.length, digest })
+    this.writeUncertain = false
   }
 
   destroy(): Promise<void> {
@@ -135,6 +222,23 @@ export class FirecrackerSandbox implements SandboxHandle {
       throw error
     }
   }
+}
+
+function writablePath(path: string) {
+  const relative = repoPath(path)
+  if (
+    Buffer.byteLength(relative) > 768 ||
+    /[\\\x00-\x1f\x7f]/.test(relative) ||
+    relative.split('/').some((part) => /^node_modules$/i.test(part)) ||
+    /^\.forge(?:-tool-output|\/tool-output)(?:\/|$)/i.test(relative)
+  ) {
+    throw new Error('Path is outside the checkpointable workspace')
+  }
+  return relative
+}
+
+function fileDigest(data: Buffer) {
+  return createHash('sha256').update(data).digest('hex')
 }
 
 function repoPath(path: string, allowRoot = false) {

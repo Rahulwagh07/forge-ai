@@ -28,6 +28,7 @@ interface SessionLoopSetup {
   baseBranch: string
   authUrl: string
   signal: AbortSignal
+  checkpoints?: AgentLoopContext['checkpoints']
   systemPrompt: string | undefined
   initialMessages: AgentMessage[] | undefined
   stepNumberOffset: number
@@ -41,7 +42,10 @@ export async function runAgentLoopForSession(context: AgentLoopContext): Promise
   const provider = createSessionProvider(sessionId)
   const { stepNumberOffset, historySteps, checkpoint } = await loadResumeHistory(sessionId)
   const repoMemory = await loadRepoMemory(sandbox)
-  const systemPrompt = composeSystemPrompt(askMode ? ASK_SYSTEM_PROMPT : undefined, repoMemory)
+  const systemPrompt = composeSystemPrompt(
+    askMode ? ASK_SYSTEM_PROMPT : undefined,
+    context.checkpoints ? { ...repoMemory, systemOverride: undefined } : repoMemory,
+  )
   const initialMessages =
     historySteps.length > 0 || checkpoint
       ? buildInitialMessages(context.prompt, systemPrompt, historySteps, checkpoint)
@@ -57,6 +61,7 @@ export async function runAgentLoopForSession(context: AgentLoopContext): Promise
     baseBranch: context.baseBranch,
     authUrl: context.authUrl,
     signal: context.signal,
+    checkpoints: context.checkpoints,
     systemPrompt,
     initialMessages,
     stepNumberOffset,
@@ -136,7 +141,19 @@ function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
         delta: event.delta,
       }).catch((err) => log.error('failed to publish step delta', { error: String(err) }))
     },
-    onStep: (event) => recordLoopStep(sessionId, stepNumberOffset, event),
+    ...(setup.checkpoints && {
+      allowedTools: [
+        'readFile',
+        'listDir',
+        'find',
+        'grep',
+        'writeFile',
+        'editFile',
+        'finishSession',
+      ],
+    }),
+    onStep: (event) =>
+      recordLoopStep(sessionId, stepNumberOffset, event, Boolean(setup.checkpoints)),
     onToolOutput: (event) => recordToolOutput(sessionId, event),
     onToolResult: (event) =>
       recordToolResult(
@@ -147,6 +164,7 @@ function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
           baseBranch: setup.baseBranch,
           authUrl: setup.authUrl,
           loopState: setup.loopState,
+          checkpoints: setup.checkpoints,
         },
         event,
       ),

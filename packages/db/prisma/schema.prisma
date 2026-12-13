@@ -208,6 +208,15 @@ model WorkspaceCheckpoint {
   @@index([attemptId, status, eventSequence])
 }
 
+model CheckpointDeletion {
+  objectKey     String
+  objectVersion String
+  createdAt     DateTime @default(now())
+
+  @@id([objectKey, objectVersion])
+  @@index([createdAt])
+}
+
 model SessionDiffFile {
   id             String   @id @default(cuid())
   sessionId      String

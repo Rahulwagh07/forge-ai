@@ -85,6 +85,7 @@ export interface RunLoopOptions {
   onContext?: (snapshot: LoopContextSnapshot) => void
   compaction?: CompactionOptions
   signal?: AbortSignal
+  allowedTools?: readonly string[]
   beforeToolCall?: (
     call: ToolCall,
   ) => BeforeToolCallResult | void | Promise<BeforeToolCallResult | void>

@@ -12,7 +12,9 @@ import { acquireSandbox, destroySandbox, touchSandbox } from '../sandbox/manager
 import type { ManagedSandbox } from '../sandbox/manager.ts'
 import { runAgentLoopForSession } from './loop/run.ts'
 import { setSessionToken, clearSessionToken, redactFor } from '../runtime/redaction.ts'
-import { publishEvent } from '../runtime/events.ts'
+import { commitProgress, publishEvent } from '../runtime/events.ts'
+import { WorkspaceCheckpointError, WorkspaceCheckpoints } from '../sandbox/checkpoint.ts'
+import type { CheckpointStore } from '../sandbox/checkpoint-store.ts'
 import { assertActiveAttempt, requireAttemptCleanup, writeAttempt } from '../runtime/attempt.ts'
 import { log } from '../runtime/log.ts'
 import { getChangeStats, ensureBaseBranch } from '../sandbox/git/index.ts'
@@ -37,12 +39,14 @@ interface SessionResources {
   branchName: string
   baseBranch: string
   askMode: boolean
+  checkpoints?: WorkspaceCheckpoints
 }
 
 type FirecrackerRun = {
   sandbox: FirecrackerSandbox
   release: number[]
   expiresAtMs: number
+  checkpointStore?: CheckpointStore
 }
 
 export async function runSession(
@@ -63,7 +67,8 @@ export async function runSession(
   await publishEvent(sessionId, { type: 'status', status: 'RUNNING' })
 
   try {
-    if (firecracker && !askMode) throw new Error('Firecracker currently supports Ask sessions only')
+    if (firecracker && !askMode && !firecracker.checkpointStore)
+      throw new Error('Firecracker Agent mode requires checkpoint storage')
     const resources = await prepareSession(
       session,
       sessionId,
@@ -76,6 +81,10 @@ export async function runSession(
     sandbox = resources.sandbox
 
     if (controller.signal.aborted) {
+      if (resources.checkpoints) {
+        await settleFirecrackerWorkspace(sessionId, resources.checkpoints, true)
+        return
+      }
       await finalizeStopped({
         sessionId,
         askMode: resources.askMode,
@@ -96,6 +105,7 @@ export async function runSession(
       sandbox: resources.sandbox,
       authUrl: resources.cloneUrl,
       signal: controller.signal,
+      checkpoints: resources.checkpoints,
     })
 
     log.info('agent loop completed', { sessionId, stoppedBy: loopResult.stoppedBy })
@@ -128,13 +138,14 @@ async function prepareSession(
   const token = await mintRepositoryInstallationToken(loadAppConfigFromEnv(), {
     installationId: installation.installationId,
     repositoryId: session.repo.githubRepoId,
-    readOnly: askMode,
+    readOnly: askMode || Boolean(firecracker),
   })
   setSessionToken(sessionId, token)
   const cloneUrl = tokenEmbedUrl(token, repoRef)
   const branchName = session.branchName ?? `agent/session-${sessionId}`
   const baseBranch = session.baseBranch ?? session.repo.defaultBranch
   let pinnedCommit: string | undefined
+  let checkpoints: WorkspaceCheckpoints | undefined
   let acquired: Awaited<ReturnType<typeof acquireSandbox>>
   if (firecracker) {
     await assertActiveAttempt(sessionId)
@@ -147,6 +158,24 @@ async function prepareSession(
       expiresAtMs,
       signal,
     )
+    if (!askMode && firecracker.checkpointStore) {
+      sandbox.enableWorkspaceWrites()
+      checkpoints = new WorkspaceCheckpoints(
+        firecracker.checkpointStore,
+        sandbox,
+        sessionId,
+        {
+          userId: session.userId,
+          repoId: session.repoId,
+          installationId: installation.id,
+        },
+        pinnedCommit,
+      )
+      signal.throwIfAborted()
+      if (await checkpoints.restore(signal)) {
+        await publishEvent(sessionId, { type: 'workspace_restored', sandboxId: sandbox.id })
+      }
+    }
     acquired = { sandbox, managed: { sandbox, lastUsedAt: Date.now() } }
   } else {
     acquired = await acquireSandbox({
@@ -161,7 +190,7 @@ async function prepareSession(
   }
 
   try {
-    if (!askMode && !resumeMode) {
+    if (!firecracker && !askMode && !resumeMode) {
       const baseState = await ensureBaseBranch(acquired.sandbox, baseBranch, branchName, cloneUrl)
       if (baseState === 'missing') {
         if (!(await settleSession(sessionId, 'AWAITING_INPUT', null))) return null
@@ -206,6 +235,7 @@ async function prepareSession(
     branchName,
     baseBranch,
     askMode,
+    checkpoints,
   }
 }
 
@@ -218,6 +248,15 @@ async function completeSessionRun(
 ): Promise<void> {
   const { repoRef, token, cloneUrl, sandbox, managedSandbox, branchName, baseBranch, askMode } =
     resources
+
+  if (resources.checkpoints) {
+    await settleFirecrackerWorkspace(
+      sessionId,
+      resources.checkpoints,
+      loopResult.stoppedBy === 'aborted',
+    )
+    return
+  }
 
   if (loopResult.stoppedBy === 'aborted') {
     await finalizeStopped({
@@ -272,6 +311,23 @@ async function completeSessionRun(
     changeStats,
   })
   touchSandbox(managedSandbox)
+}
+
+async function settleFirecrackerWorkspace(
+  sessionId: string,
+  checkpoints: WorkspaceCheckpoints,
+  stopped: boolean,
+) {
+  const pending = await checkpoints.capture()
+  if (pending) {
+    await commitProgress(sessionId, { type: 'workspace_checkpoint' }, pending.commit)
+    pending.acknowledge()
+  }
+  if (stopped) {
+    await finalizeStopped({ sessionId, askMode: true, branchName: '', authUrl: '' })
+  } else if (await settleSession(sessionId, 'AWAITING_INPUT', null)) {
+    await publishEvent(sessionId, { type: 'status', status: 'AWAITING_INPUT' })
+  }
 }
 
 async function handleAskSession(sessionId: string, managedSandbox: ManagedSandbox): Promise<void> {
@@ -332,7 +388,12 @@ async function failSession(
   await publishEvent(sessionId, {
     type: 'status',
     status: 'FAILED',
-    error: 'The session failed. Please retry.',
+    error:
+      error instanceof WorkspaceCheckpointError
+        ? error.operation === 'restore'
+          ? 'Forge could not restore the saved workspace. No tools ran in the new VM.'
+          : 'Forge could not save the latest edits. Any previously verified workspace checkpoint is still available.'
+        : 'The session failed. Please retry.',
   })
   throw error
 }

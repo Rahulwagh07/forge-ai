@@ -13,6 +13,7 @@ import { startSandboxCleanup } from '../sandbox/manager.ts'
 import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
 import type { FirecrackerSandbox } from '@repo/sandbox'
 import { loadFirecrackerWorker } from '../sandbox/firecracker.ts'
+import { startCheckpointCleanup } from '../sandbox/checkpoint-cleanup.ts'
 import { log } from './log.ts'
 
 const POLL_INTERVAL_MS = 1_000
@@ -56,6 +57,9 @@ export class Consumer {
         'Drain legacy workers and settle their running sessions before switching claimers',
       )
     const stopSandboxCleanup = this.firecracker ? undefined : startSandboxCleanup()
+    const stopCheckpointCleanup = this.firecracker?.checkpointStore
+      ? startCheckpointCleanup(this.firecracker.checkpointStore)
+      : undefined
     const controlTimer = setInterval(() => void this.pollControls(), POLL_INTERVAL_MS)
     log.info('consumer started', { name: this.name })
     try {
@@ -83,6 +87,7 @@ export class Consumer {
       await Promise.all(this.activeProcesses)
       clearInterval(controlTimer)
       stopSandboxCleanup?.()
+      await stopCheckpointCleanup?.()
     }
   }
 
@@ -104,6 +109,7 @@ export class Consumer {
                   sandbox,
                   release: this.firecracker.release,
                   expiresAtMs: lease.firecracker.expiresAtMs,
+                  checkpointStore: this.firecracker.checkpointStore,
                 }
               : undefined,
           ),

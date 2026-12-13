@@ -24,18 +24,29 @@ export async function DELETE(
 
       const attempts = await tx.sessionAttempt.findMany({
         where: { sessionId },
-        select: { status: true, _count: { select: { checkpoints: true } } },
+        select: { status: true },
       })
-      if (
-        session.status === 'RUNNING' ||
-        attempts.some((attempt) => attempt.status !== 'ENDED' || attempt._count.checkpoints > 0)
-      ) {
+      if (session.status === 'RUNNING' || attempts.some((attempt) => attempt.status !== 'ENDED')) {
         return NextResponse.json(
           { error: 'Session cleanup is required before deletion' },
           { status: 409 },
         )
       }
 
+      const checkpoints = await tx.workspaceCheckpoint.findMany({
+        where: { attempt: { sessionId }, objectKey: { not: null }, objectVersion: { not: null } },
+        select: { objectKey: true, objectVersion: true },
+      })
+      if (checkpoints.length) {
+        await tx.checkpointDeletion.createMany({
+          data: checkpoints.map(({ objectKey, objectVersion }) => ({
+            objectKey: objectKey!,
+            objectVersion: objectVersion!,
+          })),
+          skipDuplicates: true,
+        })
+      }
+      await tx.workspaceCheckpoint.deleteMany({ where: { attempt: { sessionId } } })
       await tx.sessionAttempt.deleteMany({ where: { sessionId } })
       await tx.sessionStep.deleteMany({ where: { sessionId } })
       await tx.session.delete({ where: { id: sessionId } })

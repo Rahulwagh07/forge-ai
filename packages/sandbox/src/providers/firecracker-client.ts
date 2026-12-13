@@ -159,18 +159,19 @@ export class FirecrackerClient {
     }
   }
 
-  async upload(path: string, content: Uint8Array, operationId?: string) {
+  async upload(path: string, content: Uint8Array, operationId?: string, signal?: AbortSignal) {
     if (content.byteLength > MAX_FILE) throw new Error('firecracker guest upload exceeds limit')
     await this.receive(
       '/v1/guest/upload',
       { path, base64: Buffer.from(content).toString('base64') },
       0,
       operationId,
+      signal,
     )
   }
 
-  async download(path: string): Promise<Buffer> {
-    return this.receive('/v1/guest/download', { path }, MAX_FILE)
+  async download(path: string, signal?: AbortSignal): Promise<Buffer> {
+    return this.receive('/v1/guest/download', { path }, MAX_FILE, randomUUID(), signal)
   }
 
   async cancel(operationId: string) {
@@ -204,9 +205,14 @@ export class FirecrackerClient {
     payload: object,
     limit: number,
     operationId: string = randomUUID(),
+    signal?: AbortSignal,
   ) {
     return read(
-      await this.call(path, { binding: this.binding, operation_id: operationId, payload }),
+      await this.call(
+        path,
+        { binding: this.binding, operation_id: operationId, payload },
+        { signal },
+      ),
       limit,
     )
   }
