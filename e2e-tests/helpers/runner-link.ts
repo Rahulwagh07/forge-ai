@@ -75,3 +75,58 @@ export async function runnerLink(config: { socket: string }) {
     close,
   }
 }
+
+export async function databaseLink(connection: URL) {
+  if (connection.hostname !== LOOPBACK || !connection.port) {
+    throw new Error('The partition fixture requires an isolated loopback database')
+  }
+
+  const sockets = new Set<Socket>()
+  let partitioned = false
+  const server = createServer((client) => {
+    const upstream = partitioned
+      ? undefined
+      : createConnection({ host: LOOPBACK, port: Number(connection.port) })
+    const pair = upstream ? [client, upstream] : [client]
+    for (const socket of pair) {
+      sockets.add(socket)
+      const dispose = () => {
+        for (const peer of pair) {
+          sockets.delete(peer)
+          peer.destroy()
+        }
+      }
+      socket.on('close', dispose)
+      socket.on('error', dispose)
+    }
+    if (upstream) client.pipe(upstream).pipe(client)
+    else client.pause()
+  })
+  server.listen(0, LOOPBACK)
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('No database relay address')
+  const url = new URL(connection)
+  url.port = String(address.port)
+
+  function dropConnections() {
+    for (const socket of sockets) socket.destroy()
+  }
+  return {
+    url: url.href,
+    disconnect() {
+      partitioned = true
+      // Keep the TCP sessions open so the worker receives neither database
+      // responses nor an immediate connection error.
+      for (const socket of sockets) socket.pause()
+    },
+    heal() {
+      dropConnections()
+      partitioned = false
+    },
+    async close() {
+      dropConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
+}

@@ -22,7 +22,10 @@ export interface WorkerController {
   crash(): Promise<void>
 }
 
-export function createWorkerController(runnerConfig?: string): WorkerController {
+export function createWorkerController(
+  runnerConfig?: string,
+  databaseUrl?: string,
+): WorkerController {
   let child: ChildProcess | null = null
   let output = ''
   const startupTimings = new Map<string, StartupTiming>()
@@ -39,6 +42,7 @@ export function createWorkerController(runnerConfig?: string): WorkerController 
       cwd: WORKER_DIRECTORY,
       env: {
         ...process.env,
+        ...(databaseUrl ? { DATABASE_URL: databaseUrl } : {}),
         ...(runnerConfig ? { FORGE_FIRECRACKER_CONFIG: runnerConfig } : {}),
         ...(modelUrl
           ? {
