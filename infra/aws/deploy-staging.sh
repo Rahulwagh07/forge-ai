@@ -122,6 +122,7 @@ deploy_monitoring() {
   asg="forge-${ENV_NAME}-runners"
   db=$(aws rds describe-db-instances --region "$AWS_REGION" \
     --query "DBInstances[?contains(DBInstanceIdentifier,'forge')].DBInstanceIdentifier | [0]" --output text)
+  [ "$db" = "None" ] && db=none
   redis_rg=$(aws elasticache describe-replication-groups --region "$AWS_REGION" \
     --query "ReplicationGroups[?contains(ReplicationGroupId,'forge')].ReplicationGroupId | [0]" --output text)
 

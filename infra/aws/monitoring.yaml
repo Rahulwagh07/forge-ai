@@ -25,11 +25,14 @@ Parameters:
     Type: String
   DbInstanceIdentifier:
     Type: String
+    Default: none
+    Description: RDS instance identifier, or 'none' when using an external database such as Neon
   RedisReplicationGroupId:
     Type: String
 
 Conditions:
   HasEmail: !Not [!Equals [!Ref AlarmEmail, '']]
+  HasRds: !Not [!Equals [!Ref DbInstanceIdentifier, 'none']]
 
 Resources:
   AlarmTopic:
@@ -268,6 +271,7 @@ Resources:
 
   RdsCpuAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasRds
     Properties:
       AlarmName: !Sub 'forge-${EnvironmentName}-rds-cpu'
       Namespace: AWS/RDS
@@ -286,6 +290,7 @@ Resources:
 
   RdsFreeStorageAlarm:
     Type: AWS::CloudWatch::Alarm
+    Condition: HasRds
     Properties:
       AlarmName: !Sub 'forge-${EnvironmentName}-rds-free-storage'
       Namespace: AWS/RDS
