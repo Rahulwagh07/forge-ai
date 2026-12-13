@@ -31,3 +31,29 @@ Provision these files on each instance using the control-plane enrollment identi
 - `worker-api.json` uses the same boot and helper socket, the private `/run/forge-firecracker/worker` socket directory, and `/var/lib/forge-firecracker/runner` for its journal. Set its release digest from `forge-firecracker-artifacts release-digest /etc/forge-firecracker/helper.json` and supply the worker and drain verification keys. Encode digests and keys as 32-byte JSON arrays. Give the unprivileged runner read access to this configuration.
 
 The cache and jail state must reside on the same local block filesystem. The cache retains two immutable releases so an approved rollback can reuse verified bytes. When full, it rejects further installs. Remove a retired release only after draining the host and confirming no VM uses it. An invalid cache entry blocks startup and requires operator repair.
+
+## Compare cached boot with a golden snapshot
+
+Run the ignored benchmark on a disposable Linux x86-64 KVM host with the pinned
+Firecracker binary and a verified guest cache owned by the benchmark user. The
+selection JSON uses the same `directory`, `manifest_sha256`, and
+`verification_key` fields as `guest_cache` in the helper config.
+
+```bash
+cd services/firecracker
+export FORGE_BENCH_GUEST_SELECTION=/absolute/path/to/selection.json
+export FORGE_BENCH_FIRECRACKER=/absolute/path/to/firecracker
+# Use the digest of the binary extracted from the approved, verified archive.
+export FORGE_BENCH_FIRECRACKER_SHA256="approved-binary-sha256"
+cargo test --release --locked -p forge-firecracker-runner --lib \
+  compare_cached_cold_boot_and_golden_restore -- --ignored --nocapture
+```
+
+The benchmark alternates forty boots and forty restores with the same image,
+one vCPU, and 256 MiB of memory. It measures the vsock handshake and first
+successful command from VMM launch, plus a separate 1 MiB upload over vsock.
+Each run checks for an empty guest workspace, a unique request ID and marker,
+and loopback-only networking. The test creates a private snapshot from an
+untouched guest and checks that its contents remain unchanged across restores.
+It uses the guest's current tmpfs workspace. The dedicated benchmark launches
+the VMM directly and excludes jailer setup, scheduling, and repository checkout.

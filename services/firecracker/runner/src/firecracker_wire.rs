@@ -16,11 +16,25 @@ const MAX_VSOCK_REPLY: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 
 pub(crate) fn put(socket: &Path, route: &str, body: &Value, deadline: Instant) -> io::Result<()> {
+    request(socket, "PUT", route, body, deadline)
+}
+
+#[cfg(test)]
+#[path = "startup_benchmark.rs"]
+mod startup_benchmark;
+
+fn request(
+    socket: &Path,
+    method: &str,
+    route: &str,
+    body: &Value,
+    deadline: Instant,
+) -> io::Result<()> {
     remaining(deadline)?;
     let mut stream = UnixStream::connect(socket)?;
     let body = serde_json::to_vec(body)?;
     let header = format!(
-        "PUT {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        "{method} {route} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     write(&mut stream, header.as_bytes(), deadline)?;
