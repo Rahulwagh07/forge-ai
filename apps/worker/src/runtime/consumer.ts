@@ -77,9 +77,11 @@ export class Consumer {
             sweep = undefined
           })
     }
+    let nextWarning = 0
     let hinted = false
     let waiting: AbortController | undefined
-    const hasRoom = () => this.activeProcesses.size < env.WORKER_CONCURRENCY
+    const hasRoom = () =>
+      this.activeProcesses.size < (this.firecracker ? 1 : env.WORKER_CONCURRENCY)
     const wake = () => {
       hinted = true
       if (hasRoom()) waiting?.abort()
@@ -93,6 +95,9 @@ export class Consumer {
         hinted = false
         if (hasRoom()) {
           try {
+            if (this.firecracker && !(await this.firecracker.available()))
+              throw new Error('Runner occupied')
+            if (!this.running) break
             const claimStarted = startupNow()
             const claim = await claimSessionAttempt(
               this.workerId,
@@ -109,7 +114,10 @@ export class Consumer {
               continue
             }
           } catch {
-            log.error('session claim failed', { name: this.name })
+            if (Date.now() >= nextWarning) {
+              log.warn('runner admission or session claim unavailable', { name: this.name })
+              nextWarning = Date.now() + 30000
+            }
           }
         }
         // Redis only shortens this wait; every claim still goes through PostgreSQL.

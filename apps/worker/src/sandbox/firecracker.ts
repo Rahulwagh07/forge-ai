@@ -1,7 +1,12 @@
 import { createPrivateKey } from 'node:crypto'
 import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
-import { FirecrackerClient, FirecrackerSandbox, usesFirecracker } from '@repo/sandbox'
+import {
+  RunnerConnection,
+  FirecrackerClient,
+  FirecrackerSandbox,
+  usesFirecracker,
+} from '@repo/sandbox'
 import { z } from 'zod'
 import type { AttemptLease } from '@repo/db'
 import { CheckpointStore, checkpointStoreConfig } from './checkpoint-store.ts'
@@ -16,7 +21,11 @@ const configSchema = z.strictObject({
 })
 
 export function loadFirecrackerWorker() {
-  if (!usesFirecracker()) return null
+  if (!usesFirecracker()) {
+    if (process.env.NODE_ENV === 'production')
+      throw new Error('Production workers require SANDBOX_PROVIDER=firecracker')
+    return null
+  }
   const file = process.env.FORGE_FIRECRACKER_CONFIG
   if (process.platform !== 'linux' || !file || !isAbsolute(file)) {
     throw new Error('Firecracker requires Linux and an absolute FORGE_FIRECRACKER_CONFIG path')
@@ -42,10 +51,19 @@ export function loadFirecrackerWorker() {
           )
         : undefined,
     )
+  const connection = new RunnerConnection(settings.socket, key)
+  const release = [...Buffer.from(settings.releaseSha256, 'hex')]
   return {
+    async available() {
+      const inventory = await connection.admission(
+        { runner_id: settings.runnerId, boot_id: settings.bootId },
+        release,
+      )
+      return !inventory.active_attempts && !inventory.cleaning_attempts
+    },
     checkpointStore,
     runner: { runnerId: settings.runnerId, bootId: settings.bootId },
-    release: [...Buffer.from(settings.releaseSha256, 'hex')],
+    release,
     async cleanup(attemptId: string, reservationId: string, generation: number) {
       const client = new FirecrackerClient(settings.socket, key, {
         host: { runner_id: settings.runnerId, boot_id: settings.bootId },

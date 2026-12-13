@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { CommandResult, SandboxHandle } from '../provider.ts'
-import { FirecrackerClient } from './firecracker-client.ts'
+import { FirecrackerClient, guestResources } from './firecracker-client.ts'
 import { prepareReadOnlyCheckout } from './checkout.ts'
 
 const REPO = '/workspace/repo'
@@ -72,12 +72,7 @@ export class FirecrackerSandbox implements SandboxHandle {
     })
     mark?.('bootStarted')
     const boot = this.client
-      .create(
-        randomUUID(),
-        release,
-        { vcpus: 1, memory_mib: 256, workspace_bytes: 128 * 1024 ** 2 },
-        expiresAtMs,
-      )
+      .create(randomUUID(), release, guestResources, expiresAtMs)
       .then(() => {
         this.ready = true
         mark?.('guestReady')

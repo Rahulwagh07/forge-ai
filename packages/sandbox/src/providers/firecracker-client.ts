@@ -73,14 +73,82 @@ export interface FirecrackerCommandOptions {
   onOutput?: (channel: 'stdout' | 'stderr', data: Buffer) => void
 }
 
-/** Uses the private runner API for an already issued reservation. */
-export class FirecrackerClient {
+export const guestResources = {
+  vcpus: 1,
+  memory_mib: 256,
+  workspace_bytes: 128 * 1024 ** 2,
+} as const
+
+export class RunnerConnection {
   constructor(
     private readonly socketPath: string,
     private readonly privateKey: KeyObject,
-    private readonly binding: FirecrackerBinding,
   ) {}
+  async admission(host: FirecrackerBinding['host'], release: readonly number[]) {
+    const response = await this.call(
+      '/v1/runners/admission',
+      { scope: 'admission', host, release_sha256: release, resources: guestResources },
+      { signal: AbortSignal.timeout(2000) },
+    )
+    const inventory = drainStatus.parse(
+      JSON.parse((await read(response, MAX_FRAME)).toString('utf8')),
+    ).body
+    if (inventory.host.runner_id !== host.runner_id || inventory.host.boot_id !== host.boot_id)
+      throw new Error('Wrong runner boot')
+    return inventory
+  }
+  protected async call(
+    path: string,
+    body: object,
+    { signal, expiresAtMs, key = this.privateKey }: CallOptions = {},
+  ): Promise<IncomingMessage> {
+    const bytes = Buffer.from(JSON.stringify({ version: VERSION, body }))
+    const now = Date.now()
+    if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= now)) {
+      throw new Error('invalid or expired firecracker lease')
+    }
+    const expiry = Math.min(now + GRANT_MS, expiresAtMs ?? Number.MAX_SAFE_INTEGER)
+    const timestamp = Buffer.alloc(8)
+    timestamp.writeBigUInt64BE(BigInt(expiry))
+    const message = Buffer.concat([DOMAIN, Buffer.from(`${path}\0`), timestamp, bytes])
+    const signature = sign(null, message, key).toString('hex')
+    const deadline = AbortSignal.timeout(expiry - now)
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const req = request(
+        {
+          socketPath: this.socketPath,
+          path,
+          method: 'POST',
+          signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+          headers: {
+            'content-type': 'application/json',
+            'content-length': bytes.length,
+            'x-forge-expires-ms': expiry,
+            'x-forge-signature': signature,
+          },
+        },
+        resolve,
+      )
+      req.once('error', reject)
+      req.end(bytes)
+    })
+    if (!response.statusCode || response.statusCode >= 300) {
+      response.destroy()
+      throw new RunnerResponseError(response.statusCode ?? 0)
+    }
+    return response
+  }
+}
 
+/** Uses the private runner API for an already issued reservation. */
+export class FirecrackerClient extends RunnerConnection {
+  constructor(
+    socketPath: string,
+    privateKey: KeyObject,
+    private readonly binding: FirecrackerBinding,
+  ) {
+    super(socketPath, privateKey)
+  }
   async create(
     operationId: string,
     releaseSha256: readonly number[],
@@ -269,48 +337,6 @@ export class FirecrackerClient {
       ),
       limit,
     )
-  }
-
-  private async call(
-    path: string,
-    body: object,
-    { signal, expiresAtMs, key = this.privateKey }: CallOptions = {},
-  ): Promise<IncomingMessage> {
-    const bytes = Buffer.from(JSON.stringify({ version: VERSION, body }))
-    const now = Date.now()
-    if (expiresAtMs !== undefined && (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= now)) {
-      throw new Error('invalid or expired firecracker lease')
-    }
-    const expiry = Math.min(now + GRANT_MS, expiresAtMs ?? Number.MAX_SAFE_INTEGER)
-    const timestamp = Buffer.alloc(8)
-    timestamp.writeBigUInt64BE(BigInt(expiry))
-    const message = Buffer.concat([DOMAIN, Buffer.from(`${path}\0`), timestamp, bytes])
-    const signature = sign(null, message, key).toString('hex')
-    const deadline = AbortSignal.timeout(expiry - now)
-    const response = await new Promise<IncomingMessage>((resolve, reject) => {
-      const req = request(
-        {
-          socketPath: this.socketPath,
-          path,
-          method: 'POST',
-          signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-          headers: {
-            'content-type': 'application/json',
-            'content-length': bytes.length,
-            'x-forge-expires-ms': expiry,
-            'x-forge-signature': signature,
-          },
-        },
-        resolve,
-      )
-      req.once('error', reject)
-      req.end(bytes)
-    })
-    if (!response.statusCode || response.statusCode >= 300) {
-      response.destroy()
-      throw new RunnerResponseError(response.statusCode ?? 0)
-    }
-    return response
   }
 }
 

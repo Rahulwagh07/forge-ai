@@ -51,6 +51,7 @@ const RENEW: AttemptEndpoint = AttemptEndpoint {
     path: "/v1/attempts/renew",
     operation: AttemptOperation::Renew,
 };
+const ADMISSION: &str = "/v1/runners/admission";
 const DRAIN: &str = "/v1/runners/drain";
 const REGISTER: &str = "/v1/runners/register";
 const HEARTBEAT: &str = "/v1/runners/heartbeat";
@@ -62,6 +63,7 @@ pub fn attempt_router(runner: Arc<Runner>) -> Router {
         .route(INSPECT.path, post(attempt).layer(Extension(INSPECT)))
         .route(DESTROY.path, post(attempt).layer(Extension(DESTROY)))
         .route(RENEW.path, post(attempt).layer(Extension(RENEW)))
+        .route(ADMISSION, post(admission))
         .route(DRAIN, post(drain))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(Extension(Arc::new(Semaphore::new(
@@ -71,6 +73,28 @@ pub fn attempt_router(runner: Arc<Runner>) -> Router {
     #[cfg(target_os = "linux")]
     let router = router.merge(guest::router(runner));
     router
+}
+
+async fn admission(
+    State(runner): State<Arc<Runner>>,
+    Extension(operations): Extension<Arc<Semaphore>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Envelope<DrainStatus>>, Failure> {
+    let deadline = verify(runner.worker_key(), ADMISSION, &headers, &bytes)?;
+    let RunnerRequest::Admission {
+        host,
+        release_sha256,
+        resources,
+    } = Envelope::<RunnerRequest>::decode(&bytes)?
+    else {
+        return Err(ControlError::InvalidRequest.into());
+    };
+    let status = blocking(operations, move || {
+        runner.admission(host, release_sha256, resources, deadline)
+    })
+    .await?;
+    Ok(versioned(status))
 }
 
 async fn drain(

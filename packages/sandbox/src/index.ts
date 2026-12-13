@@ -2,7 +2,7 @@ import { DockerSandboxProvider } from './providers/docker.ts'
 import type { SandboxProvider } from './provider.ts'
 import { env } from './env.ts'
 
-export { FirecrackerClient } from './providers/firecracker-client.ts'
+export { FirecrackerClient, RunnerConnection } from './providers/firecracker-client.ts'
 export type {
   FirecrackerBinding,
   FirecrackerCommandOptions,

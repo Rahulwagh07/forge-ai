@@ -116,6 +116,22 @@ impl StoredState {
     }
 }
 
+fn inventory(boot: RunnerBoot, records: &BTreeMap<Uuid, Record>) -> DrainStatus {
+    let mut status = DrainStatus {
+        host: boot,
+        active_attempts: 0,
+        cleaning_attempts: 0,
+    };
+    for record in records.values() {
+        match record.status.state {
+            State::Ended => (),
+            State::Cleaning => status.cleaning_attempts += 1,
+            _ => status.active_attempts += 1,
+        }
+    }
+    status
+}
+
 pub struct Runner {
     config: RunnerConfig,
     journal: Journal<StoredState>,
@@ -164,6 +180,36 @@ impl Runner {
             .filter(|key| *key != &self.config.worker_key)
     }
 
+    /// Read-only preflight. Create checks capacity again under the journal lock.
+    pub(crate) fn admission(
+        &self,
+        boot: RunnerBoot,
+        release: [u8; 32],
+        resources: Resources,
+        deadline: Instant,
+    ) -> Result<DrainStatus, Failure> {
+        if boot != self.config.boot {
+            return Err(ControlError::StaleOwnership.into());
+        }
+        if release != self.config.release_sha256 {
+            return Err(ControlError::ImageMismatch.into());
+        }
+        self.journal.read(|stored| {
+            if deadline <= Instant::now() {
+                return Err(ControlError::PermissionDenied.into());
+            }
+            if !matches!(stored,StoredState::Current(state) if state.draining_boot.is_none()) {
+                return Err(ControlError::Draining.into());
+            }
+            let records = stored.attempts();
+            if records.values().any(|r| r.status.recovery_required) {
+                return Err(ControlError::TemporarilyUnavailable.into());
+            }
+            self.check_capacity(records, resources)?;
+            Ok(inventory(boot, records))
+        })?
+    }
+
     pub(crate) fn drain(
         &self,
         boot: RunnerBoot,
@@ -182,19 +228,7 @@ impl Runner {
             }
             let state = stored.current();
             state.draining_boot = Some(boot);
-            let mut status = DrainStatus {
-                host: boot,
-                active_attempts: 0,
-                cleaning_attempts: 0,
-            };
-            for record in state.attempts.values() {
-                match record.status.state {
-                    State::Ended => (),
-                    State::Cleaning => status.cleaning_attempts += 1,
-                    _ => status.active_attempts += 1,
-                }
-            }
-            Ok(status)
+            Ok(inventory(boot, &state.attempts))
         })
     }
 

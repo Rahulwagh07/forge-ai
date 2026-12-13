@@ -130,6 +130,11 @@ impl AttemptRequest {
 #[serde(tag = "scope", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RunnerRequest {
     Attempt(AttemptRequest),
+    Admission {
+        host: RunnerBoot,
+        release_sha256: [u8; 32],
+        resources: Resources,
+    },
     Drain {
         host: RunnerBoot,
         operation_id: Uuid,

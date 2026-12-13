@@ -14,7 +14,7 @@ function runner(path: string) {
   const release = [...Buffer.from(config.releaseSha256, 'hex')]
   const create = () => client.create(createId, release, resources, Date.now() + 60000)
   const destroy = () => client.destroy(binding.attempt_id)
-  return { host, binding, key, client, create, destroy, socket: config.socket }
+  return { host, binding, key, client, create, destroy, release, socket: config.socket }
 }
 test('two Firecracker runners isolate guest state and reject stale ownership', async () => {
   const first = process.env.FORGE_FIRECRACKER_CONFIG
@@ -28,11 +28,24 @@ test('two Firecracker runners isolate guest state and reject stale ownership', a
   expect(a.host.runner_id).not.toBe(b.host.runner_id)
   expect(a.host.boot_id).not.toBe(b.host.boot_id)
   const runners = [a, b]
+  await test.step('require the enrolled image before reserving capacity', async () => {
+    for (const r of runners) {
+      expect((await r.client.admission(r.host, r.release)).active_attempts).toBe(0)
+      await expect(
+        r.client.admission(
+          r.host,
+          Array.from({ length: 32 }, () => 0),
+        ),
+      ).rejects.toThrow(/HTTP 409/)
+    }
+  })
   try {
     await test.step('boot concurrent real guests and replay identical creation requests', async () => {
       const boot = await Promise.allSettled(runners.map((r) => r.create()))
       for (const item of boot) if (item.status === 'rejected') throw item.reason
       await Promise.all(runners.map((r) => r.create()))
+      for (const r of runners)
+        await expect(r.client.admission(r.host, r.release)).rejects.toThrow(/HTTP 429/)
     })
     await test.step('check independent files and absence of private network routes', async () => {
       const file = 'isolation.txt'
@@ -70,4 +83,11 @@ test('two Firecracker runners isolate guest state and reject stale ownership', a
   await test.step('old create requests cannot restart a destroyed guest', async () => {
     for (const r of runners) await expect(r.create()).rejects.toThrow()
   })
+  const drainKey = process.env.FORGE_SECOND_TEST_DRAIN_KEY
+  if (drainKey)
+    await test.step('drain the disposable peer and reject new admission', async () => {
+      const drained = await b.client.drain(createPrivateKey(readFileSync(drainKey)))
+      expect(drained.active_attempts + drained.cleaning_attempts).toBe(0)
+      await expect(b.client.admission(b.host, b.release)).rejects.toThrow(/HTTP 503/)
+    })
 })
