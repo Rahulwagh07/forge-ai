@@ -1,26 +1,24 @@
 # Forge AWS staging foundations
 
 These CloudFormation templates cover durable checkpoint storage, application
-image storage, and the staging database. They take network and role inputs
-from separate staging infrastructure. Runner release artifacts continue to
-use their own S3 bucket and KMS key.
+image storage, and the staging compute plane. They take network and role
+inputs from `foundation.yaml`. The application database is external (Neon);
+runner release artifacts continue to use their own S3 bucket and KMS key.
 
-| Template         | Resources                                                                                                               | Required inputs                                                                                             |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `artifacts.yaml` | Private versioned checkpoint bucket, checkpoint KMS key, scoped worker and publisher policies, immutable ECR repository | S3 endpoint ID and separate preprovisioned IAM roles                                                        |
-| `database.yaml`  | Private encrypted RDS PostgreSQL, TLS enforcement, managed administrator secret, seven days of automated backups        | Private database subnets spanning two AZs, task security groups, approved engine version and instance class |
+| Template         | Resources                                                                                                               | Required inputs                                      |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| `artifacts.yaml` | Private versioned checkpoint bucket, checkpoint KMS key, scoped worker and publisher policies, immutable ECR repository | S3 endpoint ID and separate preprovisioned IAM roles |
 
 Run the regional schema check from the repository root.
 
 ```bash
-cfn-lint --regions ap-southeast-2 --template infra/aws/artifacts.yaml infra/aws/database.yaml
+cfn-lint --regions ap-southeast-2 --template infra/aws/artifacts.yaml
 ```
 
 Review the AWS Free account plan and credit balance before preparing an
 approved staging change set. Verify service and feature availability in
-Sydney independently of credit balance. The database is a single-AZ staging
-instance. Test point-in-time restore and measure recovery before using this
-configuration for tenant traffic.
+Sydney independently of credit balance. Verify Neon point-in-time restore
+and measure recovery before using this configuration for tenant traffic.
 
 The session bucket accepts create-only uploads with the configured KMS key.
 Only requests through the supplied S3 endpoint can read, write or delete
@@ -31,11 +29,11 @@ object prefix. Preserve ready checkpoint versions for the approved recovery
 window. Retained buckets and keys require deliberate cleanup when retiring
 staging.
 
-Use the database administrator secret only during privileged bootstrap.
-Create purpose-specific database identities for application tasks and schema
-migrations. Require clients to verify the RDS certificate and endpoint.
-Allow database ingress from the application and migration task groups.
-Place the Firecracker hosts outside these groups.
+Use a dedicated Neon role for the application and a separate one for schema
+migrations if you want tighter blast-radius separation. Require TLS
+(`sslmode=require`) and keep the pooled endpoint for services. Database
+ingress is implicit through the NAT gateway; the Firecracker hosts never
+hold database credentials.
 
 Configure image scanning at the ECR registry level and deploy the approved
 image digest. Keep the current and previous approved digests available
@@ -55,16 +53,15 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
    task roles, application secrets, GitHub OIDC deploy role, VPC flow logs.
    Requires `GithubRepository` (owner/repo) and `GithubOidcThumbprint`.
    Deploy once; it is the bootstrap stack.
-2. **Database — RDS or Neon.** `database.yaml` deploys a private encrypted
-   RDS PostgreSQL instance when you want everything inside the VPC. For an
-   external managed Postgres such as Neon, skip `database.yaml` entirely:
-   create a Neon project in `ap-southeast-2`, copy the **pooled** connection
-   string, and store it in the `forge/<env>/database-url` secret as
+2. **Database — Neon.** Create a Neon project in `ap-southeast-2` and copy
+   the **pooled** connection string. Store it in the
+   `forge/<env>/database-url` secret as
    `postgresql://user:pass@<host>-pooler.<region>.aws.neon.tech/<db>?sslmode=require`.
-   The migration task and all services read `DATABASE_URL` from that secret,
-   so no template changes are needed. Neon compute scales to zero when idle,
-   which suits intermittent beta deployments; expect a cold-start delay on
-   the first query after inactivity.
+   The migration task and all services read `DATABASE_URL` from that secret.
+   Neon compute scales to zero when idle, which suits intermittent beta
+   deployments; expect a cold-start delay on the first query after
+   inactivity. If the pooler ever misbehaves for `migrate deploy`, point the
+   migration task at the direct (non-pooled) endpoint instead.
 3. **`artifacts.yaml`** — checkpoint bucket + KMS, ECR repository, scoped IAM
    policies for the worker and publisher task roles.
 4. **Populate secrets.** Every `forge/<env>/*` secret created by foundation is

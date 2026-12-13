@@ -103,30 +103,6 @@ Resources:
         - Key: Tier
           Value: app
 
-  DatabaseSubnetA:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
-      CidrBlock: 10.42.64.0/24
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-db-a'
-        - Key: Tier
-          Value: database
-
-  DatabaseSubnetB:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
-      CidrBlock: 10.42.65.0/24
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-db-b'
-        - Key: Tier
-          Value: database
-
   RunnerSubnetA:
     Type: AWS::EC2::Subnet
     Properties:
@@ -234,26 +210,6 @@ Resources:
     Properties:
       SubnetId: !Ref RunnerSubnetB
       RouteTableId: !Ref PrivateRouteTable
-
-  DatabaseRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref Vpc
-      Tags:
-        - Key: Application
-          Value: forge
-
-  DatabaseSubnetARoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref DatabaseSubnetA
-      RouteTableId: !Ref DatabaseRouteTable
-
-  DatabaseSubnetBRoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref DatabaseSubnetB
-      RouteTableId: !Ref DatabaseRouteTable
 
   S3Endpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -772,8 +728,6 @@ Outputs:
     Value: !Join [',', [!Ref PublicSubnetA, !Ref PublicSubnetB]]
   AppSubnets:
     Value: !Join [',', [!Ref AppSubnetA, !Ref AppSubnetB]]
-  DatabaseSubnets:
-    Value: !Join [',', [!Ref DatabaseSubnetA, !Ref DatabaseSubnetB]]
   RunnerSubnets:
     Value: !Join [',', [!Ref RunnerSubnetA, !Ref RunnerSubnetB]]
   AlbSecurityGroupId:

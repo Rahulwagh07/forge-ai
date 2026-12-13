@@ -2,7 +2,7 @@
 # Deploys the Forge staging compute and monitoring stacks.
 #
 # Prerequisites (one-time, manual):
-#   1. Deploy foundation.yaml, database.yaml, artifacts.yaml (see README.md).
+#   1. Deploy foundation.yaml and artifacts.yaml (see README.md).
 #   2. Populate the application secrets listed in foundation outputs.
 #   3. Issue an ACM certificate for FORGE_DOMAIN_NAME and set FORGE_CERTIFICATE_ARN.
 #   4. Build and push the web/worker images; pass their digest URIs as
