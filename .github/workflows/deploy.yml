@@ -1,0 +1,68 @@
+name: deploy-staging
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'packages/**'
+      - 'infra/aws/**'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push web image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPO: forge-application
+          TAG: ${{ github.sha }}
+        run: |
+          docker build -f apps/web/Dockerfile -t "$REGISTRY/$REPO:web-$TAG" .
+          docker push "$REGISTRY/$REPO:web-$TAG"
+          WEB_DIGEST=$(aws ecr describe-images --repository-name "$REPO" \
+            --image-ids imageTag="web-$TAG" \
+            --query 'imageDetails[0].imageDigest' --output text)
+          echo "WEB_IMAGE_URI=$REGISTRY/$REPO@$WEB_DIGEST" >> "$GITHUB_ENV"
+
+      - name: Build and push worker image
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPO: forge-application
+          TAG: ${{ github.sha }}
+        run: |
+          docker build -f apps/worker/Dockerfile -t "$REGISTRY/$REPO:worker-$TAG" .
+          docker push "$REGISTRY/$REPO:worker-$TAG"
+          WORKER_DIGEST=$(aws ecr describe-images --repository-name "$REPO" \
+            --image-ids imageTag="worker-$TAG" \
+            --query 'imageDetails[0].imageDigest' --output text)
+          echo "WORKER_IMAGE_URI=$REGISTRY/$REPO@$WORKER_DIGEST" >> "$GITHUB_ENV"
+
+      - name: Deploy compute and monitoring stacks
+        env:
+          FORGE_WEB_IMAGE_URI: ${{ env.WEB_IMAGE_URI }}
+          FORGE_WORKER_IMAGE_URI: ${{ env.WORKER_IMAGE_URI }}
+          FORGE_CERTIFICATE_ARN: ${{ vars.FORGE_CERTIFICATE_ARN }}
+          FORGE_DOMAIN_NAME: ${{ vars.FORGE_DOMAIN_NAME }}
+          FORGE_APPROVED_RELEASES: ${{ vars.FORGE_APPROVED_RELEASES }}
+          FORGE_PUBLICATION_TARGET: ${{ vars.FORGE_PUBLICATION_TARGET }}
+          FORGE_ALARM_EMAIL: ${{ vars.FORGE_ALARM_EMAIL }}
+        run: bash infra/aws/deploy-staging.sh all

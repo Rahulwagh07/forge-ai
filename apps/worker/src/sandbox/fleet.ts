@@ -46,6 +46,7 @@ const instancesSchema = z.object({
         z.object({
           InstanceId: z.string().regex(/^i-[0-9a-f]{17}$/),
           PrivateIpAddress: z.ipv4().optional(),
+          PrivateDnsName: z.string().optional(),
           State: z.object({ Name: z.string() }),
         }),
       ),
@@ -62,11 +63,6 @@ interface FleetMember {
   release: number[]
   ready: boolean
   nextProbeAt: number
-}
-
-function privateIp(ip: string) {
-  const [a, b] = ip.split('.').map(Number)
-  return a === 10 || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168)
 }
 
 /** Discovers runner hosts through EC2 and keeps a verified connection per boot. */
@@ -132,7 +128,12 @@ export class RunnerFleet {
     return instancesSchema
       .parse(JSON.parse(response.stdout))
       .Reservations.flatMap((r) => r.Instances)
-      .filter((i) => i.State.Name === 'running' && i.PrivateIpAddress)
+      .filter(
+        (i) =>
+          i.State.Name === 'running' &&
+          i.PrivateDnsName &&
+          /^[a-z0-9.-]+\.compute\.internal$/.test(i.PrivateDnsName),
+      )
   }
 
   /** Returns claim descriptors for runners that just reported readiness. */
@@ -156,10 +157,9 @@ export class RunnerFleet {
       const live = await this.instances()
       const seen = new Set<string>()
       for (const instance of live) {
-        const ip = instance.PrivateIpAddress!
-        if (!privateIp(ip)) continue
+        const host = instance.PrivateDnsName!
         seen.add(instance.InstanceId)
-        const endpoint = `https://${ip}:${this.config.fleet.port}`
+        const endpoint = `https://${host}:${this.config.fleet.port}`
         const existing = this.members.get(instance.InstanceId)
         if (existing && existing.endpoint === endpoint) {
           await this.probe(existing)

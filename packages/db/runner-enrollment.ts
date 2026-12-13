@@ -19,11 +19,78 @@ export async function tryLockRunner(tx: Prisma.TransactionClient, runnerId: stri
   return row?.acquired === true
 }
 
+/** Ends every open attempt bound to a dead boot and pauses interrupted sessions. */
+async function endBootAttempts(
+  tx: Prisma.TransactionClient,
+  runnerId: string,
+  bootId: string,
+  terminalReason: string,
+) {
+  const attempts = await tx.sessionAttempt.findMany({
+    where: { sandboxRunnerId: runnerId, sandboxBootId: bootId, status: { not: 'ENDED' } },
+  })
+  for (const attempt of attempts) {
+    const [session] = await tx.$queryRaw<{ status: string }[]>`
+      SELECT "status" FROM "Session" WHERE "id" = ${attempt.sessionId}
+        AND "generation" = ${attempt.generation} FOR UPDATE
+    `
+    if (!session) throw new Error('Attempt generation changed during retirement')
+    const ended = await tx.sessionAttempt.updateMany({
+      where: { id: attempt.id, status: { not: 'ENDED' } },
+      data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null, terminalReason },
+    })
+    if (ended.count) {
+      const interrupted = session.status === 'RUNNING'
+      await tx.session.update({
+        where: { id: attempt.sessionId },
+        data: { sandboxId: null, ...(interrupted ? { status: 'PAUSED', completedAt: null } : {}) },
+      })
+      if (interrupted)
+        await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'stream', {
+          type: 'status',
+          status: 'PAUSED',
+          error: 'Runner terminated. Resume from the last saved workspace.',
+        })
+      await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'attempt_ended', {
+        status: interrupted ? 'PAUSED' : session.status,
+      })
+    }
+  }
+}
+
 /** The caller reports readiness only after the configured runner accepts signed admission. */
 export function recordRunnerReady(runner: EnrolledRunnerBoot) {
   const { runnerId, bootId, releaseSha256, endpoint, instance } = runner
   return prisma.$transaction(async (tx) => {
     if (!(await tryLockRunner(tx, runnerId))) return false
+    if (instance) {
+      const stale = await tx.runnerEnrollment.findMany({
+        where: {
+          ec2Account: instance.account,
+          ec2Region: instance.region,
+          ec2InstanceId: instance.id,
+          state: { not: 'RETIRED' },
+          NOT: { runnerId, bootId },
+        },
+        select: { runnerId: true, bootId: true },
+      })
+      for (const old of stale) {
+        await tx.runnerEnrollment.updateMany({
+          where: {
+            runnerId: old.runnerId,
+            bootId: old.bootId,
+            state: { not: 'RETIRED' },
+          },
+          data: { state: 'RETIRED' },
+        })
+        await endBootAttempts(
+          tx,
+          old.runnerId,
+          old.bootId,
+          'Runner host rebooted; previous boot superseded',
+        )
+      }
+    }
     const updated = await tx.$executeRaw`
       INSERT INTO "RunnerEnrollment" ("runnerId", "bootId", "releaseSha256", "state", "lastReadyAt", "endpoint", "ec2Account", "ec2Region", "ec2InstanceId")
       SELECT ${runnerId}::uuid, ${bootId}::uuid, ${releaseSha256}, 'READY', timezone('UTC', clock_timestamp()),
@@ -126,40 +193,7 @@ export function retireTerminatedRunner(runner: EnrolledRunnerBoot) {
       data: { state: 'RETIRED' },
     })
     if (!retired.count) return false
-    const attempt = await tx.sessionAttempt.findFirst({
-      where: { sandboxRunnerId: runnerId, sandboxBootId: bootId, status: { not: 'ENDED' } },
-    })
-    if (!attempt) return true
-    const [session] = await tx.$queryRaw<{ status: string }[]>`
-      SELECT "status" FROM "Session" WHERE "id" = ${attempt.sessionId}
-        AND "generation" = ${attempt.generation} FOR UPDATE
-    `
-    if (!session) throw new Error('Attempt generation changed during retirement')
-    const ended = await tx.sessionAttempt.updateMany({
-      where: { id: attempt.id, status: { not: 'ENDED' } },
-      data: {
-        status: 'ENDED',
-        endedAt: new Date(),
-        cleanupRetryAt: null,
-        terminalReason: 'EC2 instance termination verified',
-      },
-    })
-    if (ended.count) {
-      const interrupted = session.status === 'RUNNING'
-      await tx.session.update({
-        where: { id: attempt.sessionId },
-        data: { sandboxId: null, ...(interrupted ? { status: 'PAUSED', completedAt: null } : {}) },
-      })
-      if (interrupted)
-        await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'stream', {
-          type: 'status',
-          status: 'PAUSED',
-          error: 'Runner terminated. Resume from the last saved workspace.',
-        })
-      await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'attempt_ended', {
-        status: interrupted ? 'PAUSED' : session.status,
-      })
-    }
+    await endBootAttempts(tx, runnerId, bootId, 'EC2 instance termination verified')
     return true
   })
 }
