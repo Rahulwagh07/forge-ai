@@ -52,6 +52,12 @@ const drainStatus = z.object({
   }),
 })
 
+class RunnerResponseError extends Error {
+  constructor(readonly status: number) {
+    super('firecracker runner returned HTTP ' + status)
+  }
+}
+
 interface CallOptions {
   signal?: AbortSignal
   expiresAtMs?: number
@@ -81,12 +87,32 @@ export class FirecrackerClient {
     resources: FirecrackerResources,
     leaseExpiresMs?: number,
   ) {
-    await this.lifecycle(
-      'create',
-      operationId,
-      { release_sha256: releaseSha256, resources },
-      leaseExpiresMs,
-    )
+    const send = () =>
+      this.lifecycle(
+        'create',
+        operationId,
+        { release_sha256: releaseSha256, resources },
+        leaseExpiresMs,
+      )
+    try {
+      await send()
+    } catch (error) {
+      // A dropped socket may hide a committed create. Replay the exact intent
+      // once, only on the original boot and within its original database lease.
+      if (error instanceof RunnerResponseError || !leaseExpiresMs || leaseExpiresMs <= Date.now())
+        throw error
+      const status = await this.inspect().catch((e) => {
+        if (e instanceof RunnerResponseError && e.status === 404) return null
+        throw e
+      })
+      if (status && (status.recovery_required || !['booting', 'executing'].includes(status.state)))
+        throw error
+      await send()
+    }
+  }
+
+  async inspect() {
+    return this.lifecycle('inspect', randomUUID())
   }
 
   async renew(operationId: string, sequence: number, committedLeaseExpiresMs: number) {
@@ -183,7 +209,7 @@ export class FirecrackerClient {
   }
 
   private async lifecycle(
-    operation: 'create' | 'destroy' | 'renew',
+    operation: 'create' | 'destroy' | 'renew' | 'inspect',
     operationId: string,
     data = {},
     expiresAtMs?: number,
@@ -198,9 +224,9 @@ export class FirecrackerClient {
       { expiresAtMs },
     )
     const body = await read(response, MAX_FRAME)
-    if (operation === 'destroy') {
-      const { host, attempt_id, reservation_id, generation } = this.binding
-      z.object({
+    const { host, attempt_id, reservation_id, generation } = this.binding
+    const status = z
+      .object({
         version: z.literal(VERSION),
         body: z.object({
           binding: z.object({
@@ -212,11 +238,20 @@ export class FirecrackerClient {
             reservation_id: z.literal(reservation_id),
             generation: z.literal(generation),
           }),
-          state: z.literal('ended'),
-          recovery_required: z.literal(false),
+          state: z.enum(['reserved', 'booting', 'executing', 'cleaning', 'ended']),
+          recovery_required: z.boolean(),
         }),
-      }).parse(JSON.parse(body.toString('utf8')))
-    }
+      })
+      .parse(JSON.parse(body.toString('utf8'))).body
+    if (
+      operation !== 'inspect' &&
+      (status.recovery_required ||
+        (operation === 'destroy'
+          ? status.state !== 'ended'
+          : !['booting', 'executing'].includes(status.state)))
+    )
+      throw new Error('Unexpected Firecracker lifecycle state')
+    return status
   }
 
   private async receive(
@@ -273,7 +308,7 @@ export class FirecrackerClient {
     })
     if (!response.statusCode || response.statusCode >= 300) {
       response.destroy()
-      throw new Error(`firecracker runner returned HTTP ${response.statusCode}`)
+      throw new RunnerResponseError(response.statusCode ?? 0)
     }
     return response
   }
