@@ -1,0 +1,103 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private PostgreSQL storage for Forge staging
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PrivateDatabaseSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private database subnets in at least two Availability Zones in VpcId
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  WorkerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  PublisherSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  MigrationSecurityGroup:
+    Type: AWS::EC2::SecurityGroup::Id
+  EngineVersion:
+    Type: String
+    AllowedPattern: '^18\.[0-9]+(\.[0-9]+)?$'
+    Description: Approved PostgreSQL 18 minor release available in the target region
+  InstanceClass:
+    Type: String
+    AllowedValues: [db.t4g.micro, db.t4g.small]
+    Description: Approved staging RDS instance class
+
+Resources:
+  DatabaseSubnets:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Forge private database subnets
+      SubnetIds: !Ref PrivateDatabaseSubnets
+
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: PostgreSQL for Forge application and migration tasks
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref WebSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref WorkerSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref PublisherSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref MigrationSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          DestinationSecurityGroupId: !Ref WebSecurityGroup
+
+  PostgresParameters:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      Description: Require TLS for all Forge database clients
+      Family: postgres18
+      Parameters:
+        rds.force_ssl: '1'
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      Engine: postgres
+      EngineVersion: !Ref EngineVersion
+      DBInstanceClass: !Ref InstanceClass
+      DBName: forge
+      MasterUsername: forge_admin
+      ManageMasterUserPassword: true
+      DBParameterGroupName: !Ref PostgresParameters
+      DBSubnetGroupName: !Ref DatabaseSubnets
+      VPCSecurityGroups: [!GetAtt DatabaseSecurityGroup.GroupId]
+      PubliclyAccessible: false
+      StorageEncrypted: true
+      AllocatedStorage: '20'
+      StorageType: gp3
+      DeletionProtection: true
+      AutoMinorVersionUpgrade: false
+      AllowMajorVersionUpgrade: false
+      BackupRetentionPeriod: 7
+      CopyTagsToSnapshot: true
+      DeleteAutomatedBackups: false
+      MultiAZ: false
+
+Outputs:
+  DatabaseAddress:
+    Value: !GetAtt Database.Endpoint.Address
+  DatabasePort:
+    Value: !GetAtt Database.Endpoint.Port
+  DatabaseSecurityGroupId:
+    Value: !GetAtt DatabaseSecurityGroup.GroupId
+  AdminSecretArn:
+    Value: !GetAtt Database.MasterUserSecret.SecretArn

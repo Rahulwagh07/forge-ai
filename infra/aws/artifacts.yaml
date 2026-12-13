@@ -1,0 +1,184 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Forge staging checkpoint storage and application image repository
+Parameters:
+  CheckpointEndpointId:
+    Type: String
+    AllowedPattern: '^vpce-[0-9a-f]{8,17}$'
+    Description: S3 endpoint used by checkpoint workloads
+  WorkerRoleName:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,64}$'
+    Description: Existing staging worker IAM role name
+  PublisherRoleName:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9+=,.@_-]{1,64}$'
+    Description: Existing staging publisher IAM role name
+Rules:
+  SeparateWorkerAndPublisher:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref WorkerRoleName, !Ref PublisherRoleName]]
+        AssertDescription: The checkpoint worker and the GitHub publisher require distinct IAM roles
+Resources:
+  CheckpointKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Forge staging workspace checkpoints
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableAccountIdentityPolicies
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+
+  CheckpointBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - BucketKeyEnabled: false
+            ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt CheckpointKey.Arn
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+
+  CheckpointBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref CheckpointBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RequireTLS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt CheckpointBucket.Arn
+              - !Sub '${CheckpointBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+          - Sid: RestrictObjectRequestsToStagingEndpoint
+            Effect: Deny
+            Principal: '*'
+            Action:
+              - 's3:GetObject*'
+              - 's3:PutObject*'
+              - 's3:DeleteObject*'
+              - 's3:RestoreObject'
+              - 's3:AbortMultipartUpload'
+              - 's3:ListMultipartUploadParts'
+            Resource: !Sub '${CheckpointBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                aws:SourceVpce: !Ref CheckpointEndpointId
+          - Sid: RequireKmsEncryption
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${CheckpointBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                's3:x-amz-server-side-encryption': aws:kms
+          - Sid: RequireCheckpointKey
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${CheckpointBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                's3:x-amz-server-side-encryption-aws-kms-key-id': !GetAtt CheckpointKey.Arn
+          - Sid: RequireCreateOnlyUpload
+            Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource: !Sub '${CheckpointBucket.Arn}/*'
+            Condition:
+              StringNotEquals:
+                's3:if-none-match': '*'
+
+  WorkerCheckpointPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-checkpoint-worker'
+      Roles: [!Ref WorkerRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [s3:PutObject, s3:GetObjectVersion, s3:DeleteObjectVersion]
+            Resource: !Sub '${CheckpointBucket.Arn}/workspace/v1/*'
+          - Effect: Allow
+            Action: [kms:GenerateDataKey, kms:Decrypt]
+            Resource: !GetAtt CheckpointKey.Arn
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
+              StringLike:
+                'kms:EncryptionContext:aws:s3:arn': !Sub '${CheckpointBucket.Arn}/workspace/v1/*'
+
+  PublisherCheckpointPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-checkpoint-publisher'
+      Roles: [!Ref PublisherRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: s3:GetObjectVersion
+            Resource: !Sub '${CheckpointBucket.Arn}/workspace/v1/*'
+          - Effect: Allow
+            Action: kms:Decrypt
+            Resource: !GetAtt CheckpointKey.Arn
+            Condition:
+              StringEquals:
+                kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
+              StringLike:
+                'kms:EncryptionContext:aws:s3:arn': !Sub '${CheckpointBucket.Arn}/workspace/v1/*'
+
+  ApplicationRepository:
+    Type: AWS::ECR::Repository
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      ImageTagMutability: IMMUTABLE
+      EmptyOnDelete: false
+
+Outputs:
+  CheckpointBucketName:
+    Value: !Ref CheckpointBucket
+  CheckpointBucketArn:
+    Value: !GetAtt CheckpointBucket.Arn
+  CheckpointKeyArn:
+    Value: !GetAtt CheckpointKey.Arn
+  ApplicationRepositoryUri:
+    Value: !GetAtt ApplicationRepository.RepositoryUri
