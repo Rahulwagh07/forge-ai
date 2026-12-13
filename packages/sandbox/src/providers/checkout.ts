@@ -15,6 +15,7 @@ export async function prepareReadOnlyCheckout(
   branch: string,
   pinnedCommit: string | null,
   signal: AbortSignal,
+  onFetched?: () => void,
 ) {
   const url = new URL(cloneUrl)
   if (
@@ -108,6 +109,7 @@ export async function prepareReadOnlyCheckout(
       url.href,
       pinnedCommit ?? ref,
     ])
+    onFetched?.()
     const commit = (await git(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'])).toString().trim()
     if (!objectId.test(commit) || (pinnedCommit && pinnedCommit !== commit)) {
       throw new Error('Repository checkout did not resolve the pinned commit')

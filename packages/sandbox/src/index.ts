@@ -9,6 +9,7 @@ export type {
   FirecrackerResources,
 } from './providers/firecracker-client.ts'
 export { FirecrackerSandbox } from './providers/firecracker.ts'
+export type { FirecrackerPrepareMark } from './providers/firecracker.ts'
 
 export const usesFirecracker = () => env.SANDBOX_PROVIDER === 'firecracker'
 

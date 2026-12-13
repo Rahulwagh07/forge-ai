@@ -2,6 +2,7 @@ import type { SandboxHandle } from '@repo/sandbox'
 import type { LoopResult } from '@repo/agent-core'
 import type { DiffRevision } from './diff-sync.ts'
 import type { WorkspaceCheckpoints } from '../../sandbox/checkpoint.ts'
+import type { FirecrackerStartupTiming } from '../../runtime/startup-timing.ts'
 
 export interface AgentLoopContext {
   sessionId: string
@@ -12,6 +13,7 @@ export interface AgentLoopContext {
   authUrl: string
   signal: AbortSignal
   checkpoints?: WorkspaceCheckpoints
+  timing?: FirecrackerStartupTiming
 }
 
 export interface AgentLoopOutcome {

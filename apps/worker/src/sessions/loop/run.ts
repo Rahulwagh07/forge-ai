@@ -29,6 +29,7 @@ interface SessionLoopSetup {
   authUrl: string
   signal: AbortSignal
   checkpoints?: AgentLoopContext['checkpoints']
+  timing?: AgentLoopContext['timing']
   systemPrompt: string | undefined
   initialMessages: AgentMessage[] | undefined
   stepNumberOffset: number
@@ -41,7 +42,9 @@ export async function runAgentLoopForSession(context: AgentLoopContext): Promise
   const { sessionId, askMode, sandbox } = context
   const provider = createSessionProvider(sessionId)
   const { stepNumberOffset, historySteps, checkpoint } = await loadResumeHistory(sessionId)
+  context.timing?.mark('historyLoaded')
   const repoMemory = await loadRepoMemory(sandbox)
+  context.timing?.mark('repoContextLoaded')
   const systemPrompt = composeSystemPrompt(
     askMode ? ASK_SYSTEM_PROMPT : undefined,
     context.checkpoints ? { ...repoMemory, systemOverride: undefined } : repoMemory,
@@ -62,6 +65,7 @@ export async function runAgentLoopForSession(context: AgentLoopContext): Promise
     authUrl: context.authUrl,
     signal: context.signal,
     checkpoints: context.checkpoints,
+    timing: context.timing,
     systemPrompt,
     initialMessages,
     stepNumberOffset,
@@ -90,6 +94,7 @@ export async function runAgentLoopForSession(context: AgentLoopContext): Promise
     }
   }
 
+  context.timing?.mark('loopReady')
   const result = await runAgentLoop(buildLoopOptions(setup))
 
   log.info('agent loop usage', {
@@ -126,7 +131,10 @@ function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
     maxWallClockMs: env.SESSION_WALL_CLOCK_MS,
     maxInputTokens: env.SESSION_TOKEN_BUDGET_INPUT_TOKENS,
     signal: setup.signal,
-    transformContext: () => assertActiveAttempt(sessionId),
+    transformContext: async () => {
+      await assertActiveAttempt(sessionId)
+      setup.timing?.mark('modelStarted')
+    },
     onContext: ({ stepNumber }) => {
       setup.loopState.latestStepNumber = stepNumber
     },
@@ -152,11 +160,17 @@ function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
         'finishSession',
       ],
     }),
-    onStep: (event) =>
-      recordLoopStep(sessionId, stepNumberOffset, event, Boolean(setup.checkpoints)),
+    onStep: (event) => {
+      if (event.durationMs !== undefined) setup.timing?.mark('modelFinished')
+      return recordLoopStep(sessionId, stepNumberOffset, event, Boolean(setup.checkpoints))
+    },
+    beforeToolCall: () => {
+      setup.timing?.mark('toolStarted')
+    },
     onToolOutput: (event) => recordToolOutput(sessionId, event),
-    onToolResult: (event) =>
-      recordToolResult(
+    onToolResult: async (event) => {
+      setup.timing?.mark('toolFinished')
+      await recordToolResult(
         {
           sessionId,
           stepNumberOffset,
@@ -165,9 +179,12 @@ function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
           authUrl: setup.authUrl,
           loopState: setup.loopState,
           checkpoints: setup.checkpoints,
+          startupTiming: setup.timing,
         },
         event,
-      ),
+      )
+      setup.timing?.finish()
+    },
   }
 
   if (setup.compactionSettings) {

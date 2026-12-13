@@ -2,6 +2,7 @@ import 'server-only'
 import { prisma } from '@repo/db'
 import type { SessionStatus } from '@repo/db'
 import { ownedSessionScope } from './auth-guards'
+import { notifySessionQueue } from './session-stream'
 
 export async function requeueSession(
   sessionId: string,
@@ -20,5 +21,6 @@ export async function requeueSession(
     })
     return { status: current?.status ?? '', queued: false }
   }
+  if (nextStatus === 'QUEUED') notifySessionQueue()
   return { status: nextStatus, queued: true }
 }

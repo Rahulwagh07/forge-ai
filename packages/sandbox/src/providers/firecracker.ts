@@ -10,6 +10,16 @@ const MAX_EDIT_FILES = 128
 const MAX_EDIT_BYTES = 4 * 1024 * 1024
 const MAX_EDIT_FILE_BYTES = 1024 * 1024
 
+export type FirecrackerPrepareMark =
+  | 'checkoutStarted'
+  | 'gitFetched'
+  | 'archiveReady'
+  | 'bootStarted'
+  | 'guestReady'
+  | 'transferStarted'
+  | 'transferFinished'
+  | 'workspaceReady'
+
 export class FirecrackerSandbox implements SandboxHandle {
   private mightExist = false
   private ready = false
@@ -41,16 +51,26 @@ export class FirecrackerSandbox implements SandboxHandle {
     release: number[],
     expiresAtMs: number,
     signal: AbortSignal,
+    mark?: (
+      stage: FirecrackerPrepareMark,
+      sizes?: { archiveBytes: number; transferBytes: number },
+    ) => void,
   ) {
     signal.throwIfAborted()
     this.mightExist = true
     const pendingCheckout = new AbortController()
+    mark?.('checkoutStarted')
     const checkout = prepareReadOnlyCheckout(
       cloneUrl,
       branch,
       pinnedCommit,
       AbortSignal.any([signal, pendingCheckout.signal]),
-    )
+      () => mark?.('gitFetched'),
+    ).then((prepared) => {
+      mark?.('archiveReady')
+      return prepared
+    })
+    mark?.('bootStarted')
     const boot = this.client
       .create(
         randomUUID(),
@@ -60,6 +80,7 @@ export class FirecrackerSandbox implements SandboxHandle {
       )
       .then(() => {
         this.ready = true
+        mark?.('guestReady')
       })
       .catch((error) => {
         pendingCheckout.abort()
@@ -71,7 +92,9 @@ export class FirecrackerSandbox implements SandboxHandle {
     signal.throwIfAborted()
     const { archive, commit } = checkoutResult.value
     const temporary = `.forge-checkout-${randomUUID()}.tar`
+    mark?.('transferStarted', { archiveBytes: archive.length, transferBytes: archive.length })
     await this.client.upload(temporary, archive)
+    mark?.('transferFinished')
     const extracted = await this.execute(
       [
         '/bin/sh',
@@ -83,6 +106,7 @@ export class FirecrackerSandbox implements SandboxHandle {
       signal,
     )
     if (extracted.exitCode !== 0) throw new Error('Could not unpack the repository in the guest')
+    mark?.('workspaceReady')
     return commit
   }
 

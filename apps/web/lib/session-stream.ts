@@ -1,10 +1,14 @@
 import 'server-only'
 import { prisma, type SessionStatus } from '@repo/db'
-import { PubSub } from '@repo/redis'
+import { PubSub, SESSION_QUEUE_CHANNEL } from '@repo/redis'
 
 const EVENT_PAGE_SIZE = 50
 const FALLBACK_POLL_MS = 2_000
 const pubsub = new PubSub()
+
+export function notifySessionQueue(): void {
+  void pubsub.publish(SESSION_QUEUE_CHANNEL, {})
+}
 
 interface CommittedEvent {
   sequence: string

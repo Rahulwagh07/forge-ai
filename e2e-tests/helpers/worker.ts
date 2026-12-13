@@ -8,23 +8,32 @@ const READY_MARKER = '"msg":"consumer started"'
 const OUTPUT_BUFFER_LIMIT = 20_000
 const READY_POLL_INTERVAL_MS = 50
 
+interface StartupTiming {
+  marks: Record<string, number>
+  archiveBytes?: number
+  transferBytes?: number
+}
+
 export interface WorkerController {
   readonly running: boolean
-  start(modelUrl?: string): Promise<void>
+  start(modelUrl?: string, traceStartup?: boolean): Promise<void>
+  startupTiming(sessionId: string): StartupTiming | undefined
   stop(): Promise<void>
 }
 
 export function createWorkerController(): WorkerController {
   let child: ChildProcess | null = null
   let output = ''
+  const startupTimings = new Map<string, StartupTiming>()
 
   function append(chunk: Buffer): void {
     output = `${output}${chunk.toString('utf8')}`.slice(-OUTPUT_BUFFER_LIMIT)
   }
 
-  async function start(modelUrl?: string): Promise<void> {
+  async function start(modelUrl?: string, traceStartup = false): Promise<void> {
     if (child && child.exitCode === null) return
     output = ''
+    startupTimings.clear()
     const worker = spawn(process.execPath, ['--import', 'tsx/esm', 'src/index.ts'], {
       cwd: WORKER_DIRECTORY,
       env: {
@@ -36,6 +45,7 @@ export function createWorkerController(): WorkerController {
               OPENCODE_API_KEY: 'forge-e2e-fixture',
             }
           : {}),
+        ...(traceStartup ? { FORGE_TRACE_STARTUP: '1' } : {}),
         WORKER_NAME: `e2e-worker-${process.pid}`,
         WORKER_CONCURRENCY: '1',
       },
@@ -45,10 +55,14 @@ export function createWorkerController(): WorkerController {
     child = worker
     worker.stdout?.on('data', append)
     worker.stderr?.on('data', append)
-    if (process.env.FORGE_MEASURE_DB === '1' && worker.stdout) {
+    if ((process.env.FORGE_MEASURE_DB === '1' || traceStartup) && worker.stdout) {
       const lines = createInterface({ input: worker.stdout })
       lines.on('line', (line) => {
         if (line.startsWith('{"event":"db_query_sample",')) console.info(line)
+        if (traceStartup && line.includes('"msg":"firecracker startup timing"')) {
+          const { sessionId, marks, archiveBytes, transferBytes } = JSON.parse(line)
+          startupTimings.set(sessionId, { marks, archiveBytes, transferBytes })
+        }
       })
     }
 
@@ -118,6 +132,7 @@ export function createWorkerController(): WorkerController {
       return child !== null && child.exitCode === null
     },
     start,
+    startupTiming: (sessionId) => startupTimings.get(sessionId),
     stop,
   }
 }

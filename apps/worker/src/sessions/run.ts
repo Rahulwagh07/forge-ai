@@ -15,6 +15,7 @@ import { setSessionToken, clearSessionToken, redactFor } from '../runtime/redact
 import { commitProgress, publishEvent } from '../runtime/events.ts'
 import { WorkspaceCheckpointError, WorkspaceCheckpoints } from '../sandbox/checkpoint.ts'
 import type { CheckpointStore } from '../sandbox/checkpoint-store.ts'
+import type { FirecrackerStartupTiming } from '../runtime/startup-timing.ts'
 import { assertActiveAttempt, requireAttemptCleanup, writeAttempt } from '../runtime/attempt.ts'
 import { log } from '../runtime/log.ts'
 import { getChangeStats, ensureBaseBranch } from '../sandbox/git/index.ts'
@@ -47,6 +48,7 @@ type FirecrackerRun = {
   release: number[]
   expiresAtMs: number
   checkpointStore?: CheckpointStore
+  timing?: FirecrackerStartupTiming
 }
 
 export async function runSession(
@@ -60,11 +62,15 @@ export async function runSession(
 
   const session = await loadSession(sessionId)
   if (!session) throw new Error(`Session ${sessionId} not found`)
+  if (session.generation === 1)
+    firecracker?.timing?.mark('sessionCreated', session.createdAt.getTime())
+  firecracker?.timing?.mark('sessionLoaded')
 
   const askMode = session.mode === 'ASK'
   const resumeMode = !askMode && session.branchPushed
 
   await publishEvent(sessionId, { type: 'status', status: 'RUNNING' })
+  firecracker?.timing?.mark('runningCommitted')
 
   try {
     if (firecracker && !askMode && !firecracker.checkpointStore)
@@ -106,6 +112,7 @@ export async function runSession(
       authUrl: resources.cloneUrl,
       signal: controller.signal,
       checkpoints: resources.checkpoints,
+      timing: firecracker?.timing,
     })
 
     log.info('agent loop completed', { sessionId, stoppedBy: loopResult.stoppedBy })
@@ -135,11 +142,13 @@ async function prepareSession(
   }
   await assertActiveAttempt(sessionId)
   const repoRef = parseRepoRef(session.repo.fullName)
+  firecracker?.timing?.mark('githubAuthStarted')
   const token = await mintRepositoryInstallationToken(loadAppConfigFromEnv(), {
     installationId: installation.installationId,
     repositoryId: session.repo.githubRepoId,
     readOnly: askMode || Boolean(firecracker),
   })
+  firecracker?.timing?.mark('githubAuthFinished')
   setSessionToken(sessionId, token)
   const cloneUrl = tokenEmbedUrl(token, repoRef)
   const branchName = session.branchName ?? `agent/session-${sessionId}`
@@ -157,6 +166,7 @@ async function prepareSession(
       release,
       expiresAtMs,
       signal,
+      firecracker.timing?.prepare,
     )
     if (!askMode && firecracker.checkpointStore) {
       sandbox.enableWorkspaceWrites()
@@ -221,6 +231,7 @@ async function prepareSession(
       sandboxId: acquired.sandbox.id,
       branch: branchName,
     })
+    firecracker?.timing?.mark('workspaceCommitted')
   } catch (error) {
     await destroySandbox(sessionId, acquired.sandbox).catch(() => {})
     throw error

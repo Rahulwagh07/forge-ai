@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { appendSessionEvent, Prisma, prisma } from '@repo/db'
 import { ownedRepoScope, ownedSessionScope, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
+import { notifySessionQueue } from '@/lib/session-stream'
 import { parseBody, parseQuery } from '@/lib/validation'
 import { createSessionSchema, sessionListQuerySchema } from '@/lib/schemas/sessions'
 
@@ -94,6 +95,7 @@ export async function POST(request: NextRequest) {
         await appendSessionEvent(tx, session.id, null, 'queued', {})
         return session
       })
+      notifySessionQueue()
       return NextResponse.json(
         { sessionId: dbSession.id, status: dbSession.status },
         { status: 201 },

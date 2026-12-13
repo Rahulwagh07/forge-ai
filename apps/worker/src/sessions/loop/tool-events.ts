@@ -7,6 +7,7 @@ import { log } from '../../runtime/log.ts'
 import type { SessionLoopState } from './types.ts'
 import { syncDiffAfterTool } from './diff-sync.ts'
 import type { WorkspaceCheckpoints } from '../../sandbox/checkpoint.ts'
+import type { FirecrackerStartupTiming } from '../../runtime/startup-timing.ts'
 
 export async function recordLoopStep(
   sessionId: string,
@@ -53,6 +54,7 @@ export async function recordToolResult(
     authUrl: string
     loopState: SessionLoopState
     checkpoints?: WorkspaceCheckpoints
+    startupTiming?: FirecrackerStartupTiming
   },
   event: LoopToolResultEvent,
 ): Promise<void> {
@@ -69,17 +71,22 @@ export async function recordToolResult(
     input: args.checkpoints ? persistedInput(event.toolName, event.input) : event.input,
     output: truncateToolOutput(event.output ?? '', STORED_TOOL_OUTPUT_CHARS),
   }
-  await commitProgress(sessionId, { type: 'tool_result', result: storedResult }, async (tx) => {
-    await pending?.commit(tx)
-    await tx.sessionStep.create({
-      data: {
-        sessionId,
-        stepNumber: stepNumberOffset + event.stepNumber,
-        type: 'TOOL_RESULT',
-        content: toJsonValue(sessionId, storedResult),
-      },
-    })
-  })
+  await commitProgress(
+    sessionId,
+    { type: 'tool_result', result: storedResult },
+    async (tx) => {
+      await pending?.commit(tx)
+      await tx.sessionStep.create({
+        data: {
+          sessionId,
+          stepNumber: stepNumberOffset + event.stepNumber,
+          type: 'TOOL_RESULT',
+          content: toJsonValue(sessionId, storedResult),
+        },
+      })
+    },
+    () => args.startupTiming?.mark('toolCommitted'),
+  )
   pending?.acknowledge()
   if (event.toolName === 'finishSession' && !event.isError) {
     const reason = typeof event.input.reason === 'string' ? event.input.reason.trim() : ''

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { appendSessionEvent, prisma } from '@repo/db'
 import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
+import { notifySessionQueue } from '@/lib/session-stream'
 import { parseBody } from '@/lib/validation'
 import { steerMessageSchema } from '@/lib/schemas/session-messages'
 
@@ -16,7 +17,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     if ('error' in parsed) return parsed.error
     const { message } = parsed.data
 
-    return await prisma.$transaction(async (tx) => {
+    let queued = false
+    const response = await prisma.$transaction(async (tx) => {
       const session = await lockOwnedSession(tx, sessionId, user.data.userId)
       if (!session) return NextResponse.json({ error: 'Session not found' }, { status: 404 })
       if (session.status === 'QUEUED') {
@@ -42,9 +44,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
           where: { id: sessionId },
           data: { status: 'QUEUED', completedAt: null, lastActiveAt: new Date() },
         })
+        queued = true
       }
       return NextResponse.json({ success: true })
     })
+    if (queued) notifySessionQueue()
+    return response
   } catch (error) {
     log.error('failed to send steering message', {
       error: error instanceof Error ? error.message : String(error),

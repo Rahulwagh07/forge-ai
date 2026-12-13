@@ -1,9 +1,13 @@
 import { appendSessionEvent, type Prisma } from '@repo/db'
-import { PubSub } from '@repo/redis'
+import { PubSub, SESSION_QUEUE_CHANNEL } from '@repo/redis'
 import { redactFor } from './redaction.ts'
 import { requireAttempt, writeAttempt } from './attempt.ts'
 
 const pubsub = new PubSub()
+
+export function onSessionQueued(wake: () => void) {
+  return pubsub.subscribe(SESSION_QUEUE_CHANNEL, wake)
+}
 
 export async function publishEvent(
   sessionId: string,
@@ -25,12 +29,14 @@ export async function commitProgress(
   sessionId: string,
   event: Record<string, unknown>,
   write?: (tx: Prisma.TransactionClient) => Promise<unknown>,
+  onCommitted?: () => void,
 ): Promise<void> {
   const { generation } = requireAttempt(sessionId)
   await writeAttempt(sessionId, async (tx) => {
     await write?.(tx)
     await appendSessionEvent(tx, sessionId, generation, 'stream', toJsonValue(sessionId, event))
   })
+  onCommitted?.()
   await pubsub.publish(`session:${sessionId}:events`, { type: 'committed' })
 }
 

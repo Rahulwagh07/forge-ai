@@ -15,6 +15,8 @@ import type { FirecrackerSandbox } from '@repo/sandbox'
 import { loadFirecrackerWorker } from '../sandbox/firecracker.ts'
 import { startCheckpointCleanup } from '../sandbox/checkpoint-cleanup.ts'
 import { log } from './log.ts'
+import { onSessionQueued } from './events.ts'
+import { startFirecrackerTiming, startupNow } from './startup-timing.ts'
 
 const POLL_INTERVAL_MS = 1_000
 const LEASE_MS = 120_000
@@ -61,29 +63,52 @@ export class Consumer {
       ? startCheckpointCleanup(this.firecracker.checkpointStore)
       : undefined
     const controlTimer = setInterval(() => void this.pollControls(), POLL_INTERVAL_MS)
+    let hinted = false
+    let waiting: AbortController | undefined
+    const hasRoom = () => this.activeProcesses.size < env.WORKER_CONCURRENCY
+    const wake = () => {
+      hinted = true
+      if (hasRoom()) waiting?.abort()
+    }
+    const unsubscribe = this.firecracker && onSessionQueued(wake)
     log.info('consumer started', { name: this.name })
     try {
       while (this.running) {
-        if (this.activeProcesses.size < env.WORKER_CONCURRENCY) {
+        hinted = false
+        if (hasRoom()) {
           try {
+            const claimStarted = startupNow()
             const claim = await claimSessionAttempt(
               this.workerId,
               LEASE_MS,
               this.firecracker?.runner,
             )
             if (claim) {
-              const process = this.process(claim.lease)
+              const process = this.process(claim.lease, claimStarted)
               this.activeProcesses.add(process)
-              void process.finally(() => this.activeProcesses.delete(process))
+              void process.finally(() => {
+                this.activeProcesses.delete(process)
+                if (this.firecracker) wake()
+              })
               continue
             }
           } catch {
             log.error('session claim failed', { name: this.name })
           }
         }
-        await setTimeout(POLL_INTERVAL_MS)
+        // Redis only shortens this wait; every claim still goes through PostgreSQL.
+        if (hinted && hasRoom()) continue
+        waiting = new AbortController()
+        try {
+          await setTimeout(POLL_INTERVAL_MS, undefined, { signal: waiting.signal })
+        } catch (error) {
+          if (!waiting.signal.aborted) throw error
+        } finally {
+          waiting = undefined
+        }
       }
     } finally {
+      unsubscribe?.()
       await Promise.all(this.activeProcesses)
       clearInterval(controlTimer)
       stopSandboxCleanup?.()
@@ -91,9 +116,10 @@ export class Consumer {
     }
   }
 
-  private async process(lease: AttemptLease): Promise<void> {
+  private async process(lease: AttemptLease, claimStarted: number): Promise<void> {
     const controller = new AbortController()
     const sandbox = this.firecracker?.createSandbox(lease)
+    const timing = sandbox && startFirecrackerTiming(lease.sessionId, claimStarted)
     const control: AttemptControl = { controller, valid: true, sandbox }
     this.controls.set(lease.attemptId, control)
     try {
@@ -110,6 +136,7 @@ export class Consumer {
                   release: this.firecracker.release,
                   expiresAtMs: lease.firecracker.expiresAtMs,
                   checkpointStore: this.firecracker.checkpointStore,
+                  timing,
                 }
               : undefined,
           ),

@@ -79,3 +79,14 @@ SANDBOX_PROVIDER=firecracker bun run test:e2e tests/agent-chat/firecracker-start
 
 The fixture supplies model responses. The browser verifies a successful real
 repository read from Firecracker through the application's durable event stream.
+
+The startup test attaches `firecracker-startup.json` with browser and worker
+timing marks. These show submission, queue claim, GitHub authentication, shallow
+fetch, guest boot, archive transfer and unpack, model request, first tool result,
+and durable delivery to the browser. Checkout and guest boot can overlap. The
+test enables `FORGE_TRACE_STARTUP=1` for its worker. The timing log carries
+timestamps, transfer sizes, and session identity.
+
+Firecracker workers use Redis queue notifications after PostgreSQL commits.
+PostgreSQL still owns task selection and reservations, and the existing poll
+continues when a notification is missed or Redis is unavailable.

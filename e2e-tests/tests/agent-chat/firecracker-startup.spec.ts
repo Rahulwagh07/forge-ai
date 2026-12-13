@@ -4,6 +4,7 @@ import { createSessionViaHome, expectForgeWaiting } from '../../helpers/ui.ts'
 
 const STARTUP_BUDGET_MS = 5_000
 const REPOSITORY_FILE = '/workspace/repo/README.md'
+const now = () => performance.timeOrigin + performance.now()
 
 test('Firecracker serves the first repository read within five seconds of browser submission', async ({
   page,
@@ -14,6 +15,8 @@ test('Firecracker serves the first repository read within five seconds of browse
   test.skip(process.env.SANDBOX_PROVIDER !== 'firecracker', 'Requires the real Firecracker runner')
 
   let startedAt: number | undefined
+  let readArrivedAt: number | undefined
+  const browser: Record<string, number> = {}
   let vmId: string | undefined
   let result: { elapsedMs: number; hasExpectedContent: boolean; isError: boolean } | undefined
   await test.step('ready the worker and listen for committed progress in the browser', async () => {
@@ -24,7 +27,19 @@ test('Firecracker serves the first repository read within five seconds of browse
       },
       { text: 'Read complete.', tool: { name: 'finishSession', input: { reason: 'Done.' } } },
     ])
-    await worker.start(model.url)
+    await worker.start(model.url, true)
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/sessions') {
+        browser.createRequested = now()
+      }
+    })
+    page.on('response', (response) => {
+      const path = new URL(response.url()).pathname
+      if (path === '/api/sessions' && response.status() === 201) browser.createResponded = now()
+      if (/^\/api\/sessions\/[^/]+\/stream$/.test(path) && response.ok()) {
+        browser.streamConnected ??= now()
+      }
+    })
     await page.exposeFunction(
       'observeFirecrackerProgress',
       (event: {
@@ -41,8 +56,9 @@ test('Firecracker serves the first repository read within five seconds of browse
           tool?.toolName === 'readFile' &&
           tool.input.path === REPOSITORY_FILE
         ) {
+          readArrivedAt = now()
           result = {
-            elapsedMs: performance.now() - startedAt,
+            elapsedMs: readArrivedAt - startedAt,
             hasExpectedContent: tool.output?.includes(README_HEADING) === true,
             isError: tool.isError === true,
           }
@@ -71,7 +87,8 @@ test('Firecracker serves the first repository read within five seconds of browse
       prompt: `${PROMPT_PREFIX} ${runId} Read README.md from the checked-out repository.`,
       mode: 'ASK',
       beforeSend: () => {
-        startedAt = performance.now()
+        startedAt = now()
+        browser.submitted = startedAt
       },
     })
   })
@@ -79,8 +96,14 @@ test('Firecracker serves the first repository read within five seconds of browse
   await test.step('verify a fresh Firecracker VM returned the real README within the budget', async () => {
     await expect.poll(() => result !== undefined, { intervals: [25, 50, 100] }).toBe(true)
     if (!result) throw new Error('The browser did not receive the repository tool result')
+    const sessionId = new URL(page.url()).pathname.split('/').at(-1)!
+    await expect.poll(() => worker.startupTiming(sessionId), { timeout: 5_000 }).toBeDefined()
     await testInfo.attach('firecracker-startup.json', {
-      body: JSON.stringify(result),
+      body: JSON.stringify({
+        ...result,
+        browser: { ...browser, readArrivedAt },
+        worker: worker.startupTiming(sessionId),
+      }),
       contentType: 'application/json',
     })
     expect(vmId).toMatch(/^[0-9a-f-]{36}$/)
