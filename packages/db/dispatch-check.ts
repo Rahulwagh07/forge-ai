@@ -94,6 +94,12 @@ async function check() {
       data: { status: 'CLEANING' },
     })
     await endSessionAttempt(first.lease)
+    await prisma.githubInstallation.updateMany({
+      where: { id: { in: users } },
+      data: { revokedAt: new Date() },
+    })
+    assert.equal(await claimSessionAttempt('revoked', 30000, hosts[0]!), null)
+    console.log('Revoked installations cannot reserve queued work')
     console.log('Eight owners, eight runner bindings, sixteen claimers and one spare passed')
   } finally {
     await prisma.sessionAttempt.deleteMany({ where: { session: { userId: { in: users } } } })

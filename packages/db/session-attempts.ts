@@ -28,6 +28,11 @@ export async function claimSessionAttempt(
       `
       if (!slot?.available) return null
     }
+    const authorized = Prisma.sql`EXISTS (
+      SELECT FROM "Repo" r JOIN "GithubInstallation" i ON i."id"=r."installationId"
+      WHERE r."id"=s."repoId" AND r."removedAt" IS NULL
+        AND i."userId"=s."userId" AND i."revokedAt" IS NULL
+    )`
     // Hold the owner lock through reservation and recheck the active cap
     // in a separate statement after acquiring the lock.
     const [owner] = runner
@@ -36,7 +41,7 @@ export async function claimSessionAttempt(
       JOIN (
         SELECT DISTINCT ON (s."userId") s."userId",s."createdAt",s."id" FROM "Session" s
         WHERE s."status"='QUEUED'
-          AND s."publicationId" IS NULL AND s."nextEligibleAt"<=timezone('UTC',now())
+          AND s."publicationId" IS NULL AND ${authorized} AND s."nextEligibleAt"<=timezone('UTC',now())
         ORDER BY s."userId",s."createdAt",s."id"
       ) q ON q."userId"=u."id"
       WHERE NOT EXISTS (
@@ -54,7 +59,7 @@ export async function claimSessionAttempt(
       : Prisma.sql`active."id"=s."id"`
     const [session] = await tx.$queryRaw<{ id: string }[]>`
       SELECT s."id" FROM "Session" s
-      WHERE s."status" = 'QUEUED' AND s."publicationId" IS NULL AND ${scope}
+      WHERE s."status" = 'QUEUED' AND s."publicationId" IS NULL AND ${scope} AND ${authorized}
         AND s."nextEligibleAt" <= timezone('UTC', clock_timestamp())
         AND NOT EXISTS (
           SELECT FROM "SessionAttempt" a JOIN "Session" active ON active."id"=a."sessionId"
