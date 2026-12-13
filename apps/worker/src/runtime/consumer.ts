@@ -1,11 +1,9 @@
-import { reconcileRunner } from './reconcile.ts'
 import { randomUUID } from 'node:crypto'
 import { setTimeout } from 'node:timers/promises'
 import {
   claimSessionAttempt,
   endSessionAttempt,
   prisma,
-  recordRunnerReady,
   withAttemptLease,
   type AttemptLease,
 } from '@repo/db'
@@ -14,13 +12,12 @@ import { runSession } from '../sessions/run.ts'
 import { startSandboxCleanup } from '../sandbox/manager.ts'
 import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
 import type { FirecrackerSandbox } from '@repo/sandbox'
-import { loadFirecrackerWorker } from '../sandbox/firecracker.ts'
+import { loadSandboxBackend, type RunnerBackend } from '../sandbox/firecracker.ts'
 import { startCheckpointCleanup } from '../sandbox/checkpoint-cleanup.ts'
 import { log } from './log.ts'
 import { onSessionQueued } from './events.ts'
 import { startFirecrackerTiming, startupNow } from './startup-timing.ts'
 
-const READINESS_REPORT_INTERVAL_MS = 5_000
 const POLL_INTERVAL_MS = 1_000
 const LEASE_MS = 120_000
 const RENEW_INTERVAL_MS = 15_000
@@ -33,7 +30,7 @@ interface AttemptControl {
 }
 
 export class Consumer {
-  private readonly firecracker = loadFirecrackerWorker()
+  private readonly backend: RunnerBackend | null = loadSandboxBackend()
   private readonly workerId: string
   private running = false
   private readonly activeProcesses = new Set<Promise<void>>()
@@ -61,16 +58,17 @@ export class Consumer {
       throw new Error(
         'Drain legacy workers and settle their running sessions before switching claimers',
       )
-    const stopSandboxCleanup = this.firecracker ? undefined : startSandboxCleanup()
-    const stopCheckpointCleanup = this.firecracker?.checkpointStore
-      ? startCheckpointCleanup(this.firecracker.checkpointStore)
+    const stopSandboxCleanup = this.backend ? undefined : startSandboxCleanup()
+    const stopCheckpointCleanup = this.backend?.checkpointStore
+      ? startCheckpointCleanup(this.backend.checkpointStore)
       : undefined
     const controlTimer = setInterval(() => void this.pollControls(), POLL_INTERVAL_MS)
     let sweep: Promise<void> | undefined
     const reconcile = () => {
-      const runner = this.firecracker
-      if (runner && !sweep)
-        sweep = reconcileRunner(runner)
+      const backend = this.backend
+      if (backend && !sweep)
+        sweep = backend
+          .reconcile()
           .then((recovered) => {
             if (recovered) wake()
           })
@@ -79,49 +77,37 @@ export class Consumer {
             sweep = undefined
           })
     }
-    let nextReadinessReport = 0
     let nextWarning = 0
     let hinted = false
     let waiting: AbortController | undefined
     const hasRoom = () =>
-      this.activeProcesses.size < (this.firecracker ? 1 : env.WORKER_CONCURRENCY)
+      this.activeProcesses.size < (this.backend ? this.backend.concurrency() : env.WORKER_CONCURRENCY)
     const wake = () => {
       hinted = true
       if (hasRoom()) waiting?.abort()
     }
-    const recoveryTimer = this.firecracker ? setInterval(reconcile, 10000) : undefined
+    const recoveryTimer = this.backend ? setInterval(reconcile, 10000) : undefined
     reconcile()
-    const unsubscribe = this.firecracker && onSessionQueued(wake)
+    const unsubscribe = this.backend && onSessionQueued(wake)
     log.info('consumer started', { name: this.name })
     try {
       while (this.running) {
         hinted = false
         if (hasRoom()) {
           try {
-            if (this.firecracker) {
-              if (!(await this.firecracker.available())) throw new Error('Runner occupied')
-              if (performance.now() >= nextReadinessReport) {
-                const observedAt = performance.now()
-                if (!(await recordRunnerReady(this.firecracker.runner)))
-                  throw new Error('Runner boot is not ready for scheduling')
-                nextReadinessReport = observedAt + READINESS_REPORT_INTERVAL_MS
-              }
-            }
-            if (!this.running) break
-            const claimStarted = startupNow()
-            const claim = await claimSessionAttempt(
-              this.workerId,
-              LEASE_MS,
-              this.firecracker?.runner,
-            )
-            if (claim) {
+            const runners = this.backend ? await this.backend.claimable() : [undefined]
+            for (const runner of runners) {
+              if (!this.running) break
+              const claimStarted = startupNow()
+              const claim = await claimSessionAttempt(this.workerId, LEASE_MS, runner)
+              if (!claim) continue
               const process = this.process(claim.lease, claimStarted)
               this.activeProcesses.add(process)
               void process.finally(() => {
                 this.activeProcesses.delete(process)
-                if (this.firecracker) wake()
+                if (this.backend) wake()
               })
-              continue
+              break
             }
           } catch {
             if (Date.now() >= nextWarning) {
@@ -154,7 +140,7 @@ export class Consumer {
 
   private async process(lease: AttemptLease, claimStarted: number): Promise<void> {
     const controller = new AbortController()
-    const sandbox = this.firecracker?.createSandbox(lease)
+    const sandbox = this.backend?.createSandbox(lease)
     const timing = sandbox && startFirecrackerTiming(lease.sessionId, claimStarted)
     const control: AttemptControl = { controller, valid: true, sandbox }
     this.controls.set(lease.attemptId, control)
@@ -166,12 +152,12 @@ export class Consumer {
           runSession(
             lease.sessionId,
             controller,
-            this.firecracker && lease.firecracker && sandbox
+            this.backend && lease.firecracker && sandbox
               ? {
                   sandbox,
-                  release: this.firecracker.release,
+                  release: this.backend.releaseFor(lease)!,
                   expiresAtMs: lease.firecracker.expiresAtMs,
-                  checkpointStore: this.firecracker.checkpointStore,
+                  checkpointStore: this.backend.checkpointStore,
                   timing,
                 }
               : undefined,

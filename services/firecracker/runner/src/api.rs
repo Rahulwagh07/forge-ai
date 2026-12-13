@@ -13,8 +13,8 @@ use axum::{
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use forge_firecracker_protocol::control::{
-    AttemptOperation, AttemptRequest, AttemptStatus, ControlError, DrainStatus, Envelope,
-    MAX_BODY_BYTES, RunnerReport, RunnerRequest, VERSION,
+    AttemptOperation, AttemptRequest, AttemptStatus, ControlError, DrainStatus, EnrollmentStatus,
+    Envelope, MAX_BODY_BYTES, RunnerReport, RunnerRequest, VERSION,
 };
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -52,6 +52,7 @@ const RENEW: AttemptEndpoint = AttemptEndpoint {
     operation: AttemptOperation::Renew,
 };
 const ADMISSION: &str = "/v1/runners/admission";
+const ENROLLMENT: &str = "/v1/runners/enrollment";
 const DRAIN: &str = "/v1/runners/drain";
 const REGISTER: &str = "/v1/runners/register";
 const HEARTBEAT: &str = "/v1/runners/heartbeat";
@@ -64,6 +65,7 @@ pub fn attempt_router(runner: Arc<Runner>) -> Router {
         .route(DESTROY.path, post(attempt).layer(Extension(DESTROY)))
         .route(RENEW.path, post(attempt).layer(Extension(RENEW)))
         .route(ADMISSION, post(admission))
+        .route(ENROLLMENT, post(enrollment))
         .route(DRAIN, post(drain))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(Extension(Arc::new(Semaphore::new(
@@ -92,6 +94,29 @@ async fn admission(
     };
     let status = blocking(operations, move || {
         runner.admission(host, release_sha256, resources, deadline)
+    })
+    .await?;
+    Ok(versioned(status))
+}
+
+async fn enrollment(
+    State(runner): State<Arc<Runner>>,
+    Extension(operations): Extension<Arc<Semaphore>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Envelope<EnrollmentStatus>>, Failure> {
+    let deadline = verify(runner.worker_key(), ENROLLMENT, &headers, &bytes)?;
+    if !matches!(
+        Envelope::<RunnerRequest>::decode(&bytes)?,
+        RunnerRequest::Enrollment
+    ) {
+        return Err(ControlError::InvalidRequest.into());
+    }
+    let status = blocking(operations, move || {
+        if deadline <= Instant::now() {
+            return Err(ControlError::PermissionDenied.into());
+        }
+        Ok(runner.enrollment_status())
     })
     .await?;
     Ok(versioned(status))

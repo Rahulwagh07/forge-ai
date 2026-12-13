@@ -8,7 +8,14 @@ export interface AttemptLease {
   attemptId: string
   generation: number
   workerId: string
-  firecracker?: { runnerId: string; bootId: string; reservationId: string; expiresAtMs: number }
+  firecracker?: {
+    runnerId: string
+    bootId: string
+    reservationId: string
+    expiresAtMs: number
+    releaseSha256: string
+    endpoint?: string
+  }
 }
 
 export async function claimSessionAttempt(

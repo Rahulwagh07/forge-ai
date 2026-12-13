@@ -1,9 +1,17 @@
 import { prisma, appendSessionEvent } from '@repo/db'
-import type { loadFirecrackerWorker } from '../sandbox/firecracker.ts'
 
-type Runner = NonNullable<ReturnType<typeof loadFirecrackerWorker>>
+export interface RunnerHost {
+  runner: { runnerId: string; bootId: string }
+  cleanup: (
+    attemptId: string,
+    reservationId: string,
+    generation: number,
+    runnerId: string,
+    bootId: string,
+  ) => Promise<void>
+}
 
-export async function reconcileRunner(host: Runner) {
+export async function reconcileRunner(host: RunnerHost) {
   const { runnerId, bootId } = host.runner
   // The retry timestamp limits competing reconcilers. It never grants execution.
   const [row] = await prisma.$queryRaw<
@@ -18,7 +26,7 @@ export async function reconcileRunner(host: Runner) {
    RETURNING "id","sessionId","generation","sandboxReservationId"
  `
   if (!row) return false
-  await host.cleanup(row.id, row.sandboxReservationId, row.generation)
+  await host.cleanup(row.id, row.sandboxReservationId, row.generation, runnerId, bootId)
   return prisma.$transaction(async (tx) => {
     const [session] = await tx.$queryRaw<{ status: string }[]>`
  SELECT "status" FROM "Session" WHERE "id"=${row.sessionId} AND "generation"=${row.generation} FOR UPDATE

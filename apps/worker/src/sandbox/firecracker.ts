@@ -1,5 +1,4 @@
 import { createPrivateKey } from 'node:crypto'
-import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import {
   RunnerConnection,
@@ -8,8 +7,11 @@ import {
   usesFirecracker,
 } from '@repo/sandbox'
 import { z } from 'zod'
-import type { AttemptLease } from '@repo/db'
+import { recordRunnerReady, type AttemptLease, type EnrolledRunnerBoot } from '@repo/db'
 import { CheckpointStore, checkpointStoreConfig } from './checkpoint-store.ts'
+import { readProtected } from './protected-file.ts'
+import { reconcileRunner } from '../runtime/reconcile.ts'
+import { RunnerFleet, parseFleetConfig } from './fleet.ts'
 
 const configSchema = z
   .strictObject({
@@ -132,20 +134,121 @@ export function loadFirecrackerWorker() {
   }
 }
 
-export function readProtected(file: string) {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const stat = fstatSync(fd)
-    if (
-      !stat.isFile() ||
-      stat.mode & 0o077 ||
-      stat.size > 16_384 ||
-      stat.uid !== process.getuid?.()
-    ) {
-      throw new Error('Firecracker configuration and key files must be private and worker-owned')
-    }
-    return readFileSync(fd, 'utf8')
-  } finally {
-    closeSync(fd)
+export { readProtected }
+
+export interface RunnerBackend {
+  checkpointStore?: CheckpointStore
+  concurrency(): number
+  claimable(): Promise<EnrolledRunnerBoot[]>
+  createSandbox(lease: AttemptLease): FirecrackerSandbox | undefined
+  releaseFor(lease: AttemptLease): number[] | undefined
+  cleanup(
+    attemptId: string,
+    reservationId: string,
+    generation: number,
+    runnerId: string,
+    bootId: string,
+  ): Promise<void>
+  reconcile(): Promise<boolean>
+}
+
+type SingleRunner = NonNullable<ReturnType<typeof loadFirecrackerWorker>>
+
+class SingleRunnerBackend implements RunnerBackend {
+  private nextReport = 0
+  constructor(private readonly worker: SingleRunner) {}
+  get checkpointStore() {
+    return this.worker.checkpointStore
   }
+  concurrency() {
+    return 1
+  }
+  async claimable() {
+    if (!(await this.worker.available())) return []
+    if (performance.now() >= this.nextReport) {
+      this.nextReport = performance.now() + 5000
+      if (!(await recordRunnerReady(this.worker.runner))) return []
+    }
+    return [this.worker.runner]
+  }
+  createSandbox(lease: AttemptLease) {
+    return lease.firecracker ? this.worker.createSandbox(lease) : undefined
+  }
+  releaseFor() {
+    return this.worker.release
+  }
+  cleanup(
+    attemptId: string,
+    reservationId: string,
+    generation: number,
+    runnerId: string,
+    bootId: string,
+  ) {
+    if (
+      runnerId !== this.worker.runner.runnerId ||
+      bootId !== this.worker.runner.bootId
+    ) {
+      return Promise.reject(new Error('Attempt does not belong to the configured runner'))
+    }
+    return this.worker.cleanup(attemptId, reservationId, generation)
+  }
+  reconcile() {
+    return reconcileRunner({
+      runner: this.worker.runner,
+      cleanup: (attemptId, reservationId, generation, runnerId, bootId) =>
+        this.cleanup(attemptId, reservationId, generation, runnerId, bootId),
+    })
+  }
+}
+
+class FleetBackend implements RunnerBackend {
+  constructor(private readonly fleet: RunnerFleet) {}
+  get checkpointStore() {
+    return this.fleet.checkpointStore
+  }
+  concurrency() {
+    return this.fleet.concurrency()
+  }
+  claimable() {
+    return this.fleet.claimable()
+  }
+  createSandbox(lease: AttemptLease) {
+    return this.fleet.createSandbox(lease)
+  }
+  releaseFor(lease: AttemptLease) {
+    return this.fleet.releaseFor(lease)
+  }
+  cleanup(
+    attemptId: string,
+    reservationId: string,
+    generation: number,
+    runnerId: string,
+    bootId: string,
+  ) {
+    return this.fleet.cleanup(attemptId, reservationId, generation, runnerId, bootId)
+  }
+  reconcile() {
+    return this.fleet.reconcile()
+  }
+}
+
+/** Loads either a single pinned runner or an EC2-discovered fleet from the same config file. */
+export function loadSandboxBackend(): RunnerBackend | null {
+  if (!usesFirecracker()) {
+    if (process.env.NODE_ENV === 'production')
+      throw new Error('Production workers require SANDBOX_PROVIDER=firecracker')
+    return null
+  }
+  const file = process.env.FORGE_FIRECRACKER_CONFIG
+  if (process.platform !== 'linux' || !file || !isAbsolute(file)) {
+    throw new Error('Firecracker requires Linux and an absolute FORGE_FIRECRACKER_CONFIG path')
+  }
+  const fleetConfig = parseFleetConfig(file)
+  if (fleetConfig) {
+    if (process.env.NODE_ENV === 'production' && fleetConfig.checkpoints?.type !== 's3')
+      throw new Error('Production requires S3 checkpoints')
+    return new FleetBackend(new RunnerFleet(fleetConfig))
+  }
+  const worker = loadFirecrackerWorker()
+  return worker ? new SingleRunnerBackend(worker) : null
 }

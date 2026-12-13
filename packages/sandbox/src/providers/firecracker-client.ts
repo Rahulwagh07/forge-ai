@@ -53,6 +53,19 @@ const drainStatus = z.object({
   }),
 })
 
+const enrollmentStatus = z.object({
+  version: z.literal(VERSION),
+  body: z.object({
+    host: z.object({ runner_id: z.string().uuid(), boot_id: z.string().uuid() }),
+    release_sha256: z.array(z.number().int().min(0).max(255)).length(32),
+    capacity: z.object({
+      vcpus: z.number().int().positive(),
+      memory_mib: z.number().int().positive(),
+      workspace_bytes: z.number().int().positive(),
+    }),
+  }),
+})
+
 class RunnerResponseError extends Error {
   constructor(readonly status: number) {
     super('firecracker runner returned HTTP ' + status)
@@ -116,6 +129,17 @@ export class RunnerConnection {
     if (inventory.host.runner_id !== host.runner_id || inventory.host.boot_id !== host.boot_id)
       throw new Error('Wrong runner boot')
     return inventory
+  }
+  /** Boot identity advertised before any attempt reservation exists. */
+  async enrollment() {
+    const response = await this.call(
+      '/v1/runners/enrollment',
+      { scope: 'enrollment' },
+      { signal: AbortSignal.timeout(2000) },
+    )
+    return enrollmentStatus.parse(
+      JSON.parse((await read(response, MAX_FRAME)).toString('utf8')),
+    ).body
   }
   async drainBoot(
     host: FirecrackerBinding['host'],

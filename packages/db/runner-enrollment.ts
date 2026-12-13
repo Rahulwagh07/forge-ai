@@ -6,6 +6,7 @@ export interface EnrolledRunnerBoot {
   runnerId: string
   bootId: string
   releaseSha256: string
+  endpoint?: string
   instance?: { account: string; region: string; id: string }
 }
 
@@ -20,13 +21,13 @@ export async function tryLockRunner(tx: Prisma.TransactionClient, runnerId: stri
 
 /** The caller reports readiness only after the configured runner accepts signed admission. */
 export function recordRunnerReady(runner: EnrolledRunnerBoot) {
-  const { runnerId, bootId, releaseSha256, instance } = runner
+  const { runnerId, bootId, releaseSha256, endpoint, instance } = runner
   return prisma.$transaction(async (tx) => {
     if (!(await tryLockRunner(tx, runnerId))) return false
     const updated = await tx.$executeRaw`
-      INSERT INTO "RunnerEnrollment" ("runnerId", "bootId", "releaseSha256", "state", "lastReadyAt", "ec2Account", "ec2Region", "ec2InstanceId")
+      INSERT INTO "RunnerEnrollment" ("runnerId", "bootId", "releaseSha256", "state", "lastReadyAt", "endpoint", "ec2Account", "ec2Region", "ec2InstanceId")
       SELECT ${runnerId}::uuid, ${bootId}::uuid, ${releaseSha256}, 'READY', timezone('UTC', clock_timestamp()),
-        ${instance?.account ?? null}, ${instance?.region ?? null}, ${instance?.id ?? null}
+        ${endpoint ?? null}, ${instance?.account ?? null}, ${instance?.region ?? null}, ${instance?.id ?? null}
       WHERE NOT EXISTS (
         SELECT FROM "RunnerEnrollment" WHERE "runnerId" = ${runnerId}::uuid
           AND "bootId" <> ${bootId}::uuid AND "state" <> 'RETIRED'
@@ -34,7 +35,8 @@ export function recordRunnerReady(runner: EnrolledRunnerBoot) {
         SELECT FROM "SessionAttempt" WHERE "sandboxRunnerId" = ${runnerId}::uuid
           AND "sandboxBootId" <> ${bootId}::uuid AND "status" <> 'ENDED'
       )
-      ON CONFLICT ("runnerId", "bootId") DO UPDATE SET "lastReadyAt" = EXCLUDED."lastReadyAt"
+      ON CONFLICT ("runnerId", "bootId") DO UPDATE SET "lastReadyAt" = EXCLUDED."lastReadyAt",
+        "endpoint" = EXCLUDED."endpoint"
       WHERE "RunnerEnrollment"."state" = 'READY'
         AND "RunnerEnrollment"."releaseSha256" = EXCLUDED."releaseSha256"
         AND "RunnerEnrollment"."ec2Account" IS NOT DISTINCT FROM EXCLUDED."ec2Account"
@@ -58,6 +60,7 @@ export async function runnerSlotAvailable(
         AND "ec2Account" IS NOT DISTINCT FROM ${runner.instance?.account ?? null}::text
         AND "ec2Region" IS NOT DISTINCT FROM ${runner.instance?.region ?? null}::text
         AND "ec2InstanceId" IS NOT DISTINCT FROM ${runner.instance?.id ?? null}::text
+        AND "endpoint" IS NOT DISTINCT FROM ${runner.endpoint ?? null}::text
         AND "lastReadyAt" > timezone('UTC', clock_timestamp()) - ${READY_TTL_MS} * interval '1 millisecond'
     ) AND NOT EXISTS (
       SELECT FROM "SessionAttempt" WHERE "sandboxRunnerId" = ${runner.runnerId}::uuid AND "status" <> 'ENDED'

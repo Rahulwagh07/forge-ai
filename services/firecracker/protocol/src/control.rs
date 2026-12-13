@@ -139,6 +139,7 @@ pub enum RunnerRequest {
         host: RunnerBoot,
         operation_id: Uuid,
     },
+    Enrollment,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -155,6 +156,14 @@ pub struct DrainStatus {
     pub host: RunnerBoot,
     pub active_attempts: u32,
     pub cleaning_attempts: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentStatus {
+    pub host: RunnerBoot,
+    pub release_sha256: [u8; 32],
+    pub capacity: Resources,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

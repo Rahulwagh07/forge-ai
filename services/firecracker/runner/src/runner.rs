@@ -11,7 +11,7 @@ use ed25519_dalek::VerifyingKey;
 use forge_firecracker_protocol::{
     control::{
         AttemptAction, AttemptBinding, AttemptOperation, AttemptPermission, AttemptRequest,
-        AttemptStatus, ControlError, DrainStatus, Resources, RunnerBoot,
+        AttemptStatus, ControlError, DrainStatus, EnrollmentStatus, Resources, RunnerBoot,
     },
     lifecycle::{Observation, State},
 };
@@ -171,6 +171,15 @@ impl Runner {
 
     pub(crate) fn worker_key(&self) -> &VerifyingKey {
         &self.config.worker_key
+    }
+
+    /// Boot identity advertised to the control plane before any attempt exists.
+    pub(crate) fn enrollment_status(&self) -> EnrollmentStatus {
+        EnrollmentStatus {
+            host: self.config.boot,
+            release_sha256: self.config.release_sha256,
+            capacity: self.config.capacity,
+        }
     }
 
     pub(crate) fn drain_key(&self) -> Option<&VerifyingKey> {

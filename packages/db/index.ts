@@ -15,3 +15,4 @@ export {
   retireDrainedRunner,
   retireTerminatedRunner,
 } from './runner-enrollment'
+export type { EnrolledRunnerBoot } from './runner-enrollment'

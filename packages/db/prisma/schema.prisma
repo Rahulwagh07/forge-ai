@@ -306,6 +306,7 @@ model RunnerEnrollment {
   ec2Account String?
   ec2Region String?
   ec2InstanceId String?
+  endpoint String?
   lastReadyAt DateTime
 
   @@id([runnerId,bootId])
