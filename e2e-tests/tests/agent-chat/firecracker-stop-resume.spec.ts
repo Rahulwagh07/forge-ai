@@ -103,6 +103,18 @@ test('Firecracker restores Agent edits in a fresh VM after the user stops and re
     await expectForgeWaiting(page, 'AGENT')
   })
 
+  await test.step('inspect the checkpoint on a narrow screen after refresh', async () => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.reload()
+    await expect(page.getByText(/Checkpoint saved/)).toBeVisible()
+    await page.getByRole('button', { name: 'Workspace (2)' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Workspace' })
+    await dialog.getByRole('tab', { name: /Changes/ }).click()
+    await expect(dialog.getByText('README.md', { exact: true }).first()).toBeVisible()
+    await page.keyboard.press('Escape')
+    await page.setViewportSize({ width: 1440, height: 900 })
+  })
+
   await test.step('resume the same session by sending a follow-up', async () => {
     await main.getByRole('textbox').fill('Read back both saved files.')
     await main.getByRole('button', { name: 'Send', exact: true }).click()

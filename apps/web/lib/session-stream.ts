@@ -17,6 +17,8 @@ interface CommittedEvent {
 }
 
 interface ReplayPage {
+  activity: string | null
+  savedAt: string | null
   generation: number
   status: SessionStatus
   head: string
@@ -59,6 +61,16 @@ export function readSessionStreamPage(sessionId: string, userId: string, cursor:
   if (inFlight) return inFlight
   const page = prisma.$queryRaw<ReplayPage[]>`
     SELECT s."generation", s."status", s."eventSequence"::text AS head,
+      (SELECT CASE
+         WHEN a."status"='CLEANING' OR a."leaseExpiresAt"<=timezone('UTC',now()) THEN 'Recovering workspace'
+         WHEN a."stopRequestedAt" IS NOT NULL THEN 'Stopping'
+         WHEN s."sandboxId" IS NULL AND a."sandboxRunnerId" IS NOT NULL THEN 'Preparing sandbox'
+         ELSE NULL END FROM "SessionAttempt" a
+       WHERE a."sessionId"=s."id" AND a."status"<>'ENDED' LIMIT 1) AS activity,
+      (SELECT to_char(c."createdAt",'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+        FROM "WorkspaceCheckpoint" c JOIN "SessionAttempt" a ON c."attemptId"=a."id"
+        WHERE a."sessionId"=s."id" AND c."status"='READY'
+        ORDER BY c."eventSequence" DESC LIMIT 1) AS "savedAt",
       COALESCE((
         SELECT jsonb_agg(jsonb_build_object(
           'sequence', e."sequence"::text, 'kind', e."kind", 'payload', e."payload"

@@ -87,6 +87,7 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
           send(encoder.encode('event: resync\ndata: {}\n\n'))
           close()
         }
+        let lastActivity = ''
         const refresh = async () => {
           dirty = true
           if (closed || reading) return
@@ -120,6 +121,15 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
               if (cursor < head) {
                 dirty = true
                 continue
+              }
+              const activity = JSON.stringify({
+                type: 'workspace_status',
+                activity: page.activity,
+                savedAt: page.savedAt,
+              })
+              if (lastActivity !== activity) {
+                if (!send(encoder.encode('data: ' + activity + '\n\n'))) return
+                lastActivity = activity
               }
               generation = page.generation
               if (lastStatus !== page.status) {

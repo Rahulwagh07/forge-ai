@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from 'react'
 import type {
+  WorkspaceStatus,
   ChatItem,
   DiffFileMeta,
   PullRequestInfo,
@@ -16,6 +17,8 @@ import { sessionStreamUrl } from '@/lib/api'
 import { ERROR_PREVIEW_LENGTH } from '@/lib/constants'
 
 interface SessionStreamHandlers {
+  setWorkspace: (status: WorkspaceStatus) => void
+  setDisconnected: (value: boolean) => void
   setStatus: (status: SessionStatus) => void
   setIsThinking: (thinking: boolean) => void
   setItems: (updater: (previous: ChatItem[]) => ChatItem[]) => void
@@ -58,6 +61,9 @@ export function useSessionStream(
       try {
         const data = JSON.parse(event.data) as SessionEvent
         switch (data.type) {
+          case 'workspace_status':
+            handlers.setWorkspace(data)
+            return
           case 'init':
             discardPartialResponse()
             return
@@ -252,6 +258,8 @@ export function useSessionStream(
         // Ignore malformed events
       }
     }
+    es.onopen = () => handlers.setDisconnected(false)
+    es.onerror = () => handlers.setDisconnected(true)
     es.onmessage = handleEvent
     es.addEventListener('committed', (event: MessageEvent<string>) => {
       const cursor = event.lastEventId

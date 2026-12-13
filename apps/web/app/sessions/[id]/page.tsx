@@ -5,7 +5,8 @@ import { WorkspaceLayout } from '@/components/workspace/shell/workspace-layout'
 import { ownedSessionScope } from '@/lib/auth-guards'
 import { parsePullRequestUrl, type PrState } from '@/lib/pull-request'
 import { getPullRequestState } from '@/lib/pr-state'
-import { diffFileMetaFromRow } from '@/lib/diff'
+import { HISTORY_PAGE_SIZE, historyOrder, historyPage } from '@/lib/history'
+import { diffMetaSelect, diffFileMetaFromRow } from '@/lib/diff'
 import type { StoredStep } from '@/lib/types'
 
 export default async function SessionPage({ params }: { params: Promise<{ id: string }> }) {
@@ -21,10 +22,10 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
       tx.session.findFirst({
         where: { id, ...scope },
         include: {
-          diffFiles: { orderBy: { path: 'asc' } },
+          diffFiles: { select: diffMetaSelect, orderBy: { path: 'asc' } },
           steps: {
-            orderBy: [{ stepNumber: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-            take: 200,
+            orderBy: historyOrder,
+            take: HISTORY_PAGE_SIZE + 1,
           },
         },
       }),
@@ -33,15 +34,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
   if (!dbSession) {
     notFound()
   }
-  const steps: StoredStep[] = dbSession.steps
-    .slice()
-    .reverse()
-    .map((step) => ({
-      type: step.type,
-      content: (step.content ?? {}) as StoredStep['content'],
-      createdAt: step.createdAt.toISOString(),
-    }))
-
+  const { steps, before } = historyPage(dbSession.steps)
   const initialDiffFiles = dbSession.diffFiles.map(diffFileMetaFromRow)
 
   let initialPrState: PrState | undefined
@@ -58,8 +51,10 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
   return (
     <main className="flex h-full min-h-0 w-full flex-1 flex-col pl-3 md:pl-4 xl:pl-6">
       <WorkspaceLayout
+        key={id}
         sessionId={id}
-        initialSteps={steps}
+        initialSteps={steps as StoredStep[]}
+        initialBefore={before ?? null}
         initialCursor={dbSession.eventSequence.toString()}
         initialStatus={dbSession.status}
         initialPrompt={dbSession.prompt}
