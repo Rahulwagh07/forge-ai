@@ -14,6 +14,9 @@ Parameters:
   RunnerRoleName:
     Type: String
     Description: IAM role name created by foundation.yaml for runner instances
+  RunnerInstanceProfileName:
+    Type: String
+    Description: Instance profile name output by foundation.yaml
   AmiId:
     Type: AWS::EC2::Image::Id
     Description: Approved Forge runner AMI built by services/firecracker Packer config
@@ -189,7 +192,7 @@ Resources:
         ImageId: !Ref AmiId
         InstanceType: !Ref InstanceType
         IamInstanceProfile:
-          Name: !Sub 'forge-${EnvironmentName}-runner'
+          Name: !Ref RunnerInstanceProfileName
         SecurityGroupIds: [!Ref RunnerSecurityGroupId]
         MetadataOptions:
           HttpTokens: required
