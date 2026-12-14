@@ -1,3 +1,28 @@
+# VCS and local state
+.git
+.gitignore
+.dockerignore
 
-*
-!Dockerfile
+# Secrets — never bake env files into images
+**/.env
+**/.env.*
+!**/.env.example
+
+# Dependencies and build output (reinstalled inside the image)
+**/node_modules
+**/.next
+**/dist
+**/build
+**/target
+**/*.tsbuildinfo
+
+# Tests and docs not needed at runtime
+**/*.test.ts
+**/*.spec.ts
+e2e-tests
+!e2e-tests/package.json
+docs
+
+# OS/editor noise
+**/.DS_Store
+**/Thumbs.db
