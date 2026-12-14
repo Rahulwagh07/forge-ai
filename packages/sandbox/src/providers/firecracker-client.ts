@@ -343,19 +343,25 @@ export class FirecrackerClient extends RunnerConnection {
 
   async upload(path: string, content: Uint8Array, operationId?: string, signal?: AbortSignal) {
     if (content.byteLength > MAX_FILE) throw new Error('firecracker guest upload exceeds limit')
-    await this.receive(
-      '/v1/guest/upload',
-      { path, base64: Buffer.from(content).toString('base64') },
-      0,
-      operationId,
-      signal,
+    await this.serialize(() =>
+      this.receive(
+        '/v1/guest/upload',
+        { path, base64: Buffer.from(content).toString('base64') },
+        0,
+        operationId,
+        signal,
+      ),
     )
   }
 
   async download(path: string, signal?: AbortSignal): Promise<Buffer> {
-    return this.receive('/v1/guest/download', { path }, MAX_FILE, randomUUID(), signal)
+    return this.serialize(() =>
+      this.receive('/v1/guest/download', { path }, MAX_FILE, randomUUID(), signal),
+    )
   }
 
+  // Cancel and shutdown must reach the guest while another operation is still
+  // active, so they bypass the queue.
   async cancel(operationId: string) {
     await this.receive('/v1/guest/cancel', { command: operationId }, 0)
   }
@@ -417,15 +423,13 @@ export class FirecrackerClient extends RunnerConnection {
     operationId: string = randomUUID(),
     signal?: AbortSignal,
   ) {
-    return this.serialize(async () =>
-      read(
-        await this.call(
-          path,
-          { binding: this.binding, operation_id: operationId, payload },
-          { signal },
-        ),
-        limit,
+    return read(
+      await this.call(
+        path,
+        { binding: this.binding, operation_id: operationId, payload },
+        { signal },
       ),
+      limit,
     )
   }
 }
