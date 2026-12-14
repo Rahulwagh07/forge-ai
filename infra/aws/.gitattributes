@@ -1,0 +1,3 @@
+deploy-runners.sh text eol=lf
+runner-bootstrap.sh text eol=lf
+drain-runner.sql text eol=lf

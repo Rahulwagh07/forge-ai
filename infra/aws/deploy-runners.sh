@@ -18,6 +18,16 @@ foundation=$(aws cloudformation describe-stacks --region "$AWS_REGION" \
 out() {
   jq -er --arg key "$1" '.[] | select(.OutputKey == $key) | .OutputValue' <<<"$foundation"
 }
+expected_release=$(jq -er .ApprovedRunnerRelease "$RELEASE")
+[[ "$expected_release" =~ ^[a-f0-9]{64}$ ]] || exit 1
+db_url=$(aws secretsmanager get-secret-value --region "$AWS_REGION" \
+  --secret-id "$(out DatabaseUrlSecretArn)" --query SecretString --output text)
+# Pass the connection string over stdin, keeping it out of Docker arguments.
+runner_db() {
+  { printf '%s\n' "$db_url"; cat; } | docker run --rm -i postgres:16 sh -ec \
+    'IFS= read -r url; exec psql "$url" -XqAt -v ON_ERROR_STOP=1 "$@"' sh "$@"
+}
+
 bootstrap=$(sha256sum "$DIR/runner-bootstrap.sh" | cut -d' ' -f1)
 mapfile -t release_parameters < <(jq -r \
   'to_entries[] | select(.key != "ApprovedRunnerRelease") | "\(.key)=\(.value)"' "$RELEASE")
@@ -45,6 +55,9 @@ deploy() {
     "${role_arguments[@]}" \
     --no-fail-on-empty-changeset --parameter-overrides "${parameters[@]}" \
     FleetMinSize=0 FleetMaxSize=4 "FleetDesiredSize=$1"
+  # The scoped CloudFormation role cannot enable ASG metrics.
+  aws autoscaling enable-metrics-collection --region "$AWS_REGION" \
+    --auto-scaling-group-name "$STACK" --granularity 1Minute
 }
 
 # The foundation template grants this same private endpoint access. Repair older
@@ -105,9 +118,28 @@ else
   deploy "$current"
 
   if [ "$current" -gt 0 ]; then
+    # Fence new claims under the same lock used by runnerSlotAvailable.
+    ids=$(aws autoscaling describe-auto-scaling-groups --region "$AWS_REGION" \
+      --auto-scaling-group-names "$STACK" --query 'AutoScalingGroups[0].Instances[].InstanceId' --output text)
+    deadline=$((SECONDS + ${FORGE_RUNNER_DRAIN_TIMEOUT_SECONDS:-1800}))
+    for id in $ids; do
+      [[ "$id" =~ ^i-[0-9a-f]+$ ]] || exit 1
+      echo "Draining $id"
+      while true; do
+        active=$(runner_db -v instance="$id" < "$DIR/drain-runner.sql")
+        [ "$active" != 0 ] || break
+        if (( SECONDS >= deadline )); then
+          echo "Timed out draining $id ($active unfinished attempts)" >&2
+          exit 1
+        fi
+        sleep 10
+      done
+    done
+    # Scale in only while all old runners are fenced against new work.
+    if [ "$current" -gt "$DESIRED" ]; then deploy "$DESIRED"; fi
     refresh_id=$(aws autoscaling start-instance-refresh --region "$AWS_REGION" \
       --auto-scaling-group-name "$STACK" \
-      --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"SkipMatching":false,"AutoRollback":true}' \
+      --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"SkipMatching":false,"InstanceWarmup":60}' \
       --query InstanceRefreshId --output text)
     status=Pending
     deadline=$((SECONDS + ${FORGE_RUNNER_REFRESH_TIMEOUT_SECONDS:-1800}))
@@ -129,40 +161,43 @@ else
       echo "Timed out waiting for runner instance refresh $refresh_id" >&2
       exit 1
     fi
+    for id in $ids; do
+      state=$(aws ec2 describe-instances --region "$AWS_REGION" --instance-ids "$id" \
+        --query 'Reservations[0].Instances[0].State.Name' --output text)
+      if [ "$state" = terminated ]; then
+        runner_db -v instance="$id" <<'SQL'
+UPDATE "RunnerEnrollment" r SET state = 'RETIRED'
+WHERE "ec2InstanceId" = :'instance' AND state = 'DRAINING'
+  AND NOT EXISTS (SELECT FROM "SessionAttempt" a
+    WHERE a."sandboxRunnerId" = r."runnerId" AND a.status <> 'ENDED');
+SQL
+      fi
+    done
   fi
-  deploy "$DESIRED"
+  if [ "$current" -lt "$DESIRED" ]; then deploy "$DESIRED"; fi
 fi
 
-expected_release=$(jq -er .ApprovedRunnerRelease "$RELEASE")
-enrolled_count=0
-all_enrolled=false
+# Require a recent worker heartbeat for each replacement. Tags can outlive a boot.
 deadline=$((SECONDS + ${FORGE_RUNNER_ENROLLMENT_TIMEOUT_SECONDS:-1800}))
 while [ "$SECONDS" -lt "$deadline" ]; do
-  instance_ids=$(aws autoscaling describe-auto-scaling-groups --region "$AWS_REGION" \
+  ids=$(aws autoscaling describe-auto-scaling-groups --region "$AWS_REGION" \
     --auto-scaling-group-names "$STACK" \
     --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`].InstanceId' \
     --output text)
-  enrolled_count=0
-  all_enrolled=true
-  for instance_id in $instance_ids; do
-    [ "$instance_id" != None ] || continue
-    tags=$(aws ec2 describe-instances --region "$AWS_REGION" --instance-ids "$instance_id" \
-      --query 'Reservations[0].Instances[0].Tags' --output json)
-    enrolled_release=$(jq -r '[.[]? | select(.Key == "forge:enrolled-release") | .Value][0] // ""' <<<"$tags")
-    enrolled_boot=$(jq -r '[.[]? | select(.Key == "forge:enrolled-boot-id") | .Value][0] // ""' <<<"$tags")
-    if [ "$enrolled_release" = "$expected_release" ] && [ -n "$enrolled_boot" ]; then
-      enrolled_count=$((enrolled_count + 1))
-    else
-      all_enrolled=false
+  if [ "$(wc -w <<<"$ids")" -eq "$DESIRED" ]; then
+    enrolled=$(runner_db -v ids="$ids" -v release="$expected_release" -v region="$AWS_REGION" <<'SQL'
+SELECT count(DISTINCT "ec2InstanceId") FROM "RunnerEnrollment"
+WHERE "ec2InstanceId" = ANY(regexp_split_to_array(:'ids', '[[:space:]]+'))
+  AND "ec2Region" = :'region' AND "releaseSha256" = :'release'
+  AND state = 'READY' AND "lastReadyAt" > timezone('UTC', clock_timestamp()) - interval '12 seconds';
+SQL
+)
+    if [ "$enrolled" = "$DESIRED" ]; then
+      echo "Runner fleet deployed: $STACK; approved release enrolled on $enrolled runners"
+      exit 0
     fi
-  done
-  if [ "$all_enrolled" = true ] && [ "$enrolled_count" -eq "$DESIRED" ]; then
-    break
   fi
   sleep "${FORGE_RUNNER_ENROLLMENT_POLL_SECONDS:-15}"
 done
-if [ "$all_enrolled" != true ] || [ "$enrolled_count" -ne "$DESIRED" ]; then
-  echo "Timed out waiting for $DESIRED runners to enroll release $expected_release" >&2
-  exit 1
-fi
-echo "Runner fleet deployed: $STACK; approved release enrolled on $enrolled_count runners"
+echo "Timed out waiting for $DESIRED runners to enroll release $expected_release" >&2
+exit 1

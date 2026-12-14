@@ -91,6 +91,11 @@ Parameters:
     Type: String
     AllowedPattern: '^[0-9a-f]{64}$'
     Description: SHA-256 of runner-bootstrap.sh; instances fetch the matching content-addressed object
+  RunnerBinSha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9a-f]{64}$'
+    Description: Optional SHA-256 of a forge-runner-bin tarball that replaces the AMI-baked runner binaries
 
 Resources:
   RunnerReleaseBucket:
@@ -204,6 +209,8 @@ Resources:
         MetadataOptions:
           HttpTokens: required
           HttpPutResponseHopLimit: 1
+        CpuOptions:
+          NestedVirtualization: enabled
         Monitoring:
           Enabled: false
         BlockDeviceMappings:
@@ -219,6 +226,7 @@ Resources:
             set -euo pipefail
             export AWS_DEFAULT_REGION=${AWS::Region}
             aws s3 cp s3://${RunnerReleaseBucket}/bootstrap/${BootstrapScriptSha256}/runner-bootstrap.sh /usr/local/libexec/forge-firecracker/bootstrap.sh
+            echo '${BootstrapScriptSha256}  /usr/local/libexec/forge-firecracker/bootstrap.sh' | sha256sum --check --strict
             chmod 755 /usr/local/libexec/forge-firecracker/bootstrap.sh
             cat > /etc/forge-firecracker/bootstrap.env <<'ENV'
             RUNNER_TLS_CA_ARN=${RunnerTlsCaSecretArn}
@@ -241,6 +249,9 @@ Resources:
             CAPACITY_MEMORY_MIB=${CapacityMemoryMiB}
             CAPACITY_WORKSPACE_BYTES=${CapacityWorkspaceBytes}
             RUNNER_API_PORT=${RunnerApiPort}
+            RUNNER_LOG_GROUP=/forge/${EnvironmentName}/runner-bootstrap
+            RUNNER_RELEASE_BUCKET=${RunnerReleaseBucket}
+            RUNNER_BIN_TARBALL_SHA=${RunnerBinSha256}
             ENV
             chmod 600 /etc/forge-firecracker/bootstrap.env
             cat > /etc/systemd/system/forge-firecracker-enroll.service <<'UNIT'
@@ -277,8 +288,6 @@ Resources:
       DesiredCapacity: !Ref FleetDesiredSize
       HealthCheckType: EC2
       HealthCheckGracePeriod: 300
-      MetricsCollection:
-        - Granularity: 1Minute
       Tags:
         - Key: forge:environment
           Value: !Ref EnvironmentName
