@@ -87,6 +87,10 @@ Parameters:
     Type: String
   RunnerDrainPubSecretArn:
     Type: String
+  BootstrapScriptSha256:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{64}$'
+    Description: SHA-256 of runner-bootstrap.sh; instances fetch the matching content-addressed object
 
 Resources:
   RunnerReleaseBucket:
@@ -112,6 +116,9 @@ Resources:
     Properties:
       Description: Encrypts Forge runner release artifacts
       EnableKeyRotation: true
+      Tags:
+        - Key: Application
+          Value: !Sub 'forge-${EnvironmentName}-runners'
       KeyPolicy:
         Version: '2012-10-17'
         Statement:
@@ -200,7 +207,7 @@ Resources:
         Monitoring:
           Enabled: false
         BlockDeviceMappings:
-          - DeviceName: /dev/xvda
+          - DeviceName: /dev/sda1
             Ebs:
               VolumeSize: 60
               VolumeType: gp3
@@ -211,7 +218,7 @@ Resources:
             #!/bin/bash
             set -euo pipefail
             export AWS_DEFAULT_REGION=${AWS::Region}
-            aws s3 cp s3://${RunnerReleaseBucket}/bootstrap/runner-bootstrap.sh /usr/local/libexec/forge-firecracker/bootstrap.sh
+            aws s3 cp s3://${RunnerReleaseBucket}/bootstrap/${BootstrapScriptSha256}/runner-bootstrap.sh /usr/local/libexec/forge-firecracker/bootstrap.sh
             chmod 755 /usr/local/libexec/forge-firecracker/bootstrap.sh
             cat > /etc/forge-firecracker/bootstrap.env <<'ENV'
             RUNNER_TLS_CA_ARN=${RunnerTlsCaSecretArn}
@@ -270,6 +277,8 @@ Resources:
       DesiredCapacity: !Ref FleetDesiredSize
       HealthCheckType: EC2
       HealthCheckGracePeriod: 300
+      MetricsCollection:
+        - Granularity: 1Minute
       Tags:
         - Key: forge:environment
           Value: !Ref EnvironmentName

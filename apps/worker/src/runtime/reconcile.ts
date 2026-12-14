@@ -67,3 +67,73 @@ export async function reconcileRunner(host: RunnerHost) {
     return true
   })
 }
+
+/**
+ * Recovers docker attempts whose worker disappeared. The attempt is only ended
+ * after the local sandbox cleanup is confirmed; an unconfirmed cleanup keeps
+ * the row in CLEANING so the next sweep retries instead of releasing the lease.
+ */
+export async function reconcileLocalAttempts(
+  destroy: (sessionId: string) => Promise<void>,
+) {
+  const rows = await prisma.$queryRaw<
+    { id: string; sessionId: string; generation: number }[]
+  >`
+    UPDATE "SessionAttempt" a SET "status"='CLEANING',
+      "cleanupRetryAt"=timezone('UTC',clock_timestamp()) + interval '30 seconds'
+    FROM "Session" s
+    WHERE s."id"=a."sessionId" AND s."generation"=a."generation"
+      AND a."sandboxRunnerId" IS NULL AND a."status"<>'ENDED'
+      AND (a."leaseExpiresAt"<=timezone('UTC',clock_timestamp())
+        OR (a."status"='CLEANING' AND a."cleanupRetryAt" IS NOT NULL
+          AND a."cleanupRetryAt"<=timezone('UTC',clock_timestamp())))
+    RETURNING a."id",a."sessionId",a."generation"
+  `
+  let recovered = false
+  for (const row of rows) {
+    try {
+      await destroy(row.sessionId)
+    } catch {
+      continue
+    }
+    const ended = await prisma.$transaction(async (tx) => {
+      const [session] = await tx.$queryRaw<{ status: string }[]>`
+ SELECT "status" FROM "Session" WHERE "id"=${row.sessionId} AND "generation"=${row.generation} FOR UPDATE
+ `
+      if (!session) return false
+      const done = await tx.sessionAttempt.updateMany({
+        where: {
+          id: row.id,
+          sessionId: row.sessionId,
+          generation: row.generation,
+          status: 'CLEANING',
+          sandboxRunnerId: null,
+        },
+        data: {
+          status: 'ENDED',
+          endedAt: new Date(),
+          cleanupRetryAt: null,
+          terminalReason: 'local sandbox cleanup confirmed after worker loss',
+        },
+      })
+      if (!done.count) return false
+      const interrupted = session.status === 'RUNNING'
+      await tx.session.update({
+        where: { id: row.sessionId },
+        data: { sandboxId: null, ...(interrupted ? { status: 'PAUSED', completedAt: null } : {}) },
+      })
+      if (interrupted)
+        await appendSessionEvent(tx, row.sessionId, row.generation, 'stream', {
+          type: 'status',
+          status: 'PAUSED',
+          error: 'Worker disconnected. Resume from the last saved workspace.',
+        })
+      await appendSessionEvent(tx, row.sessionId, row.generation, 'attempt_ended', {
+        status: interrupted ? 'PAUSED' : session.status,
+      })
+      return true
+    })
+    recovered ||= ended
+  }
+  return recovered
+}

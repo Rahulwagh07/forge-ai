@@ -9,7 +9,7 @@ import {
 } from '@repo/db'
 import { env } from '../env.ts'
 import { runSession } from '../sessions/run.ts'
-import { startSandboxCleanup } from '../sandbox/manager.ts'
+import { startSandboxCleanup, startLocalAttemptRecovery } from '../sandbox/manager.ts'
 import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
 import type { FirecrackerSandbox } from '@repo/sandbox'
 import { loadSandboxBackend, type RunnerBackend } from '../sandbox/firecracker.ts'
@@ -59,6 +59,7 @@ export class Consumer {
         'Drain legacy workers and settle their running sessions before switching claimers',
       )
     const stopSandboxCleanup = this.backend ? undefined : startSandboxCleanup()
+    const stopLocalRecovery = this.backend ? undefined : startLocalAttemptRecovery()
     const stopCheckpointCleanup = this.backend?.checkpointStore
       ? startCheckpointCleanup(this.backend.checkpointStore)
       : undefined
@@ -134,6 +135,7 @@ export class Consumer {
       await Promise.all(this.activeProcesses)
       clearInterval(controlTimer)
       stopSandboxCleanup?.()
+      stopLocalRecovery?.()
       await stopCheckpointCleanup?.()
     }
   }

@@ -16,6 +16,11 @@ TLS_DIR=$ETC/tls
 
 source /etc/forge-firecracker/bootstrap.env
 
+# The enrollment service does not inherit UserData's exported region; the AMI
+# may have no saved CLI region, so pin it before the first Secrets Manager call.
+export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-$GUEST_REGION}"
+export AWS_REGION="${AWS_REGION:-$AWS_DEFAULT_REGION}"
+
 mkdir -p "$TLS_DIR" "$DATA/state" "$CACHE"
 chmod 750 "$TLS_DIR"
 chown root:forge-runner "$TLS_DIR"

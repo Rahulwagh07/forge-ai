@@ -184,6 +184,9 @@ Resources:
     Properties:
       GroupDescription: Forge Redis notification cache
       VpcId: !Ref VpcId
+      Tags:
+        - Key: Application
+          Value: forge
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 6379

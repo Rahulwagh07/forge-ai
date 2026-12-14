@@ -284,16 +284,6 @@ Resources:
       SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
 
-  KmsEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.kms'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
   LogsEndpoint:
     Type: AWS::EC2::VPCEndpoint
     Properties:
@@ -477,12 +467,10 @@ Resources:
     Type: AWS::IAM::Policy
     Properties:
       PolicyName: !Sub 'forge-${EnvironmentName}-secrets-read'
+      # Only the ECS execution role fetches secrets; task roles receive them as
+      # injected environment variables and never call Secrets Manager directly.
       Roles:
         - !Ref EcsExecutionRole
-        - !Ref WebTaskRole
-        - !Ref WorkerTaskRole
-        - !Ref PublisherTaskRole
-        - !Ref MigrationTaskRole
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -490,10 +478,10 @@ Resources:
             Action: secretsmanager:GetSecretValue
             # Runner-only secrets (server key, drain private key) are excluded;
             # runner instances read them through the runners.yaml instance policy.
+            # Only secrets actually injected into task definitions are listed.
             Resource:
               - !Ref NextAuthSecret
               - !Ref DatabaseUrlSecret
-              - !Ref RedisUrlSecret
               - !Ref GoogleClientIdSecret
               - !Ref GoogleClientSecret
               - !Ref GithubAppIdSecret
@@ -506,8 +494,6 @@ Resources:
               - !Ref RunnerClientCertSecret
               - !Ref RunnerClientKeySecret
               - !Ref WorkerEd25519KeySecret
-              - !Ref WorkerSigningPubSecret
-              - !Ref RunnerDrainPubSecret
 
   NextAuthSecret:
     Type: AWS::SecretsManager::Secret
@@ -636,6 +622,161 @@ Resources:
       ThumbprintList:
         - !Ref GithubOidcThumbprint
 
+  # Assumed by CloudFormation (never directly by the deploy role) when the
+  # deploy script runs `aws cloudformation deploy --role-arn`. Permissions are
+  # scoped to the forge-<env> compute and monitoring stacks' resources.
+  GithubDeployCloudFormationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-cfn-deploy'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: deploy-stacks
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:Describe*
+                  - ecs:Describe*
+                  - ecs:List*
+                  - elasticache:Describe*
+                  - elasticache:List*
+                  - elasticloadbalancing:Describe*
+                  - elasticloadbalancing:List*
+                  - logs:DescribeLogGroups
+                  - logs:ListTagsForResource
+                  - sns:GetTopicAttributes
+                  - sns:ListSubscriptionsByTopic
+                  - sns:ListTagsForResource
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:ListTagsForResource
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ecs:CreateCluster
+                  - ecs:DeleteCluster
+                  - ecs:CreateService
+                  - ecs:DeleteService
+                  - ecs:UpdateService
+                  - ecs:RegisterTaskDefinition
+                  - ecs:DeregisterTaskDefinition
+                  - ecs:TagResource
+                  - ecs:UntagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/forge-${EnvironmentName}'
+                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/forge-${EnvironmentName}/*'
+                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/forge-${EnvironmentName}-*'
+              - Effect: Allow
+                Action:
+                  - elasticloadbalancing:CreateLoadBalancer
+                  - elasticloadbalancing:DeleteLoadBalancer
+                  - elasticloadbalancing:ModifyLoadBalancerAttributes
+                  - elasticloadbalancing:SetIpAddressType
+                  - elasticloadbalancing:SetSecurityGroups
+                  - elasticloadbalancing:CreateTargetGroup
+                  - elasticloadbalancing:DeleteTargetGroup
+                  - elasticloadbalancing:ModifyTargetGroup
+                  - elasticloadbalancing:ModifyTargetGroupAttributes
+                  - elasticloadbalancing:CreateListener
+                  - elasticloadbalancing:DeleteListener
+                  - elasticloadbalancing:ModifyListener
+                  - elasticloadbalancing:ModifyListenerAttributes
+                  - elasticloadbalancing:AddTags
+                  - elasticloadbalancing:RemoveTags
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/forge-${EnvironmentName}/*'
+                  - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/forge-${EnvironmentName}-*/*'
+                  - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/app/forge-${EnvironmentName}/*'
+              - Effect: Allow
+                Action:
+                  - ec2:AuthorizeSecurityGroupIngress
+                  - ec2:AuthorizeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:DeleteSecurityGroup
+                  - ec2:DeleteTags
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/Application: forge
+              - Effect: Allow
+                Action: ec2:CreateSecurityGroup
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/Application: forge
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/Application: forge
+              - Effect: Allow
+                Action:
+                  - elasticache:CreateCacheParameterGroup
+                  - elasticache:DeleteCacheParameterGroup
+                  - elasticache:ModifyCacheParameterGroup
+                  - elasticache:CreateCacheSubnetGroup
+                  - elasticache:DeleteCacheSubnetGroup
+                  - elasticache:ModifyCacheSubnetGroup
+                  - elasticache:CreateReplicationGroup
+                  - elasticache:DeleteReplicationGroup
+                  - elasticache:ModifyReplicationGroup
+                  - elasticache:AddTagsToResource
+                  - elasticache:RemoveTagsFromResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:replicationgroup:forge-${EnvironmentName}'
+                  - !Sub 'arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:parametergroup:forge-${EnvironmentName}-*'
+                  - !Sub 'arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:subnetgroup:forge-${EnvironmentName}-*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:DeleteLogGroup
+                  - logs:PutRetentionPolicy
+                  - logs:TagResource
+                  - logs:UntagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/forge/${EnvironmentName}/*'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/forge/${EnvironmentName}/*:*'
+              - Effect: Allow
+                Action:
+                  - sns:CreateTopic
+                  - sns:DeleteTopic
+                  - sns:SetTopicAttributes
+                  - sns:Subscribe
+                  - sns:Unsubscribe
+                  - sns:GetTopicAttributes
+                  - sns:TagResource
+                  - sns:UntagResource
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:forge-${EnvironmentName}-alarms'
+                  - !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:forge-${EnvironmentName}-alarms:*'
+              - Effect: Allow
+                Action:
+                  - cloudwatch:PutMetricAlarm
+                  - cloudwatch:DeleteAlarms
+                  - cloudwatch:TagResource
+                  - cloudwatch:UntagResource
+                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:forge-${EnvironmentName}-*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt EcsExecutionRole.Arn
+                  - !GetAtt WebTaskRole.Arn
+                  - !GetAtt WorkerTaskRole.Arn
+                  - !GetAtt PublisherTaskRole.Arn
+                  - !GetAtt MigrationTaskRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
+
   GithubDeployRole:
     Type: AWS::IAM::Role
     Properties:
@@ -654,10 +795,6 @@ Resources:
                   - HasGithubOidcSubjectPrefix
                   - !Sub '${GithubOidcSubjectPrefix}:environment:${EnvironmentName}'
                   - !Sub 'repo:${GithubRepository}:environment:${EnvironmentName}'
-      ManagedPolicyArns:
-        # PowerUserAccess covers CloudFormation, ELBv2, ACM, ECS, logs and secrets for
-        # stack deploys; it excludes IAM mutations, which stay scoped below.
-        - arn:aws:iam::aws:policy/PowerUserAccess
       Policies:
         - PolicyName: deploy
           PolicyDocument:
@@ -684,7 +821,21 @@ Resources:
                   - ecs:DescribeTaskDefinition
                   - ecs:RegisterTaskDefinition
                   - ecs:UpdateService
+                  - ecs:RunTask
+                  - ecs:DescribeTasks
+                  - ecs:ListTasks
                 Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:GetTemplate
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-*/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/*'
               - Effect: Allow
                 Action:
                   - iam:PassRole
@@ -697,6 +848,19 @@ Resources:
                 Condition:
                   StringEquals:
                     iam:PassedToService: ecs-tasks.amazonaws.com
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt GithubDeployCloudFormationRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              # Read-only lookups deploy-staging.sh performs before deploying.
+              - Effect: Allow
+                Action:
+                  - elasticloadbalancing:DescribeLoadBalancers
+                  - rds:DescribeDBInstances
+                  - elasticache:DescribeReplicationGroups
+                Resource: '*'
 
   FlowLogGroup:
     Type: AWS::Logs::LogGroup
@@ -780,6 +944,8 @@ Outputs:
     Value: !Ref RunnerInstanceProfile
   GithubDeployRoleArn:
     Value: !GetAtt GithubDeployRole.Arn
+  CloudFormationDeployRoleArn:
+    Value: !GetAtt GithubDeployCloudFormationRole.Arn
   NextAuthSecretArn:
     Value: !Ref NextAuthSecret
   DatabaseUrlSecretArn:

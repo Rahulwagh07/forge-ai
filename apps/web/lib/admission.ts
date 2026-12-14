@@ -8,8 +8,13 @@ export async function queueFull(tx: Prisma.TransactionClient, userId: string) {
   // A separate statement after the lock sees the latest committed submissions.
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${userId}::text,1))`
   const [row] = await tx.$queryRaw<{ full: boolean }[]>`
- SELECT EXISTS(SELECT FROM "Session" WHERE "userId"=${userId} AND "status"='QUEUED'
- OFFSET ${MAX_PENDING_PER_OWNER - 1} LIMIT 1) AS full`
+ SELECT EXISTS(
+   SELECT FROM "Session" s
+   JOIN "Repo" r ON r."id" = s."repoId"
+   JOIN "GithubInstallation" i ON i."id" = r."installationId"
+   WHERE s."userId"=${userId} AND s."status"='QUEUED' AND s."publicationId" IS NULL
+     AND i."userId"=s."userId" AND i."revokedAt" IS NULL AND r."removedAt" IS NULL
+   OFFSET ${MAX_PENDING_PER_OWNER - 1} LIMIT 1) AS full`
   return row?.full !== false
 }
 

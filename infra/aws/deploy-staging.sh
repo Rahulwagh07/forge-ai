@@ -40,6 +40,14 @@ deploy_compute() {
   local foundation_out="${FOUNDATION}"
   f() { out "$foundation_out" "$1"; }
 
+  # Stack resource changes run as the scoped CloudFormation service role when
+  # the foundation stack provides one; otherwise they run as the caller.
+  local cfn_role_arn role_args=()
+  cfn_role_arn=$(f CloudFormationDeployRoleArn)
+  if [ -n "$cfn_role_arn" ] && [ "$cfn_role_arn" != "None" ]; then
+    role_args=(--role-arn "$cfn_role_arn")
+  fi
+
   local web_image="${FORGE_WEB_IMAGE_URI:-}"
   local worker_image="${FORGE_WORKER_IMAGE_URI:-}"
   local cert_arn="${FORGE_CERTIFICATE_ARN:-}"
@@ -97,6 +105,7 @@ deploy_compute() {
       --stack-name "$COMPUTE" \
       --template-file "$(dirname "$0")/compute.yaml" \
       --capabilities CAPABILITY_NAMED_IAM \
+      "${role_args[@]}" \
       --no-fail-on-empty-changeset \
       --parameter-overrides \
         EnvironmentName="$ENV_NAME" \
@@ -193,9 +202,16 @@ deploy_monitoring() {
   redis_rg=$(aws elasticache describe-replication-groups --region "$AWS_REGION" \
     --query "ReplicationGroups[?contains(ReplicationGroupId,'forge')].ReplicationGroupId | [0]" --output text)
 
+  local cfn_role_arn role_args=()
+  cfn_role_arn=$(out "$FOUNDATION" CloudFormationDeployRoleArn)
+  if [ -n "$cfn_role_arn" ] && [ "$cfn_role_arn" != "None" ]; then
+    role_args=(--role-arn "$cfn_role_arn")
+  fi
+
   aws cloudformation deploy --region "$AWS_REGION" \
     --stack-name "$MONITORING" \
     --template-file "$(dirname "$0")/monitoring.yaml" \
+    "${role_args[@]}" \
     --no-fail-on-empty-changeset \
     --parameter-overrides \
       EnvironmentName="$ENV_NAME" \
