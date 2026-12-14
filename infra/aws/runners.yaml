@@ -253,7 +253,9 @@ Resources:
             UNIT
             systemctl daemon-reload
             systemctl enable forge-firecracker-enroll.service
-            systemctl start forge-firecracker-enroll.service || true
+            if systemctl start forge-firecracker-enroll.service; then
+              systemctl start forge-firecracker-worker-api.service
+            fi
 
   RunnerFleet:
     Type: AWS::AutoScaling::AutoScalingGroup

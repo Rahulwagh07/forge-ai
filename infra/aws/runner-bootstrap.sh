@@ -17,21 +17,37 @@ TLS_DIR=$ETC/tls
 source /etc/forge-firecracker/bootstrap.env
 
 mkdir -p "$TLS_DIR" "$DATA/state" "$CACHE"
-chmod 700 "$TLS_DIR"
+chmod 750 "$TLS_DIR"
+chown root:forge-runner "$TLS_DIR"
 
 # Fetch TLS material from Secrets Manager
 aws secretsmanager get-secret-value --secret-id "$RUNNER_TLS_CA_ARN" --query SecretString --output text > "$TLS_DIR/ca.pem"
 aws secretsmanager get-secret-value --secret-id "$RUNNER_SERVER_CERT_ARN" --query SecretString --output text > "$TLS_DIR/server.pem"
 aws secretsmanager get-secret-value --secret-id "$RUNNER_SERVER_KEY_ARN" --query SecretString --output text > "$TLS_DIR/server.key"
 chmod 644 "$TLS_DIR/ca.pem" "$TLS_DIR/server.pem"
+# The worker API runs as forge-runner; read_pem rejects group/other-readable keys.
+chown forge-runner:forge-runner "$TLS_DIR/server.key"
 chmod 600 "$TLS_DIR/server.key"
 
 # Fetch signing keys (hex strings)
 WORKER_PUB=$(aws secretsmanager get-secret-value --secret-id "$WORKER_SIGNING_PUB_ARN" --query SecretString --output text)
 DRAIN_PUB=$(aws secretsmanager get-secret-value --secret-id "$RUNNER_DRAIN_PUB_ARN" --query SecretString --output text)
 
-# Derive runner_id (stable per instance) and boot_id (fresh per boot) using Python
-INSTANCE_ID=$(ec2-metadata -i --no-urls 2>/dev/null || curl -s http://169.254.169.254/latest/meta-data/instance-id)
+# Derive runner_id (stable per instance) and boot_id (fresh per boot) using Python.
+# The launch template requires IMDSv2, so fetch a token before any metadata call.
+IMDS_TOKEN=$(curl -sf -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+  http://169.254.169.254/latest/api/token || true)
+if [ -n "$IMDS_TOKEN" ]; then
+  INSTANCE_ID=$(curl -sf -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    http://169.254.169.254/latest/meta-data/instance-id || true)
+  PRIVATE_IP=$(curl -sf -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    http://169.254.169.254/latest/meta-data/local-ipv4 || true)
+else
+  INSTANCE_ID=$(ec2-metadata -i --no-urls 2>/dev/null | awk '{print $NF}' || true)
+  PRIVATE_IP=$(ec2-metadata -o local-ipv4 --no-urls 2>/dev/null | awk '{print $NF}' || true)
+fi
+[[ "$INSTANCE_ID" =~ ^i-[0-9a-f]+$ ]] || { echo "Unable to determine EC2 instance ID" >&2; exit 1; }
+[[ "$PRIVATE_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Unable to determine private IPv4 address" >&2; exit 1; }
 read -r RUNNER_ID BOOT_ID < <(python3 <<EOF
 import uuid, hashlib, sys
 instance_id = "$INSTANCE_ID"
@@ -128,7 +144,7 @@ jq -n \
   --argjson release_sha256 "$RELEASE_DIGEST_ARR" \
   --argjson capacity "{\"vcpus\":$CAPACITY_VCPUS,\"memory_mib\":$CAPACITY_MEMORY_MIB,\"workspace_bytes\":$CAPACITY_WORKSPACE_BYTES}" \
   --arg socket "$SOCKET" \
-  --arg listen "0.0.0.0:$RUNNER_API_PORT" \
+  --arg listen "$PRIVATE_IP:$RUNNER_API_PORT" \
   --arg certificate "$TLS_DIR/server.pem" \
   --arg key "$TLS_DIR/server.key" \
   --arg ca "$TLS_DIR/ca.pem" \

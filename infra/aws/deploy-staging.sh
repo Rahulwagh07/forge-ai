@@ -108,7 +108,6 @@ deploy_compute() {
 }
 
 deploy_monitoring() {
-  local f() { out "$FOUNDATION" "$1"; }
   local alb_suffix cluster web worker publisher asg db redis_rg
 
   alb_suffix=$(aws elbv2 describe-load-balancers --region "$AWS_REGION" \

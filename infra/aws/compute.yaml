@@ -261,6 +261,8 @@ Resources:
               Value: !Sub 'https://${DomainName}'
             - Name: GITHUB_APP_SLUG
               Value: forge-ai-swe
+            - Name: FORGE_PUBLICATION_TARGET
+              Value: !Ref PublicationTarget
           Secrets:
             - Name: DATABASE_URL
               ValueFrom: !Ref DatabaseUrlSecretArn
@@ -343,6 +345,10 @@ Resources:
               ValueFrom: !Ref RedisUrlSecretArn
             - Name: OPENCODE_API_KEY
               ValueFrom: !Ref OpenCodeApiKeySecretArn
+            - Name: GITHUB_APP_ID
+              ValueFrom: !Ref GithubAppIdSecretArn
+            - Name: GITHUB_APP_PRIVATE_KEY
+              ValueFrom: !Ref GithubAppPrivateKeySecretArn
             - Name: FORGE_RUNNER_CA
               ValueFrom: !Ref RunnerCaSecretArn
             - Name: FORGE_RUNNER_CERT
@@ -378,7 +384,7 @@ Resources:
         - Name: publisher
           Image: !Ref WorkerImageUri
           Essential: true
-          Command: ['node', '--import', 'tsx/esm', 'src/publish.ts']
+          Command: ['node', '--import', 'tsx/esm', 'src/publish.ts', '--watch']
           WorkingDirectory: /app/apps/worker
           Environment:
             - Name: NODE_ENV
@@ -391,6 +397,12 @@ Resources:
               Value: !Ref CheckpointBucketName
             - Name: FORGE_CHECKPOINT_KMS_ARN
               Value: !Ref CheckpointKmsKeyArn
+            - Name: FORGE_AWS_CLI
+              Value: /usr/local/bin/aws
+            - Name: FORGE_FLEET_ACCOUNT
+              Value: !Ref AWS::AccountId
+            - Name: FORGE_FLEET_REGION
+              Value: !Ref AWS::Region
           Secrets:
             - Name: DATABASE_URL
               ValueFrom: !Ref DatabaseUrlSecretArn

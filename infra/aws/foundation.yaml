@@ -242,6 +242,10 @@ Resources:
           FromPort: 443
           ToPort: 443
           SourceSecurityGroupId: !Ref MigrationSecurityGroup
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref RunnerSecurityGroup
 
   EcrApiEndpoint:
     Type: AWS::EC2::VPCEndpoint
@@ -467,6 +471,7 @@ Resources:
     Properties:
       PolicyName: !Sub 'forge-${EnvironmentName}-secrets-read'
       Roles:
+        - !Ref EcsExecutionRole
         - !Ref WebTaskRole
         - !Ref WorkerTaskRole
         - !Ref PublisherTaskRole
@@ -639,7 +644,7 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
               StringLike:
-                token.actions.githubusercontent.com:sub: !Sub 'repo:${GithubRepository}:ref:refs/heads/main'
+                token.actions.githubusercontent.com:sub: !Sub 'repo:${GithubRepository}:environment:${EnvironmentName}'
       ManagedPolicyArns:
         # PowerUserAccess covers CloudFormation, ELBv2, ACM, ECS, logs and secrets for
         # stack deploys; it excludes IAM mutations, which stay scoped below.

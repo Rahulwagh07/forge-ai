@@ -130,7 +130,7 @@ Resources:
         - Id: running
           MetricStat:
             Metric:
-              Namespace: AWS/ECS
+              Namespace: ECS/ContainerInsights
               MetricName: RunningTaskCount
               Dimensions:
                 - Name: ClusterName
@@ -143,7 +143,7 @@ Resources:
         - Id: desired
           MetricStat:
             Metric:
-              Namespace: AWS/ECS
+              Namespace: ECS/ContainerInsights
               MetricName: DesiredTaskCount
               Dimensions:
                 - Name: ClusterName
@@ -173,7 +173,7 @@ Resources:
         - Id: running
           MetricStat:
             Metric:
-              Namespace: AWS/ECS
+              Namespace: ECS/ContainerInsights
               MetricName: RunningTaskCount
               Dimensions:
                 - Name: ClusterName
@@ -186,7 +186,7 @@ Resources:
         - Id: desired
           MetricStat:
             Metric:
-              Namespace: AWS/ECS
+              Namespace: ECS/ContainerInsights
               MetricName: DesiredTaskCount
               Dimensions:
                 - Name: ClusterName
@@ -216,7 +216,7 @@ Resources:
         - Id: running
           MetricStat:
             Metric:
-              Namespace: AWS/ECS
+              Namespace: ECS/ContainerInsights
               MetricName: RunningTaskCount
               Dimensions:
                 - Name: ClusterName
@@ -229,7 +229,7 @@ Resources:
         - Id: desired
           MetricStat:
             Metric:
-              Namespace: AWS/ECS
+              Namespace: ECS/ContainerInsights
               MetricName: DesiredTaskCount
               Dimensions:
                 - Name: ClusterName
