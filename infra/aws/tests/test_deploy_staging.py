@@ -1,0 +1,127 @@
+"""Exercise rollout ordering with a fake AWS CLI; no AWS resources are used."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+
+MOCK_AWS = r'''#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["AWS_CALLS"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+scenario = os.environ["SCENARIO"]
+operation = args[:2]
+if operation == ["cloudformation", "describe-stacks"]:
+    query = args[args.index("--query") + 1]
+    if "StackStatus" in query:
+        if scenario in ("bootstrap", "migration-failure", "launch-failure"):
+            print("ValidationError: Stack does not exist", file=sys.stderr)
+            sys.exit(1)
+        if scenario == "access-denied":
+            print("AccessDenied: not authorized", file=sys.stderr)
+            sys.exit(1)
+        print("UPDATE_COMPLETE")
+    else:
+        key = re.search("OutputKey=='([^']+)'", query)[1]
+        print({"AppSubnets": "subnet-a,subnet-b",
+               "MigrationSecurityGroupId": "sg-migration",
+               "MigrationTaskDefinitionArn": "arn:migration"}.get(key, "fixture"))
+elif operation == ["ecs", "describe-task-definition"]:
+    print(json.dumps({"family": "migration", "revision": 1,
+        "taskDefinitionArn": "arn:old", "status": "ACTIVE",
+        "containerDefinitions": [{"name": "migration", "image": "old"}]}))
+elif operation == ["ecs", "register-task-definition"]:
+    print("arn:new-migration")
+elif operation == ["ecs", "run-task"]:
+    print(json.dumps({"failures": [{"reason": "capacity"}], "tasks": []}
+        if scenario == "launch-failure" else
+        {"failures": [], "tasks": [{"taskArn": "arn:task"}]}))
+elif operation == ["ecs", "describe-tasks"]:
+    print(json.dumps({"tasks": [{"containers": [{"name": "migration",
+        "exitCode": 1 if scenario == "migration-failure" else 0}]}]}))
+'''
+
+
+class DeployStagingTests(unittest.TestCase):
+    def rollout(self, scenario):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            aws = root / "aws"
+            aws.write_text(MOCK_AWS)
+            aws.chmod(0o755)
+            script = root / "deploy-staging.sh"
+            script.write_text((Path(__file__).parents[1] / "deploy-staging.sh").read_text())
+            calls_file = root / "calls.jsonl"
+            result = subprocess.run(
+                ["bash", str(script), "compute"],
+                env={
+                    **os.environ,
+                    "PATH": f"{root}:{os.environ['PATH']}",
+                    "SCENARIO": scenario,
+                    "AWS_CALLS": str(calls_file),
+                    "FORGE_WEB_IMAGE_URI": "web@sha256:fixture",
+                    "FORGE_WORKER_IMAGE_URI": "worker@sha256:fixture",
+                    "FORGE_CERTIFICATE_ARN": "arn:certificate",
+                    "FORGE_DOMAIN_NAME": "staging.example.com",
+                    "FORGE_APPROVED_RELEASES": "fixture",
+                },
+                capture_output=True,
+                text=True,
+            )
+            calls = [json.loads(line) for line in calls_file.read_text().splitlines()]
+            return result, calls
+
+    def test_bootstrap_migrates_before_starting_services(self):
+        result, calls = self.rollout("bootstrap")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]
+        self.assertEqual(len(deploys), 2)
+        for service in ("Web", "Worker", "Publisher"):
+            self.assertIn(f"{service}DesiredCount=0", deploys[0])
+            self.assertIn(f"{service}DesiredCount=1", deploys[1])
+        migration = next(c for c in calls if c[:2] == ["ecs", "run-task"])
+        self.assertLess(calls.index(deploys[0]), calls.index(migration))
+        self.assertLess(calls.index(migration), calls.index(deploys[1]))
+        network = json.loads(migration[migration.index("--network-configuration") + 1])
+        self.assertEqual(network["awsvpcConfiguration"]["assignPublicIp"], "DISABLED")
+
+    def test_update_migrates_new_image_before_replacing_services(self):
+        result, calls = self.rollout("update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        registration = next(c for c in calls if c[:2] == ["ecs", "register-task-definition"])
+        definition = json.loads(registration[registration.index("--cli-input-json") + 1])
+        self.assertEqual(definition["containerDefinitions"][0]["image"], "worker@sha256:fixture")
+        self.assertNotIn("taskDefinitionArn", definition)
+        self.assertNotIn("revision", definition)
+        deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]
+        self.assertEqual(len(deploys), 1)
+        migration_check = next(c for c in calls if c[:2] == ["ecs", "describe-tasks"])
+        self.assertLess(calls.index(migration_check), calls.index(deploys[0]))
+
+    def test_failed_migration_keeps_bootstrap_services_stopped(self):
+        for scenario in ("migration-failure", "launch-failure"):
+            with self.subTest(scenario=scenario):
+                result, calls = self.rollout(scenario)
+                self.assertNotEqual(result.returncode, 0)
+                deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]
+                self.assertEqual(len(deploys), 1)
+                self.assertIn("WebDesiredCount=0", deploys[0])
+
+    def test_access_denial_is_not_treated_as_a_missing_stack(self):
+        result, calls = self.rollout("access-denied")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("AccessDenied", result.stderr)
+        self.assertFalse(any(c[:2] == ["cloudformation", "deploy"] for c in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

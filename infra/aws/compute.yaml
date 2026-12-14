@@ -53,8 +53,6 @@ Parameters:
     Type: String
   DatabaseUrlSecretArn:
     Type: String
-  RedisUrlSecretArn:
-    Type: String
   GoogleClientIdSecretArn:
     Type: String
   GoogleClientSecretArn:
@@ -97,12 +95,12 @@ Parameters:
   WebDesiredCount:
     Type: Number
     Default: 1
-    MinValue: 1
+    MinValue: 0
     MaxValue: 4
   WorkerDesiredCount:
     Type: Number
     Default: 1
-    MinValue: 1
+    MinValue: 0
     MaxValue: 4
   PublisherDesiredCount:
     Type: Number
@@ -259,6 +257,8 @@ Resources:
               Value: production
             - Name: NEXTAUTH_URL
               Value: !Sub 'https://${DomainName}'
+            - Name: REDIS_URL
+              Value: !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
             - Name: GITHUB_APP_SLUG
               Value: forge-ai-swe
             - Name: FORGE_PUBLICATION_TARGET
@@ -266,8 +266,6 @@ Resources:
           Secrets:
             - Name: DATABASE_URL
               ValueFrom: !Ref DatabaseUrlSecretArn
-            - Name: REDIS_URL
-              ValueFrom: !Ref RedisUrlSecretArn
             - Name: NEXTAUTH_SECRET
               ValueFrom: !Ref NextAuthSecretArn
             - Name: GOOGLE_CLIENT_ID
@@ -316,6 +314,8 @@ Resources:
               Value: production
             - Name: SANDBOX_PROVIDER
               Value: firecracker
+            - Name: REDIS_URL
+              Value: !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
             - Name: FORGE_FIRECRACKER_CONFIG
               Value: /run/forge/fleet.json
             - Name: FORGE_AWS_CLI
@@ -341,8 +341,6 @@ Resources:
           Secrets:
             - Name: DATABASE_URL
               ValueFrom: !Ref DatabaseUrlSecretArn
-            - Name: REDIS_URL
-              ValueFrom: !Ref RedisUrlSecretArn
             - Name: OPENCODE_API_KEY
               ValueFrom: !Ref OpenCodeApiKeySecretArn
             - Name: GITHUB_APP_ID
@@ -457,6 +455,7 @@ Resources:
 
   WebService:
     Type: AWS::ECS::Service
+    DependsOn: AlbListener
     Properties:
       ServiceName: web
       Cluster: !Ref Cluster

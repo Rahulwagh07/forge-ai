@@ -72,7 +72,7 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
    policies for the worker and publisher task roles.
 4. **Populate secrets.** Every `forge/<env>/*` secret created by foundation is
    created empty. Fill them before deploying compute:
-   - `database-url`, `redis-url` (endpoint + credentials), `next-auth-secret`,
+   - `database-url`, `next-auth-secret`,
      `google-client-id`, `google-client-secret`,
      `github-app-id`, `github-app-private-key`, `github-app-client-id`,
      `github-app-client-secret`, `github-webhook-secret`, `opencode-api-key`
@@ -91,6 +91,13 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
    migration task definition, Redis. Deploy with `infra/aws/deploy-staging.sh`
    or `aws cloudformation deploy` using foundation/artifacts outputs plus the
    two immutable image digest URIs.
+   The script creates services at zero tasks on the first deployment, runs
+   `prisma migrate deploy` as a private ECS task, then starts the services.
+   Subsequent deployments run migrations with the new worker image before
+   updating services. A failed migration stops the rollout. Web and worker
+   tasks use the Redis endpoint from this stack directly; the foundation
+   `redis-url` secret is not required.
+   Review and remove a failed `ROLLBACK_COMPLETE` compute stack before retrying.
 7. **`runners.yaml`** — runner release bucket, KMS key, instance policy, launch
    template, ASG. Requires the approved runner AMI, the approved guest release
    parameters (`GuestDigest`, `GuestManifestVersion`, `GuestSignatureVersion`,
@@ -106,7 +113,7 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
 
 - `ci.yml` runs typecheck and lint on every PR and push to `main`.
 - `deploy.yml` builds and pushes the web and worker images to the
-  `forge-application` ECR repository on `main` and deploys the compute and
+  `forge-application` ECR repository on `dev` and `main` and deploys the compute and
   monitoring stacks. It assumes the `forge-<env>-github-deploy` role via OIDC;
   configure `FORGE_DEPLOY_ROLE_ARN`, `FORGE_AWS_REGION`, `FORGE_CERTIFICATE_ARN`,
   `FORGE_DOMAIN_NAME`, `FORGE_APPROVED_RELEASES`, `FORGE_PUBLICATION_TARGET`

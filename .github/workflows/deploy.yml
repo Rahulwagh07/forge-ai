@@ -14,12 +14,19 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: staging
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate rollout ordering
+        run: python3 infra/aws/tests/test_deploy_staging.py
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:

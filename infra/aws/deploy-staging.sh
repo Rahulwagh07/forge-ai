@@ -59,52 +59,120 @@ deploy_compute() {
   need artifacts.CheckpointBucketName "$checkpoint_bucket"
   need artifacts.CheckpointKeyArn "$checkpoint_kms"
 
-  aws cloudformation deploy --region "$AWS_REGION" \
-    --stack-name "$COMPUTE" \
-    --template-file "$(dirname "$0")/compute.yaml" \
-    --capabilities CAPABILITY_NAMED_IAM \
-    --parameter-overrides \
-      EnvironmentName="$ENV_NAME" \
-      VpcId="$(f VpcId)" \
-      PublicSubnets="$(f PublicSubnets)" \
-      AppSubnets="$(f AppSubnets)" \
-      AlbSecurityGroupId="$(f AlbSecurityGroupId)" \
-      WebSecurityGroupId="$(f WebSecurityGroupId)" \
-      WorkerSecurityGroupId="$(f WorkerSecurityGroupId)" \
-      PublisherSecurityGroupId="$(f PublisherSecurityGroupId)" \
-      CertificateArn="$cert_arn" \
-      DomainName="$domain" \
-      WebImageUri="$web_image" \
-      WorkerImageUri="$worker_image" \
-      CheckpointBucketName="$checkpoint_bucket" \
-      CheckpointKmsKeyArn="$checkpoint_kms" \
-      RunnerFleetTagKey=tag:ForgeFleet \
-      RunnerFleetTagValue="$ENV_NAME" \
-      RunnerApiPort=9443 \
-      ApprovedRunnerReleases="$approved" \
-      NextAuthSecretArn="$(f NextAuthSecretArn)" \
-      DatabaseUrlSecretArn="$(f DatabaseUrlSecretArn)" \
-      RedisUrlSecretArn="$(f RedisUrlSecretArn)" \
-      GoogleClientIdSecretArn="$(f GoogleClientIdSecretArn)" \
-      GoogleClientSecretArn="$(f GoogleClientSecretArn)" \
-      GithubAppIdSecretArn="$(f GithubAppIdSecretArn)" \
-      GithubAppPrivateKeySecretArn="$(f GithubAppPrivateKeySecretArn)" \
-      GithubAppClientIdSecretArn="$(f GithubAppClientIdSecretArn)" \
-      GithubAppClientSecretArn="$(f GithubAppClientSecretArn)" \
-      GithubWebhookSecretArn="$(f GithubWebhookSecretArn)" \
-      OpenCodeApiKeySecretArn="$(f OpenCodeApiKeySecretArn)" \
-      RunnerCaSecretArn="$(f RunnerCaSecretArn)" \
-      RunnerClientCertSecretArn="$(f RunnerClientCertSecretArn)" \
-      RunnerClientKeySecretArn="$(f RunnerClientKeySecretArn)" \
-      WorkerEd25519KeySecretArn="$(f WorkerEd25519KeySecretArn)" \
-      ExecutionRoleArn="$(f EcsExecutionRoleArn)" \
-      WebTaskRoleArn="$(f WebTaskRoleArn)" \
-      WorkerTaskRoleArn="$(f WorkerTaskRoleArn)" \
-      PublisherTaskRoleArn="$(f PublisherTaskRoleArn)" \
-      MigrationTaskRoleArn="$(f MigrationTaskRoleArn)" \
-      PublicationTarget="$publication"
+  local bootstrap=false stack_status
+  local stack_error
+  stack_error=$(mktemp)
+  if stack_status=$(aws cloudformation describe-stacks --region "$AWS_REGION" \
+      --stack-name "$COMPUTE" --query 'Stacks[0].StackStatus' --output text 2>"$stack_error"); then
+    if [ "$stack_status" = ROLLBACK_COMPLETE ]; then
+      rm -f "$stack_error"
+      echo "$COMPUTE is ROLLBACK_COMPLETE; review and delete the failed empty stack before retrying." >&2
+      exit 1
+    fi
+  elif grep -q 'does not exist' "$stack_error"; then
+    bootstrap=true
+  else
+    cat "$stack_error" >&2
+    rm -f "$stack_error"
+    exit 1
+  fi
+  rm -f "$stack_error"
+
+  # On an existing stack, migrate with the new worker image before replacing
+  # running services. On the first deploy, create services at zero tasks first.
+  if [ "$bootstrap" = false ]; then
+    local migration_definition
+    migration_definition=$(aws ecs describe-task-definition --region "$AWS_REGION" \
+      --task-definition "$(out "$COMPUTE" MigrationTaskDefinitionArn)" \
+      --query taskDefinition --output json | jq --arg image "$worker_image" \
+      'del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy,.deregisteredAt) |
+       .containerDefinitions[0].image = $image')
+    migration_definition=$(aws ecs register-task-definition --region "$AWS_REGION" \
+      --cli-input-json "$migration_definition" --query taskDefinition.taskDefinitionArn --output text)
+    run_migrations "$migration_definition"
+  fi
+
+  deploy_compute_stack() {
+    aws cloudformation deploy --region "$AWS_REGION" \
+      --stack-name "$COMPUTE" \
+      --template-file "$(dirname "$0")/compute.yaml" \
+      --capabilities CAPABILITY_NAMED_IAM \
+      --no-fail-on-empty-changeset \
+      --parameter-overrides \
+        EnvironmentName="$ENV_NAME" \
+        VpcId="$(f VpcId)" \
+        PublicSubnets="$(f PublicSubnets)" \
+        AppSubnets="$(f AppSubnets)" \
+        AlbSecurityGroupId="$(f AlbSecurityGroupId)" \
+        WebSecurityGroupId="$(f WebSecurityGroupId)" \
+        WorkerSecurityGroupId="$(f WorkerSecurityGroupId)" \
+        PublisherSecurityGroupId="$(f PublisherSecurityGroupId)" \
+        CertificateArn="$cert_arn" \
+        DomainName="$domain" \
+        WebImageUri="$web_image" \
+        WorkerImageUri="$worker_image" \
+        CheckpointBucketName="$checkpoint_bucket" \
+        CheckpointKmsKeyArn="$checkpoint_kms" \
+        RunnerFleetTagKey=tag:ForgeFleet \
+        RunnerFleetTagValue="$ENV_NAME" \
+        RunnerApiPort=9443 \
+        ApprovedRunnerReleases="$approved" \
+        NextAuthSecretArn="$(f NextAuthSecretArn)" \
+        DatabaseUrlSecretArn="$(f DatabaseUrlSecretArn)" \
+        GoogleClientIdSecretArn="$(f GoogleClientIdSecretArn)" \
+        GoogleClientSecretArn="$(f GoogleClientSecretArn)" \
+        GithubAppIdSecretArn="$(f GithubAppIdSecretArn)" \
+        GithubAppPrivateKeySecretArn="$(f GithubAppPrivateKeySecretArn)" \
+        GithubAppClientIdSecretArn="$(f GithubAppClientIdSecretArn)" \
+        GithubAppClientSecretArn="$(f GithubAppClientSecretArn)" \
+        GithubWebhookSecretArn="$(f GithubWebhookSecretArn)" \
+        OpenCodeApiKeySecretArn="$(f OpenCodeApiKeySecretArn)" \
+        RunnerCaSecretArn="$(f RunnerCaSecretArn)" \
+        RunnerClientCertSecretArn="$(f RunnerClientCertSecretArn)" \
+        RunnerClientKeySecretArn="$(f RunnerClientKeySecretArn)" \
+        WorkerEd25519KeySecretArn="$(f WorkerEd25519KeySecretArn)" \
+        ExecutionRoleArn="$(f EcsExecutionRoleArn)" \
+        WebTaskRoleArn="$(f WebTaskRoleArn)" \
+        WorkerTaskRoleArn="$(f WorkerTaskRoleArn)" \
+        PublisherTaskRoleArn="$(f PublisherTaskRoleArn)" \
+        MigrationTaskRoleArn="$(f MigrationTaskRoleArn)" \
+        PublicationTarget="$publication" \
+        WebDesiredCount="$1" \
+        WorkerDesiredCount="$2" \
+        PublisherDesiredCount="$3"
+  }
+
+  if [ "$bootstrap" = true ]; then
+    deploy_compute_stack 0 0 0
+    run_migrations "$(out "$COMPUTE" MigrationTaskDefinitionArn)"
+  fi
+  deploy_compute_stack 1 1 1
 
   echo "Compute stack deployed: $COMPUTE"
+}
+
+run_migrations() {
+  local definition=$1 network result task exit_code
+  network=$(jq -n --arg subnets "$(out "$FOUNDATION" AppSubnets)" \
+    --arg group "$(out "$FOUNDATION" MigrationSecurityGroupId)" \
+    '{awsvpcConfiguration:{subnets:($subnets|split(",")),securityGroups:[$group],assignPublicIp:"DISABLED"}}')
+  result=$(aws ecs run-task --region "$AWS_REGION" --cluster "forge-${ENV_NAME}" \
+    --launch-type FARGATE --task-definition "$definition" \
+    --network-configuration "$network" --output json)
+  if ! jq -e '(.failures | length) == 0 and (.tasks | length) == 1' <<<"$result" >/dev/null; then
+    echo "Migration task could not start: $result" >&2
+    exit 1
+  fi
+  task=$(jq -r '.tasks[0].taskArn' <<<"$result")
+  aws ecs wait tasks-stopped --region "$AWS_REGION" --cluster "forge-${ENV_NAME}" --tasks "$task"
+  result=$(aws ecs describe-tasks --region "$AWS_REGION" --cluster "forge-${ENV_NAME}" \
+    --tasks "$task" --output json)
+  exit_code=$(jq -r '.tasks[0].containers[] | select(.name == "migration") | .exitCode' <<<"$result")
+  if [ "$exit_code" != 0 ]; then
+    echo "Database migration failed: $result" >&2
+    exit 1
+  fi
+  echo "Database migrations completed: $task"
 }
 
 deploy_monitoring() {
@@ -128,6 +196,7 @@ deploy_monitoring() {
   aws cloudformation deploy --region "$AWS_REGION" \
     --stack-name "$MONITORING" \
     --template-file "$(dirname "$0")/monitoring.yaml" \
+    --no-fail-on-empty-changeset \
     --parameter-overrides \
       EnvironmentName="$ENV_NAME" \
       AlarmEmail="${FORGE_ALARM_EMAIL:-}" \
