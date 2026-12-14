@@ -24,6 +24,7 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    environment: staging
     outputs:
       web: ${{ steps.detect.outputs.web }}
       worker: ${{ steps.detect.outputs.worker }}
@@ -32,10 +33,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Detect changed components
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+
+      - name: Detect components missing from the deployed images
         id: detect
         env:
-          BEFORE: ${{ github.event.before }}
           EVENT_NAME: ${{ github.event_name }}
           SHA: ${{ github.sha }}
         run: |
@@ -45,25 +50,55 @@ jobs:
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             web=true
             worker=true
-          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
-            && git diff --name-only "$BEFORE" "$SHA" > /tmp/changed.txt; then
-            # Root manifests and shared packages feed both images.
-            shared='^(package\.json|bun\.lock|turbo.json|\.dockerignore|packages/)'
-            if grep -Eq "$shared|^apps/web/" /tmp/changed.txt; then
-              web=true
-            fi
-            if grep -Eq "$shared|^apps/worker/" /tmp/changed.txt; then
-              worker=true
-            fi
           else
-            # Unknown base (force push, first run): rebuild everything.
-            web=true
-            worker=true
+            shared='^(package\.json|bun\.lock|turbo\.json|\.dockerignore|packages/)'
+            # Compare with each component image currently deployed, not github.event.before.
+            component_needs_build() {
+              local component="$1" parameter deployed_uri image_tag deployed_sha changed
+              case "$component" in
+                web) parameter=WebImageUri ;;
+                worker) parameter=WorkerImageUri ;;
+              esac
+              deployed_uri=$(aws cloudformation describe-stacks \
+                --stack-name forge-staging-compute \
+                --query "Stacks[0].Parameters[?ParameterKey=='$parameter'].ParameterValue" \
+                --output text)
+              if [ -z "$deployed_uri" ] || [ "$deployed_uri" = None ]; then
+                return 0
+              fi
+              if [[ "$deployed_uri" == *@* ]]; then
+                local digest="${deployed_uri##*@}"
+                local tags
+                tags=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
+                  --image-ids imageDigest="$digest" \
+                  --query 'imageDetails[0].imageTags' --output text)
+                image_tag=
+                for tag in $tags; do
+                  if [[ "$tag" == "$component-"* ]]; then image_tag="$tag"; fi
+                done
+              else
+                image_tag="${deployed_uri##*:}"
+              fi
+              if [[ ! "$image_tag" =~ ^${component}-([0-9a-f]{40})$ ]]; then
+                return 0
+              fi
+              deployed_sha="${BASH_REMATCH[1]}"
+              if ! git cat-file -e "$deployed_sha^{commit}" 2>/dev/null; then
+                return 0
+              fi
+              changed=$(git diff --name-only "$deployed_sha" "$SHA")
+              if [[ "$component" == web ]]; then
+                grep -Eq "$shared|^apps/web/" <<<"$changed"
+              else
+                grep -Eq "$shared|^apps/worker/" <<<"$changed"
+              fi
+            }
+            if component_needs_build web; then web=true; fi
+            if component_needs_build worker; then worker=true; fi
           fi
           echo "web=$web" >> "$GITHUB_OUTPUT"
           echo "worker=$worker" >> "$GITHUB_OUTPUT"
-          echo "changed components: web=$web worker=$worker"
-
+          echo "components missing from deployed images: web=$web worker=$worker"
   build-web:
     needs: changes
     if: needs.changes.outputs.web == 'true'
@@ -108,8 +143,8 @@ jobs:
           file: apps/web/Dockerfile
           push: true
           tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:web-${{ github.sha }}
-          cache-from: type=registry,ref=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:buildcache-web
-          cache-to: type=registry,ref=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:buildcache-web,mode=max
+          cache-from: type=gha,scope=web
+          cache-to: type=gha,scope=web,mode=max
           provenance: false
           sbom: false
 
@@ -165,8 +200,8 @@ jobs:
           file: apps/worker/Dockerfile
           push: true
           tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:worker-${{ github.sha }}
-          cache-from: type=registry,ref=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:buildcache-worker
-          cache-to: type=registry,ref=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:buildcache-worker,mode=max
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,scope=worker,mode=max
           provenance: false
           sbom: false
 

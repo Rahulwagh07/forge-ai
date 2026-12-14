@@ -31,6 +31,12 @@ export class DockerSandboxProvider implements SandboxProvider {
     this.image = image
   }
 
+  async hostId(): Promise<string> {
+    const { ID } = await this.docker.info()
+    if (!ID) throw new Error('[sandbox] Docker daemon did not report a host ID')
+    return ID
+  }
+
   async create(opts: CreateSandboxOptions): Promise<SandboxHandle> {
     if (!opts.repoCloneUrl) {
       throw new Error('[sandbox] create() requires repoCloneUrl')
@@ -94,7 +100,11 @@ export class DockerSandboxProvider implements SandboxProvider {
   }
 
   async destroySandbox(id: string): Promise<void> {
-    await this.docker.getContainer(id).remove({ force: true })
+    try {
+      await this.docker.getContainer(id).remove({ force: true })
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode !== 404) throw error
+    }
   }
 
   private async ensureImage(): Promise<void> {

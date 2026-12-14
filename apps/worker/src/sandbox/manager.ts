@@ -39,16 +39,10 @@ export function startSandboxCleanup(): () => void {
   return () => clearInterval(timer)
 }
 
-/** Destroys the session's sandbox whether this process owns it or it is orphaned. */
-export async function destroySessionSandbox(sessionId: string): Promise<void> {
-  const managed = managedSandboxes.get(sessionId)
-  if (managed) {
-    managedSandboxes.delete(sessionId)
-    await managed.sandbox.destroy()
-    return
-  }
-  const orphan = (await getProvider().listSandboxes()).find((s) => s.sessionId === sessionId)
-  if (orphan) await getProvider().destroySandbox(orphan.id)
+export async function getLocalSandboxHostId(): Promise<string> {
+  const hostId = await getProvider().hostId?.()
+  if (!hostId) throw new Error('Local sandbox provider cannot identify its Docker host')
+  return hostId
 }
 
 /**
@@ -56,16 +50,19 @@ export async function destroySessionSandbox(sessionId: string): Promise<void> {
  * only released after their sandbox cleanup is confirmed.
  */
 export function startLocalAttemptRecovery(intervalMs = 10_000): () => void {
-  const sweep = () =>
-    reconcileLocalAttempts(destroySessionSandbox)
-      .then((recovered) => {
-        if (recovered) log.info('recovered interrupted local attempt')
-      })
-      .catch((error) =>
-        log.warn('local attempt recovery failed', {
-          error: error instanceof Error ? error.message : String(error),
-        }),
+  const sweep = async () => {
+    try {
+      const recovered = await reconcileLocalAttempts(
+        await getLocalSandboxHostId(),
+        (sandboxId) => getProvider().destroySandbox(sandboxId),
       )
+      if (recovered) log.info('recovered interrupted local attempt')
+    } catch (error) {
+      log.warn('local attempt recovery failed', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
   const timer = setInterval(sweep, intervalMs)
   timer.unref?.()
   void sweep()

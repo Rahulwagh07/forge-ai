@@ -62,7 +62,7 @@ if ! jq -e --arg group "$runner_group" \
     --group-id "$endpoint_group" --protocol tcp --port 443 --source-group "$runner_group"
 fi
 
-# Keep an existing fleet running during template/bootstrap updates.
+# Read capacity before choosing whether the release bucket needs initial setup.
 error_file=$(mktemp)
 if current=$(aws autoscaling describe-auto-scaling-groups --region "$AWS_REGION" \
     --auto-scaling-group-names "forge-${ENV_NAME}-runners" \
@@ -74,11 +74,95 @@ else
   exit 1
 fi
 rm -f "$error_file"
-deploy "$current"
 
-bucket=$(aws cloudformation describe-stacks --region "$AWS_REGION" \
-  --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='ReleaseBucketName'].OutputValue" --output text)
-aws s3 cp --region "$AWS_REGION" "$DIR/runner-bootstrap.sh" \
-  "s3://$bucket/bootstrap/$bootstrap/runner-bootstrap.sh" --only-show-errors
-deploy "$DESIRED"
-echo "Runner fleet deployed: $STACK; expected worker release $(jq -r .ApprovedRunnerRelease "$RELEASE")"
+error_file=$(mktemp)
+if aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$STACK" \
+    --query 'Stacks[0].StackStatus' --output text >/dev/null 2>"$error_file"; then
+  stack_exists=true
+elif grep -q 'does not exist' "$error_file"; then
+  stack_exists=false
+else
+  cat "$error_file" >&2
+  rm -f "$error_file"
+  exit 1
+fi
+rm -f "$error_file"
+
+if [ "$stack_exists" = false ]; then
+  # Only a first-time stack creation needs zero capacity before the bucket exists.
+  deploy 0
+  bucket=$(aws cloudformation describe-stacks --region "$AWS_REGION" \
+    --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='ReleaseBucketName'].OutputValue" --output text)
+  aws s3 cp --region "$AWS_REGION" "$DIR/runner-bootstrap.sh" \
+    "s3://$bucket/bootstrap/$bootstrap/runner-bootstrap.sh" --only-show-errors
+  deploy "$DESIRED"
+else
+  # Existing stacks can upload first, even when their desired capacity is zero.
+  bucket=$(aws cloudformation describe-stacks --region "$AWS_REGION" \
+    --stack-name "$STACK" --query "Stacks[0].Outputs[?OutputKey=='ReleaseBucketName'].OutputValue" --output text)
+  aws s3 cp --region "$AWS_REGION" "$DIR/runner-bootstrap.sh" \
+    "s3://$bucket/bootstrap/$bootstrap/runner-bootstrap.sh" --only-show-errors
+  deploy "$current"
+
+  if [ "$current" -gt 0 ]; then
+    refresh_id=$(aws autoscaling start-instance-refresh --region "$AWS_REGION" \
+      --auto-scaling-group-name "$STACK" \
+      --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"SkipMatching":false,"AutoRollback":true}' \
+      --query InstanceRefreshId --output text)
+    status=Pending
+    deadline=$((SECONDS + ${FORGE_RUNNER_REFRESH_TIMEOUT_SECONDS:-1800}))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+      status=$(aws autoscaling describe-instance-refreshes --region "$AWS_REGION" \
+        --auto-scaling-group-name "$STACK" \
+        --instance-refresh-ids "$refresh_id" \
+        --query 'InstanceRefreshes[0].Status' --output text)
+      case "$status" in
+        Successful) break ;;
+        Failed|Cancelled|RollbackFailed|RollbackSuccessful)
+          echo "Runner instance refresh ended with status: $status" >&2
+          exit 1
+          ;;
+      esac
+      sleep "${FORGE_RUNNER_REFRESH_POLL_SECONDS:-15}"
+    done
+    if [ "$status" != Successful ]; then
+      echo "Timed out waiting for runner instance refresh $refresh_id" >&2
+      exit 1
+    fi
+  fi
+  deploy "$DESIRED"
+fi
+
+expected_release=$(jq -er .ApprovedRunnerRelease "$RELEASE")
+enrolled_count=0
+all_enrolled=false
+deadline=$((SECONDS + ${FORGE_RUNNER_ENROLLMENT_TIMEOUT_SECONDS:-1800}))
+while [ "$SECONDS" -lt "$deadline" ]; do
+  instance_ids=$(aws autoscaling describe-auto-scaling-groups --region "$AWS_REGION" \
+    --auto-scaling-group-names "$STACK" \
+    --query 'AutoScalingGroups[0].Instances[?LifecycleState==`InService`].InstanceId' \
+    --output text)
+  enrolled_count=0
+  all_enrolled=true
+  for instance_id in $instance_ids; do
+    [ "$instance_id" != None ] || continue
+    tags=$(aws ec2 describe-instances --region "$AWS_REGION" --instance-ids "$instance_id" \
+      --query 'Reservations[0].Instances[0].Tags' --output json)
+    enrolled_release=$(jq -r '[.[]? | select(.Key == "forge:enrolled-release") | .Value][0] // ""' <<<"$tags")
+    enrolled_boot=$(jq -r '[.[]? | select(.Key == "forge:enrolled-boot-id") | .Value][0] // ""' <<<"$tags")
+    if [ "$enrolled_release" = "$expected_release" ] && [ -n "$enrolled_boot" ]; then
+      enrolled_count=$((enrolled_count + 1))
+    else
+      all_enrolled=false
+    fi
+  done
+  if [ "$all_enrolled" = true ] && [ "$enrolled_count" -eq "$DESIRED" ]; then
+    break
+  fi
+  sleep "${FORGE_RUNNER_ENROLLMENT_POLL_SECONDS:-15}"
+done
+if [ "$all_enrolled" != true ] || [ "$enrolled_count" -ne "$DESIRED" ]; then
+  echo "Timed out waiting for $DESIRED runners to enroll release $expected_release" >&2
+  exit 1
+fi
+echo "Runner fleet deployed: $STACK; approved release enrolled on $enrolled_count runners"

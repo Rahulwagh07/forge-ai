@@ -74,25 +74,28 @@ export async function reconcileRunner(host: RunnerHost) {
  * the row in CLEANING so the next sweep retries instead of releasing the lease.
  */
 export async function reconcileLocalAttempts(
-  destroy: (sessionId: string) => Promise<void>,
+  dockerHostId: string,
+  destroy: (sandboxId: string) => Promise<void>,
 ) {
   const rows = await prisma.$queryRaw<
-    { id: string; sessionId: string; generation: number }[]
+    { id: string; sessionId: string; generation: number; sandboxContainerId: string }[]
   >`
     UPDATE "SessionAttempt" a SET "status"='CLEANING',
       "cleanupRetryAt"=timezone('UTC',clock_timestamp()) + interval '30 seconds'
     FROM "Session" s
     WHERE s."id"=a."sessionId" AND s."generation"=a."generation"
       AND a."sandboxRunnerId" IS NULL AND a."status"<>'ENDED'
-      AND (a."leaseExpiresAt"<=timezone('UTC',clock_timestamp())
-        OR (a."status"='CLEANING' AND a."cleanupRetryAt" IS NOT NULL
-          AND a."cleanupRetryAt"<=timezone('UTC',clock_timestamp())))
-    RETURNING a."id",a."sessionId",a."generation"
+      AND a."sandboxDockerHostId"=${dockerHostId}
+      AND a."sandboxContainerId" IS NOT NULL
+      AND a."leaseExpiresAt"<=timezone('UTC',clock_timestamp())
+      AND (a."status"<>'CLEANING' OR a."cleanupRetryAt" IS NULL
+        OR a."cleanupRetryAt"<=timezone('UTC',clock_timestamp()))
+    RETURNING a."id",a."sessionId",a."generation",a."sandboxContainerId"
   `
   let recovered = false
   for (const row of rows) {
     try {
-      await destroy(row.sessionId)
+      await destroy(row.sandboxContainerId)
     } catch {
       continue
     }
@@ -108,6 +111,8 @@ export async function reconcileLocalAttempts(
           generation: row.generation,
           status: 'CLEANING',
           sandboxRunnerId: null,
+          sandboxDockerHostId: dockerHostId,
+          sandboxContainerId: row.sandboxContainerId,
         },
         data: {
           status: 'ENDED',

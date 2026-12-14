@@ -160,6 +160,8 @@ model Session {
 
 model SessionAttempt {
   cleanupRetryAt DateTime?
+  sandboxDockerHostId String?
+  sandboxContainerId  String?
   id              String                @id @default(uuid()) @db.Uuid
   sessionId       String
   session         Session               @relation(fields: [sessionId], references: [id], onDelete: Restrict)
@@ -179,6 +181,7 @@ model SessionAttempt {
 
   @@unique([sessionId, generation])
   @@index([status, leaseExpiresAt])
+  @@index([sandboxDockerHostId, status, leaseExpiresAt])
 }
 
 model SessionEvent {

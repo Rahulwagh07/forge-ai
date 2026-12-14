@@ -462,6 +462,17 @@ Resources:
             Condition:
               StringEquals:
                 aws:RequestedRegion: !Ref AWS::Region
+          - Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+                ec2:ResourceTag/ForgeFleet: !Ref EnvironmentName
+              ForAllValues:StringEquals:
+                aws:TagKeys:
+                  - forge:enrolled-release
+                  - forge:enrolled-boot-id
 
   ApplicationSecretsReadPolicy:
     Type: AWS::IAM::Policy

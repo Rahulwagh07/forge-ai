@@ -62,6 +62,7 @@ interface FleetMember {
   runner: EnrolledRunnerBoot
   release: number[]
   ready: boolean
+  releaseTagged: boolean
   nextProbeAt: number
 }
 
@@ -234,6 +235,8 @@ export class RunnerFleet {
     const recorded = await recordRunnerReady(runner)
     if (!recorded) {
       log.warn('runner boot rejected by enrollment records', { instance: instanceId })
+    } else {
+      await this.tagEnrolled(instanceId, host.boot_id, releaseSha256)
     }
     return {
       instanceId,
@@ -243,6 +246,7 @@ export class RunnerFleet {
       runner,
       release,
       ready: admissible && recorded,
+      releaseTagged: recorded,
       nextProbeAt: 0,
     }
   }
@@ -256,15 +260,37 @@ export class RunnerFleet {
         { runner_id: member.runner.runnerId, boot_id: member.runner.bootId },
         member.release,
       )
+      const recorded = await recordRunnerReady(member.runner)
+      if (recorded && !member.releaseTagged) {
+        await this.tagEnrolled(member.instanceId, member.runner.bootId, member.runner.releaseSha256)
+        member.releaseTagged = true
+      }
       member.ready =
-        (await recordRunnerReady(member.runner)) &&
-        admission.active_attempts === 0 &&
-        admission.cleaning_attempts === 0
+        recorded && admission.active_attempts === 0 && admission.cleaning_attempts === 0
       return true
     } catch {
       member.ready = false
       return false
     }
+  }
+
+  private async tagEnrolled(instanceId: string, bootId: string, releaseSha256: string) {
+    await exec(
+      this.config.fleet.awsCli,
+      [
+        'ec2',
+        'create-tags',
+        '--region',
+        this.config.fleet.region,
+        '--resources',
+        instanceId,
+        '--tags',
+        `Key=forge:enrolled-release,Value=${releaseSha256}`,
+        `Key=forge:enrolled-boot-id,Value=${bootId}`,
+        '--no-cli-pager',
+      ],
+      { timeout: 15000, maxBuffer: 128 * 1024 },
+    )
   }
 
   createSandbox(lease: {
