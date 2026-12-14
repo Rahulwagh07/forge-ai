@@ -19,6 +19,7 @@ import { ERROR_PREVIEW_LENGTH } from '@/lib/constants'
 interface SessionStreamHandlers {
   setWorkspace: (status: WorkspaceStatus) => void
   setDisconnected: (value: boolean) => void
+  setFailure: (message: string | null) => void
   setStatus: (status: SessionStatus) => void
   setIsThinking: (thinking: boolean) => void
   setItems: (updater: (previous: ChatItem[]) => ChatItem[]) => void
@@ -71,6 +72,7 @@ export function useSessionStream(
             const nextStatus = data.status
             if (nextStatus !== 'RUNNING') discardPartialResponse()
             handlers.setStatus(nextStatus)
+            handlers.setFailure(nextStatus === 'FAILED' ? (data.error ?? null) : null)
             handlers.setIsThinking(nextStatus === 'RUNNING')
             // tell the sidebar so its running indicator stops
             window.dispatchEvent(
@@ -79,12 +81,7 @@ export function useSessionStream(
               }),
             )
             const error = data.error ?? ''
-            if (
-              (nextStatus === 'FAILED' ||
-                nextStatus === 'DONE' ||
-                nextStatus === 'AWAITING_INPUT') &&
-              error
-            ) {
+            if ((nextStatus === 'DONE' || nextStatus === 'AWAITING_INPUT') && error) {
               handlers.setItems((previous) => [
                 ...previous,
                 {
@@ -92,7 +89,7 @@ export function useSessionStream(
                   role: 'system',
                   kind: 'status',
                   text: error.slice(0, ERROR_PREVIEW_LENGTH),
-                  isError: nextStatus === 'FAILED',
+                  isError: false,
                 },
               ])
             }

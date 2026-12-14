@@ -1,4 +1,5 @@
-export { OpenCodeProvider } from './harness/providers/opencode/provider.ts'
+export { ProviderError } from './harness/provider.ts'
+export { ChatCompletionsProvider, OpenCodeProvider } from './harness/providers/opencode/provider.ts'
 export { runAgentLoop } from './agent-loop.ts'
 export { SYSTEM_PROMPT } from './harness/prompts/system.ts'
 export { ASK_SYSTEM_PROMPT } from './harness/prompts/ask.ts'

@@ -36,6 +36,8 @@ export function WorkspaceLayout({
   initialSteps,
   initialCursor,
   initialStatus,
+  initialFailure,
+  modelLabel,
   initialPrompt,
   mode,
   initialBranchName,
@@ -47,6 +49,8 @@ export function WorkspaceLayout({
   initialBefore: string | null
   initialSteps: StoredStep[]
   initialCursor: string
+  initialFailure: string | null
+  modelLabel: string
   initialStatus: string
   initialPrompt?: string
   mode?: string
@@ -82,6 +86,7 @@ export function WorkspaceLayout({
   const [before, setBefore] = useState(initialBefore)
   const [loading, setLoading] = useState(false)
   const [historyError, setHistoryError] = useState(false)
+  const [failure, setFailure] = useState(initialFailure)
   const [status, setStatus] = useState<SessionStatus>(initialStatus as SessionStatus)
   const [isThinking, setIsThinking] = useState(initialStatus === 'RUNNING')
   const [chunks, setChunks] = useState<TerminalChunk[]>([])
@@ -110,6 +115,7 @@ export function WorkspaceLayout({
     initialCursor,
     {
       setDisconnected,
+      setFailure,
       setWorkspace,
       setStatus,
       setIsThinking,
@@ -232,18 +238,24 @@ export function WorkspaceLayout({
           : 'Load earlier messages'}
     </button>
   ) : null
-  const label = disconnected
-    ? 'Reconnecting to live updates…'
-    : (workspace.activity ??
-      (status === 'QUEUED'
-        ? 'Queued · waiting for capacity'
-        : status === 'RUNNING'
-          ? 'Running'
-          : status === 'PAUSED'
-            ? 'Paused'
-            : null))
+  const label =
+    status === 'FAILED'
+      ? null
+      : disconnected
+        ? 'Reconnecting to live updates…'
+        : (workspace.activity ??
+          (status === 'QUEUED'
+            ? 'Queued'
+            : status === 'RUNNING'
+              ? 'Running'
+              : status === 'PAUSED'
+                ? 'Paused'
+                : null))
   const progress = (
     <div className="flex items-center gap-3 px-4 text-xs text-muted-foreground" role="status">
+      <span className="min-w-0 truncate font-medium" title={modelLabel}>
+        {modelLabel}
+      </span>
       {label ? <span>{label}</span> : null}
       {workspace.savedAt ? (
         <time dateTime={workspace.savedAt}>
@@ -269,6 +281,19 @@ export function WorkspaceLayout({
       ) : null}
     </div>
   )
+  const failureBanner =
+    status === 'FAILED' ? (
+      <div
+        role="alert"
+        className="mb-3 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger"
+      >
+        <p className="font-medium">Session failed · {modelLabel}</p>
+        <p>{failure || 'The session stopped before completion. Please retry.'}</p>
+        <a href="/" className="mt-1 inline-block underline">
+          Start a new session
+        </a>
+      </div>
+    ) : null
   async function handleSend(message: string) {
     setItems((previous) => [
       ...previous,
@@ -327,6 +352,7 @@ export function WorkspaceLayout({
         </div>
         <div className="shrink-0 pb-3">
           <div className="mx-auto w-full max-w-3xl px-4">
+            {failureBanner}
             <Composer
               status={status}
               onSend={handleSend}
@@ -383,6 +409,7 @@ export function WorkspaceLayout({
           ) : null}
           <div className="shrink-0 pb-3">
             <div className="mx-auto w-full max-w-3xl px-4">
+              {failureBanner}
               <Composer
                 status={status}
                 onSend={handleSend}

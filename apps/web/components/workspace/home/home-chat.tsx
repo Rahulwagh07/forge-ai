@@ -1,6 +1,7 @@
 'use client'
 import { useEffect, useState } from 'react'
 import { useRouter } from 'next/navigation'
+import { ModelSelect, type ModelOption } from './model-select'
 import { RepoSelect } from '@/components/workspace/home/repo-select'
 import { BranchSelect } from '@/components/workspace/home/branch-select'
 import { Welcome } from '@/components/workspace/home/welcome'
@@ -21,14 +22,17 @@ type Repo = { id: string; fullName: string; defaultBranch: string }
 
 export function HomeChat({
   repos,
+  models,
   installationId,
   userName,
 }: {
+  models: ModelOption[]
   repos: Repo[]
   installationId: string | null
   userName: string | null
 }) {
   const router = useRouter()
+  const [modelRoute, setModelRoute] = useState(models[0]!.route)
   const [mode, setMode] = useState<'ask' | 'agent'>('ask')
   const [selectedId, setSelectedId] = useState<string | null>(repos[0]?.id ?? null)
   const [infoOpen, setInfoOpen] = useState(false)
@@ -80,6 +84,7 @@ export function HomeChat({
     try {
       const data = await createSession({
         repoId: selectedId,
+        modelRoute,
         prompt: msg.trim(),
         mode: mode.toUpperCase() as 'ASK' | 'AGENT',
         baseBranch: activeBranch,
@@ -96,8 +101,8 @@ export function HomeChat({
       <div className="w-full max-w-3xl">
         <Welcome userName={userName} />
         <div className="mb-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold">Forge</span>
+          <div className="flex min-w-0 items-center gap-2">
+            <ModelSelect models={models} value={modelRoute} onChange={setModelRoute} />
           </div>
           <div className="flex rounded-full bg-muted p-1">
             <button
@@ -143,8 +148,8 @@ export function HomeChat({
     <div className="w-full max-w-3xl">
       <Welcome userName={userName} />
       <div className="mb-3 flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-semibold">Forge</span>
+        <div className="flex min-w-0 items-center gap-2">
+          <ModelSelect models={models} value={modelRoute} onChange={setModelRoute} />
         </div>
         <div className="flex rounded-full bg-muted p-1">
           <button

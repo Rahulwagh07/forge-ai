@@ -127,6 +127,8 @@ model Session {
   prompt         String
   status         SessionStatus @default(QUEUED)
   provider       ModelProvider @default(ANTHROPIC)
+  modelRoute     String?
+  failureMessage String?
   mode           SessionMode   @default(AGENT)
   sandboxId      String?
   branchName     String?

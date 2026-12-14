@@ -37,8 +37,23 @@ need() {
 }
 
 deploy_compute() {
+  local models="${FORGE_MODELS:-opencode:mimo-v2.6-flash}" hoonify_arn='' opencode_arn=''
   local foundation_out="${FOUNDATION}"
   f() { out "$foundation_out" "$1"; }
+
+  models=${models//[[:space:]]/}
+  [[ "$models" =~ ^(hoonify|opencode):[a-zA-Z0-9._:/-]+(,(hoonify|opencode):[a-zA-Z0-9._:/-]+)*$ ]] || {
+    echo "Invalid FORGE_MODELS for this ECS deployment" >&2
+    exit 1
+  }
+  if [[ ",$models" == *,hoonify:* ]]; then
+    hoonify_arn=$(f HoonifyApiKeySecretArn)
+    need HoonifyApiKeySecretArn "$hoonify_arn"
+  fi
+  if [[ ",$models" == *,opencode:* ]]; then
+    opencode_arn=$(f OpenCodeApiKeySecretArn)
+    need OpenCodeApiKeySecretArn "$opencode_arn"
+  fi
 
   # Stack resource changes run as the scoped CloudFormation service role when
   # the foundation stack provides one; otherwise they run as the caller.
@@ -135,7 +150,9 @@ deploy_compute() {
         GithubAppClientIdSecretArn="$(f GithubAppClientIdSecretArn)" \
         GithubAppClientSecretArn="$(f GithubAppClientSecretArn)" \
         GithubWebhookSecretArn="$(f GithubWebhookSecretArn)" \
-        OpenCodeApiKeySecretArn="$(f OpenCodeApiKeySecretArn)" \
+        ModelCatalog="$models" \
+        HoonifyApiKeySecretArn="$hoonify_arn" \
+        OpenCodeApiKeySecretArn="$opencode_arn" \
         RunnerCaSecretArn="$(f RunnerCaSecretArn)" \
         RunnerClientCertSecretArn="$(f RunnerClientCertSecretArn)" \
         RunnerClientKeySecretArn="$(f RunnerClientKeySecretArn)" \

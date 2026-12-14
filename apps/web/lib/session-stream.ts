@@ -20,6 +20,7 @@ interface ReplayPage {
   activity: string | null
   savedAt: string | null
   generation: number
+  failureMessage: string | null
   status: SessionStatus
   head: string
   events: CommittedEvent[]
@@ -60,7 +61,7 @@ export function readSessionStreamPage(sessionId: string, userId: string, cursor:
   const inFlight = reads.get(key)
   if (inFlight) return inFlight
   const page = prisma.$queryRaw<ReplayPage[]>`
-    SELECT s."generation", s."status", s."eventSequence"::text AS head,
+    SELECT s."generation", s."status", s."failureMessage", s."eventSequence"::text AS head,
       (SELECT CASE
          WHEN a."leaseExpiresAt"<=timezone('UTC',now()) THEN 'Recovering workspace'
          WHEN a."status"='CLEANING' THEN 'Cleaning up sandbox'

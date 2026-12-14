@@ -501,6 +501,7 @@ Resources:
               - !Ref GithubAppClientSecret
               - !Ref GithubWebhookSecret
               - !Ref OpenCodeApiKeySecret
+              - !Ref HoonifyApiKeySecret
               - !Ref RunnerCaSecret
               - !Ref RunnerClientCertSecret
               - !Ref RunnerClientKeySecret
@@ -564,6 +565,11 @@ Resources:
       GenerateSecretString:
         PasswordLength: 48
         ExcludePunctuation: true
+
+  HoonifyApiKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'forge/${EnvironmentName}/hoonify-api-key'
 
   OpenCodeApiKeySecret:
     Type: AWS::SecretsManager::Secret
@@ -977,6 +983,8 @@ Outputs:
     Value: !Ref GithubAppClientSecret
   GithubWebhookSecretArn:
     Value: !Ref GithubWebhookSecret
+  HoonifyApiKeySecretArn:
+    Value: !Ref HoonifyApiKeySecret
   OpenCodeApiKeySecretArn:
     Value: !Ref OpenCodeApiKeySecret
   RunnerCaSecretArn:

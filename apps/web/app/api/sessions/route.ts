@@ -1,3 +1,4 @@
+import { modelCatalog } from '@repo/db/model-catalog'
 import { queueFull, overloaded } from '@/lib/admission'
 import { createHash } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
@@ -63,9 +64,26 @@ export async function POST(request: NextRequest) {
     const parsed = await parseBody(request, createSessionSchema)
     if ('error' in parsed) return parsed.error
     const { repoId, prompt, provider, mode, baseBranch } = parsed.data
+    const models = modelCatalog()
+    const modelRoute = parsed.data.modelRoute ?? models[0]!.route
+    if (!models.some((option) => option.route === modelRoute)) {
+      return NextResponse.json(
+        { error: 'Model unavailable. Refresh the page and choose another model.' },
+        { status: 400 },
+      )
+    }
     const enqueueDigest = enqueueKey
       ? createHash('sha256')
-          .update(JSON.stringify([repoId, prompt, provider, mode, baseBranch ?? null]))
+          .update(
+            JSON.stringify([
+              repoId,
+              prompt,
+              provider,
+              mode,
+              baseBranch ?? null,
+              ...(parsed.data.modelRoute ? [modelRoute] : []),
+            ]),
+          )
           .digest('hex')
       : null
 
@@ -94,6 +112,7 @@ export async function POST(request: NextRequest) {
         const session = await tx.session.create({
           data: {
             prompt,
+            modelRoute,
             provider,
             mode,
             userId,

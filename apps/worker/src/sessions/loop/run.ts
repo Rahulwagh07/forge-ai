@@ -1,7 +1,8 @@
 import { prisma } from '@repo/db'
 import type { SandboxHandle } from '@repo/sandbox'
-import { ASK_SYSTEM_PROMPT, OpenCodeProvider, runAgentLoop } from '@repo/agent-core'
+import { ASK_SYSTEM_PROMPT, runAgentLoop } from '@repo/agent-core'
 import type { AgentMessage, LLMProvider, RunLoopOptions } from '@repo/agent-core'
+import { createSessionProvider } from '../model-provider.ts'
 import { env } from '../../env.ts'
 import { publishEvent } from '../../runtime/events.ts'
 import { assertActiveAttempt } from '../../runtime/attempt.ts'
@@ -40,7 +41,7 @@ interface SessionLoopSetup {
 
 export async function runAgentLoopForSession(context: AgentLoopContext): Promise<AgentLoopOutcome> {
   const { sessionId, askMode, sandbox } = context
-  const provider = createSessionProvider(sessionId)
+  const provider = createSessionProvider(sessionId, context.modelRoute)
   const { stepNumberOffset, historySteps, checkpoint } = await loadResumeHistory(sessionId)
   context.timing?.mark('historyLoaded')
   const repoMemory = await loadRepoMemory(sandbox)
@@ -107,14 +108,6 @@ export async function runAgentLoopForSession(context: AgentLoopContext): Promise
   })
 
   return { result, commitRequested: setup.loopState.commitRequested }
-}
-
-function createSessionProvider(sessionId: string): OpenCodeProvider {
-  return new OpenCodeProvider({
-    sessionId,
-    credentials: { OPENCODE_API_KEY: env.OPENCODE_API_KEY },
-    baseURL: env.FORGE_E2E_MODEL_URL,
-  })
 }
 
 function buildLoopOptions(setup: SessionLoopSetup): RunLoopOptions {
