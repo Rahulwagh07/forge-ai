@@ -2,7 +2,7 @@ name: deploy-staging
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - 'apps/**'
       - 'packages/**'
