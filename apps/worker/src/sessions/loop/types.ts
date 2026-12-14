@@ -5,6 +5,7 @@ import type { WorkspaceCheckpoints } from '../../sandbox/checkpoint.ts'
 import type { FirecrackerStartupTiming } from '../../runtime/startup-timing.ts'
 
 export interface AgentLoopContext {
+  modelRoute: string | null
   sessionId: string
   prompt: string
   askMode: boolean

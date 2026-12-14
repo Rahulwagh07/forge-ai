@@ -133,7 +133,16 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
               }
               generation = page.generation
               if (lastStatus !== page.status) {
-                if (!send(dataFrame({ type: 'status', status: page.status }))) return
+                if (
+                  !send(
+                    dataFrame({
+                      type: 'status',
+                      status: page.status,
+                      error: page.status === 'FAILED' ? page.failureMessage : undefined,
+                    }),
+                  )
+                )
+                  return
                 lastStatus = page.status
               }
             }

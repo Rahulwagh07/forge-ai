@@ -34,7 +34,18 @@ if operation == ["cloudformation", "describe-stacks"]:
         key = re.search("OutputKey=='([^']+)'", query)[1]
         print({"AppSubnets": "subnet-a,subnet-b",
                "MigrationSecurityGroupId": "sg-migration",
-               "MigrationTaskDefinitionArn": "arn:migration"}.get(key, "fixture"))
+               "MigrationTaskDefinitionArn": "arn:migration",
+               "HoonifyApiKeySecretArn": "arn:secret:hoonify",
+               "OpenCodeApiKeySecretArn": "arn:secret:opencode"}.get(key, "fixture"))
+elif operation == ["secretsmanager", "describe-secret"]:
+    secret_id = args[args.index("--secret-id") + 1]
+    failures = set(filter(None, os.environ.get("SECRET_LOOKUP_FAILURES", "").split(",")))
+    if secret_id in failures:
+        print("AccessDenied: not authorized", file=sys.stderr)
+        sys.exit(1)
+    unpopulated = set(filter(None, os.environ.get("UNPOPULATED_SECRETS", "").split(",")))
+    print("{}" if secret_id in unpopulated
+          else json.dumps({"version-id": ["AWSCURRENT"]}))
 elif operation == ["ecs", "describe-task-definition"]:
     print(json.dumps({"family": "migration", "revision": 1,
         "taskDefinitionArn": "arn:old", "status": "ACTIVE",
@@ -52,7 +63,7 @@ elif operation == ["ecs", "describe-tasks"]:
 
 
 class DeployStagingTests(unittest.TestCase):
-    def rollout(self, scenario):
+    def rollout(self, scenario, extra_env=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             aws = root / "aws"
@@ -65,6 +76,7 @@ class DeployStagingTests(unittest.TestCase):
                 ["bash", str(script), "compute"],
                 env={
                     **os.environ,
+                    **(extra_env or {}),
                     "PATH": f"{root}:{os.environ['PATH']}",
                     "SCENARIO": scenario,
                     "AWS_CALLS": str(calls_file),
@@ -77,7 +89,11 @@ class DeployStagingTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            calls = [json.loads(line) for line in calls_file.read_text().splitlines()]
+            calls = (
+                [json.loads(line) for line in calls_file.read_text().splitlines()]
+                if calls_file.exists()
+                else []
+            )
             return result, calls
 
     def test_bootstrap_migrates_before_starting_services(self):
@@ -115,6 +131,77 @@ class DeployStagingTests(unittest.TestCase):
                 deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]
                 self.assertEqual(len(deploys), 1)
                 self.assertIn("WebDesiredCount=0", deploys[0])
+
+    def test_model_catalog_follows_application_route_rules(self):
+        invalid = [
+            "hoonify:/foo",
+            "hoonify:" + "a" * 161,
+            "hoonify:model,,opencode:other",
+            "hoonify:model,",
+            "hoonify:-model",
+            "HOONIFY:model",
+        ]
+        for models in invalid:
+            with self.subTest(models=models):
+                result, calls = self.rollout("update", {"FORGE_MODELS": models})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid FORGE_MODELS", result.stderr)
+                self.assertFalse(
+                    any(c[:2] == ["cloudformation", "deploy"] for c in calls)
+                )
+
+        for models in ("hoonify:" + "a" * 160, "opencode:mimo-v2.6-flash"):
+            with self.subTest(models=models):
+                result, calls = self.rollout("update", {"FORGE_MODELS": models})
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_model_catalog_keeps_credentials_for_saved_sessions(self):
+        result, calls = self.rollout(
+            "update", {"FORGE_MODELS": "hoonify:glm-5,opencode:mimo-v2.6-flash"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
+        self.assertIn("ModelCatalog=hoonify:glm-5,opencode:mimo-v2.6-flash", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=arn:secret:hoonify", deploy)
+        self.assertIn("OpenCodeApiKeySecretArn=arn:secret:opencode", deploy)
+
+        result, calls = self.rollout("update", {"FORGE_MODELS": "hoonify:glm-5"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
+        self.assertIn("ModelCatalog=hoonify:glm-5", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=arn:secret:hoonify", deploy)
+        self.assertIn("OpenCodeApiKeySecretArn=arn:secret:opencode", deploy)
+
+    def test_unpopulated_secrets_are_omitted_unless_catalog_needs_them(self):
+        env = {
+            "FORGE_MODELS": "opencode:mimo-v2.6-flash",
+            "UNPOPULATED_SECRETS": "arn:secret:hoonify",
+        }
+        result, calls = self.rollout("update", env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
+        self.assertIn("OpenCodeApiKeySecretArn=arn:secret:opencode", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=", deploy)
+
+        result, calls = self.rollout(
+            "update",
+            {"FORGE_MODELS": "hoonify:glm-5",
+             "UNPOPULATED_SECRETS": "arn:secret:hoonify"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing required value: HoonifyApiKeySecretArn", result.stderr)
+        self.assertFalse(any(c[:2] == ["cloudformation", "deploy"] for c in calls))
+
+    def test_secret_lookup_failures_abort_the_deploy(self):
+        # A failed lookup must not silently drop a credential saved sessions need.
+        result, calls = self.rollout(
+            "update",
+            {"FORGE_MODELS": "hoonify:glm-5",
+             "SECRET_LOOKUP_FAILURES": "arn:secret:opencode"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to inspect secret arn:secret:opencode", result.stderr)
+        self.assertFalse(any(c[:2] == ["cloudformation", "deploy"] for c in calls))
 
     def test_access_denial_is_not_treated_as_a_missing_stack(self):
         result, calls = self.rollout("access-denied")

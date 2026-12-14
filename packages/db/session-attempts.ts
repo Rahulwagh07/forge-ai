@@ -71,7 +71,12 @@ export async function claimSessionAttempt(
       await tx.$executeRaw`UPDATE "User" SET "lastDispatchAt"=timezone('UTC',clock_timestamp()) WHERE "id"=${owner.id}`
     const { generation } = await tx.session.update({
       where: { id: session.id },
-      data: { status: 'RUNNING', generation: { increment: 1 }, lastActiveAt: new Date() },
+      data: {
+        status: 'RUNNING',
+        failureMessage: null,
+        generation: { increment: 1 },
+        lastActiveAt: new Date(),
+      },
       select: { generation: true },
     })
     const [clock] = await tx.$queryRaw<{ expiry: Date }[]>`

@@ -37,8 +37,55 @@ need() {
 }
 
 deploy_compute() {
+  local models="${FORGE_MODELS:-opencode:mimo-v2.6-flash}" hoonify_arn='' opencode_arn=''
   local foundation_out="${FOUNDATION}"
   f() { out "$foundation_out" "$1"; }
+
+  models=${models//[[:space:]]/}
+  # Route rules mirror parseModel in packages/db/model-catalog.ts so a catalog
+  # the application rejects can never reach the tasks.
+  [[ "$models" =~ ^(hoonify|opencode):[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}(,(hoonify|opencode):[A-Za-z0-9][A-Za-z0-9._:/-]{0,159})*$ ]] || {
+    echo "Invalid FORGE_MODELS for this ECS deployment" >&2
+    exit 1
+  }
+  # Saved sessions keep their provider route after the picker catalog changes,
+  # so inject every populated provider secret the foundation supplies, not only
+  # the providers in FORGE_MODELS. Secrets Manager secrets start unpopulated
+  # and ECS refuses to start a task whose secret has no AWSCURRENT version, so
+  # unpopulated secrets must be omitted entirely. A failed lookup is not proof
+  # of an empty secret: abort rather than risk dropping a working credential.
+  secret_populated() {
+    local arn=$1 stages status
+    [ -n "$arn" ] || return 1
+    if ! stages=$(aws secretsmanager describe-secret --region "$AWS_REGION" \
+        --secret-id "$arn" --query 'VersionIdsToStages' --output json); then
+      echo "Failed to inspect secret $arn" >&2
+      exit 1
+    fi
+    jq -e '(. // {}) | to_entries | any(.value | index("AWSCURRENT"))' \
+      <<<"$stages" >/dev/null
+    status=$?
+    if [ "$status" -eq 1 ]; then
+      return 1
+    fi
+    if [ "$status" -ne 0 ]; then
+      echo "Failed to inspect secret $arn" >&2
+      exit 1
+    fi
+    return 0
+  }
+  hoonify_arn=$(f HoonifyApiKeySecretArn)
+  opencode_arn=$(f OpenCodeApiKeySecretArn)
+  [ "$hoonify_arn" = None ] && hoonify_arn=''
+  [ "$opencode_arn" = None ] && opencode_arn=''
+  secret_populated "$hoonify_arn" || hoonify_arn=''
+  secret_populated "$opencode_arn" || opencode_arn=''
+  if [[ ",$models" == *,hoonify:* ]]; then
+    need HoonifyApiKeySecretArn "$hoonify_arn"
+  fi
+  if [[ ",$models" == *,opencode:* ]]; then
+    need OpenCodeApiKeySecretArn "$opencode_arn"
+  fi
 
   # Stack resource changes run as the scoped CloudFormation service role when
   # the foundation stack provides one; otherwise they run as the caller.
@@ -135,7 +182,9 @@ deploy_compute() {
         GithubAppClientIdSecretArn="$(f GithubAppClientIdSecretArn)" \
         GithubAppClientSecretArn="$(f GithubAppClientSecretArn)" \
         GithubWebhookSecretArn="$(f GithubWebhookSecretArn)" \
-        OpenCodeApiKeySecretArn="$(f OpenCodeApiKeySecretArn)" \
+        ModelCatalog="$models" \
+        HoonifyApiKeySecretArn="$hoonify_arn" \
+        OpenCodeApiKeySecretArn="$opencode_arn" \
         RunnerCaSecretArn="$(f RunnerCaSecretArn)" \
         RunnerClientCertSecretArn="$(f RunnerClientCertSecretArn)" \
         RunnerClientKeySecretArn="$(f RunnerClientKeySecretArn)" \

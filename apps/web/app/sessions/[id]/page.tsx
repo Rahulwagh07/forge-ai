@@ -1,5 +1,6 @@
 import { getSession } from '@/auth'
 import { notFound, redirect } from 'next/navigation'
+import { legacyModel, parseModel } from '@repo/db/model-catalog'
 import { prisma } from '@repo/db'
 import { WorkspaceLayout } from '@/components/workspace/shell/workspace-layout'
 import { ownedSessionScope } from '@/lib/auth-guards'
@@ -34,6 +35,7 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
   if (!dbSession) {
     notFound()
   }
+  const model = parseModel(dbSession.modelRoute ?? legacyModel)
   const { steps, before } = historyPage(dbSession.steps)
   const initialDiffFiles = dbSession.diffFiles.map(diffFileMetaFromRow)
 
@@ -56,6 +58,8 @@ export default async function SessionPage({ params }: { params: Promise<{ id: st
         initialSteps={steps as StoredStep[]}
         initialBefore={before ?? null}
         initialCursor={dbSession.eventSequence.toString()}
+        modelLabel={`${model.name} · ${model.model}`}
+        initialFailure={dbSession.failureMessage}
         initialStatus={dbSession.status}
         initialPrompt={dbSession.prompt}
         mode={dbSession.mode}

@@ -274,6 +274,7 @@ jobs:
           FORGE_WORKER_IMAGE_URI: ${{ steps.images.outputs.worker }}
           FORGE_CERTIFICATE_ARN: ${{ vars.FORGE_CERTIFICATE_ARN }}
           FORGE_DOMAIN_NAME: ${{ vars.FORGE_DOMAIN_NAME }}
+          FORGE_MODELS: ${{ vars.FORGE_MODELS }}
           FORGE_PUBLICATION_TARGET: ${{ vars.FORGE_PUBLICATION_TARGET }}
           FORGE_ALARM_EMAIL: ${{ vars.FORGE_ALARM_EMAIL }}
         run: bash infra/aws/deploy-staging.sh all

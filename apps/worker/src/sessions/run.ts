@@ -1,3 +1,4 @@
+import { ProviderError } from '@repo/agent-core'
 import { prisma } from '@repo/db'
 import type { Prisma } from '@repo/db'
 import {
@@ -21,12 +22,7 @@ import { commitProgress, publishEvent } from '../runtime/events.ts'
 import { WorkspaceCheckpointError, WorkspaceCheckpoints } from '../sandbox/checkpoint.ts'
 import type { CheckpointStore } from '../sandbox/checkpoint-store.ts'
 import type { FirecrackerStartupTiming } from '../runtime/startup-timing.ts'
-import {
-  requireAttempt,
-  assertActiveAttempt,
-  requireAttemptCleanup,
-  writeAttempt,
-} from '../runtime/attempt.ts'
+import { requireAttempt, assertActiveAttempt, requireAttemptCleanup } from '../runtime/attempt.ts'
 import { log } from '../runtime/log.ts'
 import { getChangeStats, ensureBaseBranch } from '../sandbox/git/index.ts'
 import {
@@ -125,6 +121,7 @@ export async function runSession(
     log.info('running agent loop', { sessionId })
     const { result: loopResult, commitRequested } = await runAgentLoopForSession({
       sessionId,
+      modelRoute: session.modelRoute,
       prompt: session.prompt,
       askMode,
       baseBranch: resources.baseBranch,
@@ -420,33 +417,37 @@ async function failSession(
   sandbox: SandboxHandle | undefined,
   error: unknown,
 ): Promise<never> {
+  const failureMessage =
+    error instanceof ProviderError
+      ? error.message
+      : error instanceof WorkspaceCheckpointError
+        ? error.operation === 'restore'
+          ? 'Forge could not restore the saved workspace. No tools ran in the new VM.'
+          : 'Forge could not save the latest edits. Any previously verified workspace checkpoint is still available.'
+        : 'The session failed. Please retry.'
   log.error('session failed', {
     sessionId,
     error: redactFor(sessionId, error instanceof Error ? error.message : String(error)),
   })
-  await destroySandbox(sessionId, sandbox).catch(async (cleanupError) => {
-    log.warn('session cleanup destroy failed', {
+  try {
+    await commitProgress(
       sessionId,
-      error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      { type: 'status', status: 'FAILED', error: failureMessage },
+      (tx) =>
+        tx.session.update({
+          where: { id: sessionId, status: { not: 'QUEUED' } },
+          data: { status: 'FAILED', completedAt: new Date(), failureMessage },
+        }),
+    )
+  } finally {
+    await destroySandbox(sessionId, sandbox).catch(async (cleanupError) => {
+      log.warn('session cleanup destroy failed', {
+        sessionId,
+        error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError),
+      })
+      await requireAttemptCleanup(sessionId)
     })
-    await requireAttemptCleanup(sessionId)
-  })
-  await writeAttempt(sessionId, (tx) =>
-    tx.session.updateMany({
-      where: { id: sessionId, status: { not: 'QUEUED' } },
-      data: { status: 'FAILED', completedAt: new Date() },
-    }),
-  )
-  await publishEvent(sessionId, {
-    type: 'status',
-    status: 'FAILED',
-    error:
-      error instanceof WorkspaceCheckpointError
-        ? error.operation === 'restore'
-          ? 'Forge could not restore the saved workspace. No tools ran in the new VM.'
-          : 'Forge could not save the latest edits. Any previously verified workspace checkpoint is still available.'
-        : 'The session failed. Please retry.',
-  })
+  }
   throw error
 }
 

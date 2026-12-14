@@ -41,7 +41,13 @@ export function sessionStreamUrl(sessionId: string, cursor: string): string {
 }
 
 export function createSession(
-  input: { repoId: string; prompt: string; mode: 'ASK' | 'AGENT'; baseBranch?: string },
+  input: {
+    repoId: string
+    prompt: string
+    mode: 'ASK' | 'AGENT'
+    modelRoute: string
+    baseBranch?: string
+  },
   idempotencyKey = crypto.randomUUID(),
 ): Promise<{ sessionId: string; status: string }> {
   return request(API.sessions, {

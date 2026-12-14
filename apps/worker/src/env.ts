@@ -13,7 +13,8 @@ const envSchema = z.object({
   COMPACTION_KEEP_TOKENS: positiveInt(20000),
   SANDBOX_REAPER_INTERVAL_MS: positiveInt(60_000),
   SANDBOX_IDLE_TIMEOUT_MS: positiveInt(5 * 60 * 1000),
-  OPENCODE_API_KEY: z.string().min(1),
+  OPENCODE_API_KEY: z.string().min(1).optional(),
+  HOONIFY_API_KEY: z.string().min(1).optional(),
   FORGE_E2E_MODEL_URL: z.url().optional(),
 })
 

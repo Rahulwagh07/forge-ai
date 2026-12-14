@@ -67,8 +67,15 @@ Parameters:
     Type: String
   GithubWebhookSecretArn:
     Type: String
+  ModelCatalog:
+    Type: String
+    Default: opencode:mimo-v2.6-flash
+  HoonifyApiKeySecretArn:
+    Type: String
+    Default: ''
   OpenCodeApiKeySecretArn:
     Type: String
+    Default: ''
   RunnerCaSecretArn:
     Type: String
   RunnerClientCertSecretArn:
@@ -107,6 +114,10 @@ Parameters:
     Default: 1
     MinValue: 0
     MaxValue: 2
+Conditions:
+  HasHoonify: !Not [!Equals [!Ref HoonifyApiKeySecretArn, '']]
+  HasOpenCode: !Not [!Equals [!Ref OpenCodeApiKeySecretArn, '']]
+
 Resources:
   Cluster:
     Type: AWS::ECS::Cluster
@@ -258,6 +269,8 @@ Resources:
           Environment:
             - Name: NODE_ENV
               Value: production
+            - Name: FORGE_MODELS
+              Value: !Ref ModelCatalog
             - Name: NEXTAUTH_URL
               Value: !Sub 'https://${DomainName}'
             - Name: REDIS_URL
@@ -344,8 +357,14 @@ Resources:
           Secrets:
             - Name: DATABASE_URL
               ValueFrom: !Ref DatabaseUrlSecretArn
-            - Name: OPENCODE_API_KEY
-              ValueFrom: !Ref OpenCodeApiKeySecretArn
+            - !If
+              - HasHoonify
+              - { Name: HOONIFY_API_KEY, ValueFrom: !Ref HoonifyApiKeySecretArn }
+              - !Ref AWS::NoValue
+            - !If
+              - HasOpenCode
+              - { Name: OPENCODE_API_KEY, ValueFrom: !Ref OpenCodeApiKeySecretArn }
+              - !Ref AWS::NoValue
             - Name: GITHUB_APP_ID
               ValueFrom: !Ref GithubAppIdSecretArn
             - Name: GITHUB_APP_PRIVATE_KEY

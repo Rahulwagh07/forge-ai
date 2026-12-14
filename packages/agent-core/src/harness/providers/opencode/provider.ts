@@ -21,24 +21,24 @@ export interface CredentialInput {
   OPENCODE_API_KEY?: string
 }
 
-export class OpenCodeProvider implements LLMProvider {
+export class ChatCompletionsProvider implements LLMProvider {
   private readonly client: OpenAI
   private readonly maxRetries: number
   readonly modelId: string
   readonly contextWindow: number
 
   constructor(opts: {
-    credentials: CredentialInput
+    apiKey: string
+    baseURL: string
+    model: string
+    contextWindow?: number
     timeoutMs?: number
     maxRetries?: number
     sessionId?: string
-    baseURL?: string
   }) {
-    const apiKey = opts.credentials.OPENCODE_API_KEY
-    if (!apiKey) throw new Error('[agent-core] no LLM credentials: set OPENCODE_API_KEY')
     this.client = new OpenAI({
-      apiKey,
-      baseURL: opts.baseURL ?? OPENCODE_GO_BASE_URL,
+      apiKey: opts.apiKey,
+      baseURL: opts.baseURL,
       timeout: opts.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS,
       maxRetries: 0,
       defaultHeaders:
@@ -50,8 +50,8 @@ export class OpenCodeProvider implements LLMProvider {
           : undefined,
     })
     this.maxRetries = opts.maxRetries ?? DEFAULT_PROVIDER_MAX_RETRIES
-    this.modelId = OPENCODE_GO_DEFAULT_MODEL
-    this.contextWindow = DEFAULT_CONTEXT_WINDOW
+    this.modelId = opts.model
+    this.contextWindow = opts.contextWindow ?? DEFAULT_CONTEXT_WINDOW
   }
 
   async runStep(
@@ -138,5 +138,25 @@ export class OpenCodeProvider implements LLMProvider {
       if (emittedText) throw new ProviderError('server', 'Model stream interrupted after output')
       throw toProviderError(err)
     }
+  }
+}
+
+export class OpenCodeProvider extends ChatCompletionsProvider {
+  constructor(opts: {
+    credentials: CredentialInput
+    timeoutMs?: number
+    maxRetries?: number
+    sessionId?: string
+    baseURL?: string
+    model?: string
+  }) {
+    const apiKey = opts.credentials.OPENCODE_API_KEY
+    if (!apiKey) throw new ProviderError('auth', 'OpenCode credentials unavailable')
+    super({
+      ...opts,
+      apiKey,
+      baseURL: opts.baseURL ?? OPENCODE_GO_BASE_URL,
+      model: opts.model ?? OPENCODE_GO_DEFAULT_MODEL,
+    })
   }
 }

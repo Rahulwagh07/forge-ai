@@ -1,3 +1,4 @@
+import { modelCatalog } from '@repo/db/model-catalog'
 import { queueFull, overloaded } from '@/lib/admission'
 import { createHash } from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
@@ -63,11 +64,43 @@ export async function POST(request: NextRequest) {
     const parsed = await parseBody(request, createSessionSchema)
     if ('error' in parsed) return parsed.error
     const { repoId, prompt, provider, mode, baseBranch } = parsed.data
+    const models = modelCatalog()
+    const modelRoute = parsed.data.modelRoute ?? models[0]!.route
     const enqueueDigest = enqueueKey
       ? createHash('sha256')
-          .update(JSON.stringify([repoId, prompt, provider, mode, baseBranch ?? null]))
+          .update(
+            JSON.stringify([
+              repoId,
+              prompt,
+              provider,
+              mode,
+              baseBranch ?? null,
+              ...(parsed.data.modelRoute ? [modelRoute] : []),
+            ]),
+          )
           .digest('hex')
       : null
+
+    // Replay a saved request before applying current catalog rules: a retry
+    // must still resolve its session after the model leaves FORGE_MODELS.
+    if (enqueueDigest) {
+      const prior = await prisma.session.findFirst({
+        where: { ...ownedSessionScope(userId), enqueueKey },
+        select: { id: true, status: true, enqueueDigest: true },
+      })
+      if (prior) {
+        return prior.enqueueDigest === enqueueDigest
+          ? NextResponse.json({ sessionId: prior.id, status: prior.status })
+          : NextResponse.json({ error: 'Idempotency key is already in use' }, { status: 409 })
+      }
+    }
+
+    if (!models.some((option) => option.route === modelRoute)) {
+      return NextResponse.json(
+        { error: 'Model unavailable. Refresh the page and choose another model.' },
+        { status: 400 },
+      )
+    }
 
     const repo = await prisma.repo.findFirst({
       where: { id: repoId, ...ownedRepoScope(userId) },
@@ -94,6 +127,7 @@ export async function POST(request: NextRequest) {
         const session = await tx.session.create({
           data: {
             prompt,
+            modelRoute,
             provider,
             mode,
             userId,
