@@ -194,11 +194,9 @@ async function publish(p: Publication) {
       const tree = await github('/git/trees/' + parent.tree.sha + '?recursive=1')
       check(tree.truncated === false && tree.sha === parent.tree.sha && tree.tree.length <= 8192)
       const entries = new Map<string, { sha: string; mode: string }>()
-      for (const entry of tree.tree) {
-        check(!/^\.github\/workflows(?:\/|$)/i.test(entry.path))
-        entries.set(entry.path, entry)
-      }
+      for (const entry of tree.tree) entries.set(entry.path, entry)
       const edits = files.map((f) => {
+        check(!/^\.github\/workflows(?:\/|$)/i.test(f.path))
         const entry = entries.get(f.path)
         check(
           f.status === 'created'

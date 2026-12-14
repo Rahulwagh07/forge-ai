@@ -139,9 +139,7 @@ export class RunnerFleet {
   /** Returns claim descriptors for runners that just reported readiness. */
   async claimable(): Promise<EnrolledRunnerBoot[]> {
     await this.refresh()
-    return [...this.members.values()]
-      .filter((m) => m.ready)
-      .map((m) => m.runner)
+    return [...this.members.values()].filter((m) => m.ready).map((m) => m.runner)
   }
 
   async refresh() {
@@ -192,7 +190,18 @@ export class RunnerFleet {
     }
     const host = { runner_id: status.host.runner_id, boot_id: status.host.boot_id }
     const release = [...status.release_sha256]
-    const admission = await connection.admission(host, release)
+    // A runner that refuses admission (draining or holding unfinished attempts)
+    // stays enrolled so reconcile can still reach it for cleanup.
+    let admissible = false
+    try {
+      const admission = await connection.admission(host, release)
+      admissible = admission.active_attempts === 0 && admission.cleaning_attempts === 0
+    } catch (error) {
+      log.warn('runner admission unavailable; retaining for cleanup', {
+        instance: instanceId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
     const runner: EnrolledRunnerBoot = {
       runnerId: host.runner_id,
       bootId: host.boot_id,
@@ -204,10 +213,9 @@ export class RunnerFleet {
         id: instanceId,
       },
     }
-    const ready = await recordRunnerReady(runner)
-    if (!ready) {
+    const recorded = await recordRunnerReady(runner)
+    if (!recorded) {
       log.warn('runner boot rejected by enrollment records', { instance: instanceId })
-      return undefined
     }
     return {
       instanceId,
@@ -216,7 +224,7 @@ export class RunnerFleet {
       connection,
       runner,
       release,
-      ready: admission.active_attempts === 0 && admission.cleaning_attempts === 0,
+      ready: admissible && recorded,
       nextProbeAt: 0,
     }
   }
@@ -268,9 +276,7 @@ export class RunnerFleet {
   }
 
   releaseFor(lease: { firecracker?: { releaseSha256: string } }) {
-    return lease.firecracker
-      ? [...Buffer.from(lease.firecracker.releaseSha256, 'hex')]
-      : undefined
+    return lease.firecracker ? [...Buffer.from(lease.firecracker.releaseSha256, 'hex')] : undefined
   }
 
   async cleanup(
@@ -316,7 +322,9 @@ export class RunnerFleet {
   }
 
   concurrency() {
-    return Math.max(1, [...this.members.values()].filter((m) => m.ready).length)
+    // Total enrolled capacity, including runners busy with attempts; claimable()
+    // separately filters to runners that can accept new work.
+    return Math.max(1, this.members.size)
   }
 }
 

@@ -61,7 +61,8 @@ export async function tryCompactLoop(
   try {
     const compactionResult = await compaction.summarize({
       tokensBefore,
-      firstKeptStepNumber: recentMessages[0]?.transcriptStep,
+      firstKeptStepNumber: recentMessages.find((m) => m.transcriptStep !== undefined)
+        ?.transcriptStep,
       messagesToSummarize,
       previousSummary: state.previousSummary,
       fileOps: cumulativeFileOps,

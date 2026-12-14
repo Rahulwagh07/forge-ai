@@ -137,9 +137,8 @@ export class RunnerConnection {
       { scope: 'enrollment' },
       { signal: AbortSignal.timeout(2000) },
     )
-    return enrollmentStatus.parse(
-      JSON.parse((await read(response, MAX_FRAME)).toString('utf8')),
-    ).body
+    return enrollmentStatus.parse(JSON.parse((await read(response, MAX_FRAME)).toString('utf8')))
+      .body
   }
   async drainBoot(
     host: FirecrackerBinding['host'],
@@ -223,12 +222,25 @@ export class RunnerConnection {
 
 /** Uses the private runner API for an already issued reservation. */
 export class FirecrackerClient extends RunnerConnection {
+  // The guest agent serves one operation at a time; queue guest-bound calls so
+  // parallel tool batches wait their turn instead of failing with Busy.
+  private guestTail: Promise<void> = Promise.resolve()
+
   constructor(
     endpoint: string | RunnerTlsEndpoint,
     privateKey: KeyObject,
     private readonly binding: FirecrackerBinding,
   ) {
     super(endpoint, privateKey)
+  }
+
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.guestTail.then(operation)
+    this.guestTail = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
   }
   async create(
     operationId: string,
@@ -284,6 +296,10 @@ export class FirecrackerClient extends RunnerConnection {
   }
 
   async execute(argv: string[], options: FirecrackerCommandOptions) {
+    return this.serialize(() => this.executeNow(argv, options))
+  }
+
+  private async executeNow(argv: string[], options: FirecrackerCommandOptions) {
     const operationId = options.operationId ?? randomUUID()
     const response = await this.call(
       '/v1/guest/execute',
@@ -401,13 +417,15 @@ export class FirecrackerClient extends RunnerConnection {
     operationId: string = randomUUID(),
     signal?: AbortSignal,
   ) {
-    return read(
-      await this.call(
-        path,
-        { binding: this.binding, operation_id: operationId, payload },
-        { signal },
+    return this.serialize(async () =>
+      read(
+        await this.call(
+          path,
+          { binding: this.binding, operation_id: operationId, payload },
+          { signal },
+        ),
+        limit,
       ),
-      limit,
     )
   }
 }
