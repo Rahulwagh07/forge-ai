@@ -31,8 +31,8 @@ COPY packages/typescript-config/package.json packages/typescript-config/package.
 RUN bun install --frozen-lockfile
 
 COPY . .
-ENV DATABASE_URL=postgresql://build:build@localhost:5432/build
-RUN bun run --cwd packages/db generate
+RUN DATABASE_URL=postgresql://build:build@localhost:5432/build \
+    bun run --cwd packages/db generate
 
 WORKDIR /app/apps/worker
 ENTRYPOINT ["/bin/bash", "/app/apps/worker/entrypoint.sh"]
