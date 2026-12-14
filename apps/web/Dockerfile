@@ -14,6 +14,7 @@ RUN curl -fsSL "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERS
     && echo "${BUN_SHA256}  /tmp/bun.zip" | sha256sum -c - \
     && unzip -q /tmp/bun.zip -d /tmp \
     && install -m 0755 /tmp/bun-linux-x64/bun /usr/local/bin/bun \
+    && ln -s bun /usr/local/bin/bunx \
     && rm -rf /tmp/bun.zip /tmp/bun-linux-x64
 
 WORKDIR /app
