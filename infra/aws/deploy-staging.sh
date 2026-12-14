@@ -52,16 +52,27 @@ deploy_compute() {
   # so inject every populated provider secret the foundation supplies, not only
   # the providers in FORGE_MODELS. Secrets Manager secrets start unpopulated
   # and ECS refuses to start a task whose secret has no AWSCURRENT version, so
-  # unpopulated secrets must be omitted entirely.
+  # unpopulated secrets must be omitted entirely. A failed lookup is not proof
+  # of an empty secret: abort rather than risk dropping a working credential.
   secret_populated() {
-    local arn=$1 stages
+    local arn=$1 stages status
     [ -n "$arn" ] || return 1
-    stages=$(aws secretsmanager describe-secret --region "$AWS_REGION" \
-      --secret-id "$arn" --query 'VersionIdsToStages' --output json) || {
-      echo "Cannot describe secret $arn; treating it as unpopulated" >&2
+    if ! stages=$(aws secretsmanager describe-secret --region "$AWS_REGION" \
+        --secret-id "$arn" --query 'VersionIdsToStages' --output json); then
+      echo "Failed to inspect secret $arn" >&2
+      exit 1
+    fi
+    jq -e '(. // {}) | to_entries | any(.value | index("AWSCURRENT"))' \
+      <<<"$stages" >/dev/null
+    status=$?
+    if [ "$status" -eq 1 ]; then
       return 1
-    }
-    jq -e '(. // {}) | to_entries | any(.value | index("AWSCURRENT"))' <<<"$stages" >/dev/null
+    fi
+    if [ "$status" -ne 0 ]; then
+      echo "Failed to inspect secret $arn" >&2
+      exit 1
+    fi
+    return 0
   }
   hoonify_arn=$(f HoonifyApiKeySecretArn)
   opencode_arn=$(f OpenCodeApiKeySecretArn)

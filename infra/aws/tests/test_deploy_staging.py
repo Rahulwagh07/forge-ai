@@ -39,6 +39,10 @@ if operation == ["cloudformation", "describe-stacks"]:
                "OpenCodeApiKeySecretArn": "arn:secret:opencode"}.get(key, "fixture"))
 elif operation == ["secretsmanager", "describe-secret"]:
     secret_id = args[args.index("--secret-id") + 1]
+    failures = set(filter(None, os.environ.get("SECRET_LOOKUP_FAILURES", "").split(",")))
+    if secret_id in failures:
+        print("AccessDenied: not authorized", file=sys.stderr)
+        sys.exit(1)
     unpopulated = set(filter(None, os.environ.get("UNPOPULATED_SECRETS", "").split(",")))
     print("{}" if secret_id in unpopulated
           else json.dumps({"version-id": ["AWSCURRENT"]}))
@@ -186,6 +190,17 @@ class DeployStagingTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Missing required value: HoonifyApiKeySecretArn", result.stderr)
+        self.assertFalse(any(c[:2] == ["cloudformation", "deploy"] for c in calls))
+
+    def test_secret_lookup_failures_abort_the_deploy(self):
+        # A failed lookup must not silently drop a credential saved sessions need.
+        result, calls = self.rollout(
+            "update",
+            {"FORGE_MODELS": "hoonify:glm-5",
+             "SECRET_LOOKUP_FAILURES": "arn:secret:opencode"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Failed to inspect secret arn:secret:opencode", result.stderr)
         self.assertFalse(any(c[:2] == ["cloudformation", "deploy"] for c in calls))
 
     def test_access_denial_is_not_treated_as_a_missing_stack(self):
