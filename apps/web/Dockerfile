@@ -25,9 +25,8 @@ COPY packages/typescript-config/package.json packages/typescript-config/package.
 RUN bun install --frozen-lockfile
 
 COPY . .
-RUN bun run --cwd packages/db generate
 
-# Placeholder env for build-time page data collection only; real values come from ECS secrets at runtime.
+# Placeholder env for build-time codegen and page data collection only; real values come from ECS secrets at runtime.
 ENV DATABASE_URL=postgresql://build:build@localhost:5432/build \
     REDIS_URL=redis://localhost:6379 \
     NEXTAUTH_SECRET=build-time-placeholder-secret-0123456789abcdef \
@@ -38,6 +37,8 @@ ENV DATABASE_URL=postgresql://build:build@localhost:5432/build \
     GITHUB_APP_PRIVATE_KEY=build-placeholder \
     GITHUB_WEBHOOK_SECRET=build-placeholder \
     GITHUB_APP_SLUG=forge-ai-swe
+
+RUN bun run --cwd packages/db generate
 
 RUN bunx turbo run build --filter=web
 
