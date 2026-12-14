@@ -1,0 +1,9 @@
+{
+  "files": [
+    {
+      "path": "packages/db/prisma/schema.prisma",
+      "description": "Prisma database schema — reference for models and relationships",
+      "scope": ["packages/db/**"]
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax", "style"],
+  "autoReview": [],
+  "statusCheck": true,
+  "fixWithAI": true,
+  "includeConfidenceScore": true,
+  "excludeAuthors": ["dependabot[bot]"],
+  "ignorePatterns": "node_modules/**\n**/node_modules/**\ndist/**\n**/dist/**\n.turbo/**\n**/coverage/**\n**/playwright-report/**\n**/test-results/**\nservices/firecracker/target/**\nbun.lock",
+  "instructions": "This is Forge, a bun + turbo monorepo for an autonomous software engineer. apps/web is a Next.js app, apps/worker is the agent worker, packages/* are shared libraries, services/firecracker is the VM sandbox service, and e2e-tests contains Playwright tests. Prioritize correctness and safety of agent-executed code paths.",
+  "rules": [
+    {
+      "id": "no-secrets",
+      "rule": "Never commit secrets, API keys, tokens, or credentials. .env files must remain untracked and secrets must come from the environment.",
+      "severity": "high"
+    },
+    {
+      "id": "sandbox-isolation",
+      "rule": "Agent-generated code runs inside isolated sandboxes. Flag changes that weaken isolation: mounting host paths into the sandbox, disabling seccomp/namespace/mount isolation, executing unsanitized agent output on the host, or bypassing the sandbox abstraction in packages/sandbox or services/firecracker.",
+      "severity": "high",
+      "scope": ["packages/sandbox/**", "services/**", "apps/worker/**"]
+    },
+    {
+      "id": "db-safety",
+      "rule": "Schema and migration changes must include a corresponding migration and must not drop or rename columns without an explicit migration path. Prisma client usage must go through the generated client in packages/db.",
+      "severity": "medium",
+      "scope": ["packages/db/**"]
+    }
+  ]
+}
