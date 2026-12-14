@@ -878,6 +878,13 @@ Resources:
                   - rds:DescribeDBInstances
                   - elasticache:DescribeReplicationGroups
                 Resource: '*'
+              # DescribeSecret never returns the value; the deploy script uses
+              # it to skip provider secrets that have not been populated yet.
+              - Effect: Allow
+                Action: secretsmanager:DescribeSecret
+                Resource:
+                  - !Ref HoonifyApiKeySecret
+                  - !Ref OpenCodeApiKeySecret
 
   FlowLogGroup:
     Type: AWS::Logs::LogGroup

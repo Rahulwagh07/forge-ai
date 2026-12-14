@@ -34,7 +34,14 @@ if operation == ["cloudformation", "describe-stacks"]:
         key = re.search("OutputKey=='([^']+)'", query)[1]
         print({"AppSubnets": "subnet-a,subnet-b",
                "MigrationSecurityGroupId": "sg-migration",
-               "MigrationTaskDefinitionArn": "arn:migration"}.get(key, "fixture"))
+               "MigrationTaskDefinitionArn": "arn:migration",
+               "HoonifyApiKeySecretArn": "arn:secret:hoonify",
+               "OpenCodeApiKeySecretArn": "arn:secret:opencode"}.get(key, "fixture"))
+elif operation == ["secretsmanager", "describe-secret"]:
+    secret_id = args[args.index("--secret-id") + 1]
+    unpopulated = set(filter(None, os.environ.get("UNPOPULATED_SECRETS", "").split(",")))
+    print("{}" if secret_id in unpopulated
+          else json.dumps({"version-id": ["AWSCURRENT"]}))
 elif operation == ["ecs", "describe-task-definition"]:
     print(json.dumps({"family": "migration", "revision": 1,
         "taskDefinitionArn": "arn:old", "status": "ACTIVE",
@@ -151,15 +158,35 @@ class DeployStagingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
         self.assertIn("ModelCatalog=hoonify:glm-5,opencode:mimo-v2.6-flash", deploy)
-        self.assertIn("HoonifyApiKeySecretArn=fixture", deploy)
-        self.assertIn("OpenCodeApiKeySecretArn=fixture", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=arn:secret:hoonify", deploy)
+        self.assertIn("OpenCodeApiKeySecretArn=arn:secret:opencode", deploy)
 
         result, calls = self.rollout("update", {"FORGE_MODELS": "hoonify:glm-5"})
         self.assertEqual(result.returncode, 0, result.stderr)
         deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
         self.assertIn("ModelCatalog=hoonify:glm-5", deploy)
-        self.assertIn("HoonifyApiKeySecretArn=fixture", deploy)
-        self.assertIn("OpenCodeApiKeySecretArn=fixture", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=arn:secret:hoonify", deploy)
+        self.assertIn("OpenCodeApiKeySecretArn=arn:secret:opencode", deploy)
+
+    def test_unpopulated_secrets_are_omitted_unless_catalog_needs_them(self):
+        env = {
+            "FORGE_MODELS": "opencode:mimo-v2.6-flash",
+            "UNPOPULATED_SECRETS": "arn:secret:hoonify",
+        }
+        result, calls = self.rollout("update", env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
+        self.assertIn("OpenCodeApiKeySecretArn=arn:secret:opencode", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=", deploy)
+
+        result, calls = self.rollout(
+            "update",
+            {"FORGE_MODELS": "hoonify:glm-5",
+             "UNPOPULATED_SECRETS": "arn:secret:hoonify"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing required value: HoonifyApiKeySecretArn", result.stderr)
+        self.assertFalse(any(c[:2] == ["cloudformation", "deploy"] for c in calls))
 
     def test_access_denial_is_not_treated_as_a_missing_stack(self):
         result, calls = self.rollout("access-denied")

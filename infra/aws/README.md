@@ -75,7 +75,8 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
    - `database-url`, `next-auth-secret`,
      `google-client-id`, `google-client-secret`,
      `github-app-id`, `github-app-private-key`, `github-app-client-id`,
-     `github-app-client-secret`, `github-webhook-secret`, `opencode-api-key`
+     `github-app-client-secret`, `github-webhook-secret`, `opencode-api-key`,
+     `hoonify-api-key`
    - `runner-tls-ca`, `runner-client-cert`, `runner-client-key`: the mutual-TLS
      material the worker fleet uses to reach runner worker APIs. The server
      side uses `runner-server-cert`/`runner-server-key` with a SAN covering the
@@ -98,6 +99,11 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
    updating services. A failed migration stops the rollout. Web and worker
    tasks use the Redis endpoint from this stack directly; the foundation
    `redis-url` secret is not required.
+   `FORGE_MODELS` only controls the model picker. The worker also receives
+   `opencode-api-key` and `hoonify-api-key` whenever those secrets are
+   populated, so sessions saved under a previous catalog keep their provider
+   credentials; unpopulated secrets are omitted because ECS cannot start a
+   task that references them.
    Review and remove a failed `ROLLBACK_COMPLETE` compute stack before retrying.
 7. **`runners.yaml`** — runner release bucket, KMS key, instance policy, launch
    template, ASG. Requires the approved runner AMI, the approved guest release

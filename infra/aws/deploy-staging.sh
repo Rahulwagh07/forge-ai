@@ -49,12 +49,26 @@ deploy_compute() {
     exit 1
   }
   # Saved sessions keep their provider route after the picker catalog changes,
-  # so inject every provider secret the foundation supplies, not only the
-  # providers in FORGE_MODELS.
+  # so inject every populated provider secret the foundation supplies, not only
+  # the providers in FORGE_MODELS. Secrets Manager secrets start unpopulated
+  # and ECS refuses to start a task whose secret has no AWSCURRENT version, so
+  # unpopulated secrets must be omitted entirely.
+  secret_populated() {
+    local arn=$1 stages
+    [ -n "$arn" ] || return 1
+    stages=$(aws secretsmanager describe-secret --region "$AWS_REGION" \
+      --secret-id "$arn" --query 'VersionIdsToStages' --output json) || {
+      echo "Cannot describe secret $arn; treating it as unpopulated" >&2
+      return 1
+    }
+    jq -e '(. // {}) | to_entries | any(.value | index("AWSCURRENT"))' <<<"$stages" >/dev/null
+  }
   hoonify_arn=$(f HoonifyApiKeySecretArn)
   opencode_arn=$(f OpenCodeApiKeySecretArn)
   [ "$hoonify_arn" = None ] && hoonify_arn=''
   [ "$opencode_arn" = None ] && opencode_arn=''
+  secret_populated "$hoonify_arn" || hoonify_arn=''
+  secret_populated "$opencode_arn" || opencode_arn=''
   if [[ ",$models" == *,hoonify:* ]]; then
     need HoonifyApiKeySecretArn "$hoonify_arn"
   fi
