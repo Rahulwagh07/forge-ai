@@ -17,3 +17,11 @@ jobs:
       - run: bun run --cwd packages/db generate
       - run: bun run check-types
       - run: bunx turbo run lint
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --workspace --manifest-path services/firecracker/Cargo.toml
+      - run: cargo test --workspace --manifest-path services/firecracker/Cargo.toml
