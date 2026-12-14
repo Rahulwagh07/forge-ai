@@ -21,6 +21,10 @@ use uuid::Uuid;
 use crate::{Failure, journal::Journal};
 
 const MAX_ATTEMPTS_PER_BOOT: usize = 2_048;
+/// Ended records are kept only long enough for in-flight signed requests
+/// (bounded by the 25s grant window) to replay idempotently, then dropped so
+/// they cannot exhaust the per-boot attempt bound.
+const ENDED_RECORD_TTL_MS: u64 = 10 * 60 * 1000;
 
 pub struct RunnerConfig {
     pub boot: RunnerBoot,
@@ -78,6 +82,8 @@ struct Record {
     destroy_id: Option<Uuid>,
     #[serde(default)]
     guest_ready: bool,
+    #[serde(default)]
+    ended_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,6 +122,29 @@ impl StoredState {
     }
 }
 
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn active_attempts(records: &BTreeMap<Uuid, Record>) -> usize {
+    records
+        .values()
+        .filter(|record| record.status.state != State::Ended)
+        .count()
+}
+
+fn prune_ended(records: &mut BTreeMap<Uuid, Record>, now_ms: u64) {
+    records.retain(|_, record| {
+        record.status.state != State::Ended
+            || record
+                .ended_at_ms
+                .is_some_and(|ended| now_ms.saturating_sub(ended) < ENDED_RECORD_TTL_MS)
+    });
+}
+
 fn inventory(boot: RunnerBoot, records: &BTreeMap<Uuid, Record>) -> DrainStatus {
     let mut status = DrainStatus {
         host: boot,
@@ -148,8 +177,15 @@ impl Runner {
                 state.draining_boot = None;
             }
             let records = &mut state.attempts;
+            let now_ms = unix_ms();
             records.retain(|_, record| {
-                record.status.binding.host == config.boot || record.status.state != State::Ended
+                if record.status.state != State::Ended {
+                    return true;
+                }
+                record.status.binding.host == config.boot
+                    && record
+                        .ended_at_ms
+                        .is_some_and(|ended| now_ms.saturating_sub(ended) < ENDED_RECORD_TTL_MS)
             });
             for record in records
                 .values_mut()
@@ -449,6 +485,7 @@ impl Runner {
         let existing = self.journal.update::<_, Failure>(|stored| {
             let state = stored.current();
             let records = &mut state.attempts;
+            prune_ended(records, unix_ms());
             if let Some(record) = records.get(&binding.attempt_id) {
                 if record.status.binding != binding {
                     return Err(ControlError::StaleOwnership.into());
@@ -488,6 +525,7 @@ impl Runner {
                     intent: Some(intent.clone()),
                     destroy_id: None,
                     guest_ready: false,
+                    ended_at_ms: None,
                 },
             );
             Ok(None)
@@ -519,8 +557,9 @@ impl Runner {
     ) -> Result<AttemptStatus, Failure> {
         let ended = self.journal.update::<_, Failure>(|stored| {
             let records = &mut stored.current().attempts;
+            prune_ended(records, unix_ms());
             if !records.contains_key(&binding.attempt_id) {
-                if records.len() >= MAX_ATTEMPTS_PER_BOOT {
+                if active_attempts(records) >= MAX_ATTEMPTS_PER_BOOT {
                     return Err(ControlError::InsufficientCapacity.into());
                 }
                 if records
@@ -539,6 +578,7 @@ impl Runner {
                 intent: None,
                 destroy_id: None,
                 guest_ready: false,
+                ended_at_ms: None,
             });
             if record.status.binding != binding {
                 return Err(ControlError::StaleOwnership.into());
@@ -591,6 +631,9 @@ impl Runner {
                 .ok_or(ControlError::NotFound)?;
             record.status.state = transition(record.status.state, Observation::ResourcesRemoved)?;
             record.status.recovery_required = false;
+            if record.status.state == State::Ended {
+                record.ended_at_ms = Some(unix_ms());
+            }
             Ok(record.status)
         })
     }
@@ -600,7 +643,7 @@ impl Runner {
         records: &BTreeMap<Uuid, Record>,
         requested: Resources,
     ) -> Result<(), Failure> {
-        if records.len() >= MAX_ATTEMPTS_PER_BOOT {
+        if active_attempts(records) >= MAX_ATTEMPTS_PER_BOOT {
             return Err(ControlError::InsufficientCapacity.into());
         }
         let mut vcpus = self.config.capacity.vcpus.get();

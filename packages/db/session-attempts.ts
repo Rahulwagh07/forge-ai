@@ -22,6 +22,7 @@ export async function claimSessionAttempt(
   workerId: string,
   leaseMs: number,
   runner?: EnrolledRunnerBoot,
+  dockerHostId?: string,
 ) {
   return prisma.$transaction(async (tx) => {
     if (runner && !(await runnerSlotAvailable(tx, runner))) return null
@@ -89,6 +90,7 @@ export async function claimSessionAttempt(
         workerId,
         leaseExpiresAt: clock.expiry,
         status: firecracker ? 'RESERVED' : 'EXECUTING',
+        sandboxDockerHostId: firecracker ? null : dockerHostId,
         ...(firecracker && {
           sandboxRunnerId: firecracker.runnerId,
           sandboxReleaseSha256: firecracker.releaseSha256,

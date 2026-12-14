@@ -62,6 +62,7 @@ interface FleetMember {
   runner: EnrolledRunnerBoot
   release: number[]
   ready: boolean
+  releaseTagged: boolean
   nextProbeAt: number
 }
 
@@ -160,7 +161,25 @@ export class RunnerFleet {
         const endpoint = `https://${host}:${this.config.fleet.port}`
         const existing = this.members.get(instance.InstanceId)
         if (existing && existing.endpoint === endpoint) {
-          await this.probe(existing)
+          if (await this.probe(existing)) continue
+          // A reboot keeps the private DNS name but changes the boot id, so the
+          // stored member's signed admission is rejected forever. Re-enroll to
+          // pick up the new boot; recordRunnerReady retires the old boot's
+          // attempts. Transient probe failures keep the existing member so
+          // reconcile can still attempt cleanup on the recorded boot.
+          const rebooted = await existing.connection
+            .enrollment()
+            .then((status) => status.host.boot_id !== existing.runner.bootId)
+            .catch(() => false)
+          if (!rebooted) continue
+          const member = await this.connect(instance.InstanceId, endpoint).catch((error) => {
+            log.warn('runner re-enrollment after reboot failed', {
+              instance: instance.InstanceId,
+              error: error instanceof Error ? error.message : String(error),
+            })
+            return undefined
+          })
+          if (member) this.members.set(instance.InstanceId, member)
           continue
         }
         const member = await this.connect(instance.InstanceId, endpoint).catch((error) => {
@@ -216,6 +235,8 @@ export class RunnerFleet {
     const recorded = await recordRunnerReady(runner)
     if (!recorded) {
       log.warn('runner boot rejected by enrollment records', { instance: instanceId })
+    } else {
+      await this.tagEnrolled(instanceId, host.boot_id, releaseSha256)
     }
     return {
       instanceId,
@@ -225,25 +246,51 @@ export class RunnerFleet {
       runner,
       release,
       ready: admissible && recorded,
+      releaseTagged: recorded,
       nextProbeAt: 0,
     }
   }
 
-  private async probe(member: FleetMember) {
-    if (member.nextProbeAt > Date.now()) return
+  /** Returns false only when the runner could not be reached or rejected the probe. */
+  private async probe(member: FleetMember): Promise<boolean> {
+    if (member.nextProbeAt > Date.now()) return true
     member.nextProbeAt = Date.now() + 5_000
     try {
       const admission = await member.connection.admission(
         { runner_id: member.runner.runnerId, boot_id: member.runner.bootId },
         member.release,
       )
+      const recorded = await recordRunnerReady(member.runner)
+      if (recorded && !member.releaseTagged) {
+        await this.tagEnrolled(member.instanceId, member.runner.bootId, member.runner.releaseSha256)
+        member.releaseTagged = true
+      }
       member.ready =
-        (await recordRunnerReady(member.runner)) &&
-        admission.active_attempts === 0 &&
-        admission.cleaning_attempts === 0
+        recorded && admission.active_attempts === 0 && admission.cleaning_attempts === 0
+      return true
     } catch {
       member.ready = false
+      return false
     }
+  }
+
+  private async tagEnrolled(instanceId: string, bootId: string, releaseSha256: string) {
+    await exec(
+      this.config.fleet.awsCli,
+      [
+        'ec2',
+        'create-tags',
+        '--region',
+        this.config.fleet.region,
+        '--resources',
+        instanceId,
+        '--tags',
+        `Key=forge:enrolled-release,Value=${releaseSha256}`,
+        `Key=forge:enrolled-boot-id,Value=${bootId}`,
+        '--no-cli-pager',
+      ],
+      { timeout: 15000, maxBuffer: 128 * 1024 },
+    )
   }
 
   createSandbox(lease: {

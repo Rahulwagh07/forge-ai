@@ -78,8 +78,9 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
      `github-app-client-secret`, `github-webhook-secret`, `opencode-api-key`
    - `runner-tls-ca`, `runner-client-cert`, `runner-client-key`: the mutual-TLS
      material the worker fleet uses to reach runner worker APIs. The server
-     side uses `runner-server-cert`/`runner-server-key` with a
-     `*.compute.internal` SAN issued by the same CA.
+     side uses `runner-server-cert`/`runner-server-key` with a SAN covering the
+     regional private DNS names `RunnerFleet` dials, such as
+     `*.ap-southeast-2.compute.internal`, issued by the same CA.
    - `worker-ed25519-key`: Ed25519 PEM the worker uses to sign admission
      requests; `worker-signing-pub` holds the matching public key hex.
    - `runner-drain-key` (private, operators only) and `runner-drain-pub`
@@ -103,9 +104,16 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
    parameters (`GuestDigest`, `GuestManifestVersion`, `GuestSignatureVersion`,
    `GuestKernelSha256`, `GuestRootfsSha256`, `GuestVerificationKey`,
    `GuestBucketName`, `GuestKmsKeyArn`, `GuestBucketOwner`) and the secret ARNs
-   from foundation. Upload `runner-bootstrap.sh` to
-   `s3://forge-runner-releases-<env>-<account>/bootstrap/runner-bootstrap.sh`
-   before the first instance launch; instances fetch it during UserData.
+   from foundation. Deploy with `deploy-runners.sh`, which uploads
+   `runner-bootstrap.sh` to the content-addressed key
+   `s3://forge-runner-releases-<env>-<account>/bootstrap/<sha256>/runner-bootstrap.sh`
+   and points the launch template UserData at the same digest.
+   The AMI's root snapshot is encrypted with a customer-managed KMS key; its key
+   policy must allow `AWSServiceRoleForAutoScaling` (encrypt/decrypt/re-encrypt,
+   generate-data-key, describe-key, create/list/revoke-grant) or ASG launches
+   fail with `Client.InvalidKMSKey.InvalidState`.
+   Pass `FORGE_RUNNER_DEPLOY_ROLE_ARN` to deploy through a scoped CloudFormation
+   service role; without one, stack operations run as the caller.
 8. **`monitoring.yaml`** — CloudWatch alarms and SNS notifications. Deploy last
    via `deploy-staging.sh monitoring` once compute and runners exist.
 
@@ -117,6 +125,44 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
   monitoring stacks. It assumes the `forge-<env>-github-deploy` role via OIDC;
   configure `FORGE_DEPLOY_ROLE_ARN`, `FORGE_AWS_REGION`, `FORGE_CERTIFICATE_ARN`,
   `FORGE_DOMAIN_NAME`, `FORGE_APPROVED_RELEASES`, `FORGE_PUBLICATION_TARGET`
-  and `FORGE_ALARM_EMAIL` as repository/environment variables.
-- Runner fleet changes are deployed manually with `runners.yaml` because they
-  require a new approved AMI and guest release parameters.
+  and `FORGE_ALARM_EMAIL` as repository/environment variables. Builds run in
+  parallel with registry layer caching, and components whose runtime inputs did
+  not change reuse the currently deployed image digest, so infra-only pushes
+  skip image builds entirely. When `FORGE_APPROVED_RELEASES` is unset the
+  workflow falls back to `ApprovedRunnerRelease` in
+  `staging-runner-release.json`.
+- Deploy runners manually with `bash infra/aws/deploy-runners.sh [release-json]`
+  after exporting `AWS_PROFILE` and `FORGE_RUNNER_DEPLOY_ROLE_ARN`.
+  `FORGE_RUNNER_COUNT` (1-4)
+  controls the ASG desired capacity. The caller needs Docker, database network
+  access and permission to read the foundation database URL, enable ASG metrics
+  and start an instance refresh. Deployment uses the PostgreSQL 16 client to
+  mark old boots DRAINING under the dispatch lock and wait for unfinished attempts.
+  A timeout leaves them draining for a safe retry. Deployment succeeds when the
+  requested number of in-service replacements have fresh READY heartbeats for
+  the approved digest. Check /forge/staging/runner-bootstrap for boot and service
+  journals.
+
+For AMIs predating mutual TLS, build the three static runner binaries using
+the same flags as the AMI bundle and publish them before deploying. From the
+repository root, with the staging profile and region selected, run
+
+```bash
+cd services/firecracker
+export CARGO_TARGET_DIR="$(realpath -m "${CARGO_TARGET_DIR:-target}")"
+bins=(forge-firecracker-artifacts forge-firecracker-jailer forge-firecracker-worker-api)
+for bin in "${bins[@]}"; do
+  cargo rustc --locked --release --target x86_64-unknown-linux-gnu \
+    -p forge-firecracker-runner --bin "$bin" -- -C target-feature=+crt-static -C strip=symbols
+done
+cd "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release"
+tar --owner=0 --group=0 --mtime=@0 -czf forge-runner-bin.tar.gz "${bins[@]}"
+sha=$(sha256sum forge-runner-bin.tar.gz | cut -d' ' -f1)
+aws s3 cp forge-runner-bin.tar.gz \
+  "s3://forge-runner-releases-staging-980564571369/runner-bin/$sha/forge-runner-bin.tar.gz"
+echo "$sha"
+```
+
+Set `RunnerBinSha256` in `staging-runner-release.json` to the printed digest.
+The guest release digest is independent of this archive. To use a rebuilt
+AMI with matching binaries, set `RunnerBinSha256` to an empty string.

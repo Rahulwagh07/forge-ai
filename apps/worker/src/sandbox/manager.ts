@@ -3,6 +3,7 @@ import { getSandboxProvider } from '@repo/sandbox'
 import { env } from '../env.ts'
 import type { SandboxHandle, SandboxProvider } from '@repo/sandbox'
 import { log } from '../runtime/log.ts'
+import { reconcileLocalAttempts } from '../runtime/reconcile.ts'
 import { GIT_IDENTITY } from '../constants.ts'
 
 let provider: SandboxProvider | undefined
@@ -35,6 +36,33 @@ export function startSandboxCleanup(): () => void {
     void destroyIdleSandboxes()
   }, intervalMs)
   timer.unref?.()
+  return () => clearInterval(timer)
+}
+
+export async function getLocalSandboxHostId(): Promise<string> {
+  const hostId = await getProvider().hostId?.()
+  if (!hostId) throw new Error('Local sandbox provider cannot identify its Docker host')
+  return hostId
+}
+
+/**
+ * Periodically ends docker attempts left behind by a dead worker. Attempts are
+ * only released after their sandbox cleanup is confirmed.
+ */
+export function startLocalAttemptRecovery(intervalMs = 10_000): () => void {
+  const sweep = async () => {
+    try {
+      const recovered = await reconcileLocalAttempts(await getLocalSandboxHostId(), getProvider())
+      if (recovered) log.info('recovered interrupted local attempt')
+    } catch (error) {
+      log.warn('local attempt recovery failed', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+  const timer = setInterval(sweep, intervalMs)
+  timer.unref?.()
+  void sweep()
   return () => clearInterval(timer)
 }
 
@@ -131,6 +159,7 @@ async function markSessionPaused(
 }
 
 interface AcquireSandboxOptions {
+  attemptId: string
   sessionId: string
   askMode: boolean
   resumeMode: boolean
@@ -166,6 +195,7 @@ export async function acquireSandbox(
             createBranch: branchName,
           }),
     sessionId,
+    attemptId: opts.attemptId,
     env: sandboxGitEnv(opts.gitToken),
   })
 

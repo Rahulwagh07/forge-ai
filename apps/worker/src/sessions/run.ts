@@ -8,7 +8,12 @@ import {
   type RepoRef,
 } from '@repo/github'
 import type { FirecrackerSandbox, SandboxHandle } from '@repo/sandbox'
-import { acquireSandbox, destroySandbox, touchSandbox } from '../sandbox/manager.ts'
+import {
+  acquireSandbox,
+  destroySandbox,
+  getLocalSandboxHostId,
+  touchSandbox,
+} from '../sandbox/manager.ts'
 import type { ManagedSandbox } from '../sandbox/manager.ts'
 import { runAgentLoopForSession } from './loop/run.ts'
 import { setSessionToken, clearSessionToken, redactFor } from '../runtime/redaction.ts'
@@ -88,6 +93,7 @@ export async function runSession(
   try {
     if (firecracker && !askMode && !firecracker.checkpointStore)
       throw new Error('Firecracker Agent mode requires checkpoint storage')
+    const localDockerHostId = firecracker ? undefined : await getLocalSandboxHostId()
     const resources = await prepareSession(
       session,
       sessionId,
@@ -95,6 +101,7 @@ export async function runSession(
       resumeMode,
       controller.signal,
       firecracker,
+      localDockerHostId,
     )
     if (!resources) return
     sandbox = resources.sandbox
@@ -148,6 +155,7 @@ async function prepareSession(
   resumeMode: boolean,
   signal: AbortSignal,
   firecracker?: FirecrackerRun,
+  localDockerHostId?: string,
 ): Promise<SessionResources | null> {
   const installation = session.repo.installation
   if (installation.userId !== session.userId || installation.revokedAt || session.repo.removedAt) {
@@ -202,6 +210,7 @@ async function prepareSession(
     acquired = { sandbox, managed: { sandbox, lastUsedAt: Date.now() } }
   } else {
     acquired = await acquireSandbox({
+      attemptId: requireAttempt(sessionId).attemptId,
       sessionId,
       askMode,
       resumeMode,
@@ -240,6 +249,16 @@ async function prepareSession(
           await tx.sessionAttempt.update({
             where: { id: requireAttempt(sessionId).attemptId, status: 'BOOTING' },
             data: { status: 'EXECUTING' },
+          })
+        } else {
+          if (!localDockerHostId) throw new Error('Local Docker host identity is unavailable')
+          await tx.sessionAttempt.update({
+            where: {
+              id: requireAttempt(sessionId).attemptId,
+              status: 'EXECUTING',
+              sandboxDockerHostId: localDockerHostId,
+            },
+            data: { sandboxContainerId: acquired.sandbox.id },
           })
         }
         await tx.session.update({

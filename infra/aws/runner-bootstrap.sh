@@ -16,6 +16,74 @@ TLS_DIR=$ETC/tls
 
 source /etc/forge-firecracker/bootstrap.env
 
+# The enrollment service does not inherit UserData's exported region; the AMI
+# may have no saved CLI region, so pin it before the first Secrets Manager call.
+export AWS_DEFAULT_REGION="${AWS_DEFAULT_REGION:-$GUEST_REGION}"
+export AWS_REGION="${AWS_REGION:-$AWS_DEFAULT_REGION}"
+
+# Run independently so a failed enrollment or a later API restart is visible.
+cat > /usr/local/libexec/forge-firecracker/ship-journal.sh <<'SHIP'
+#!/bin/bash
+set -euo pipefail
+source /etc/forge-firecracker/bootstrap.env
+export AWS_DEFAULT_REGION="$GUEST_REGION"
+stream="$(hostname)-$(cat /proc/sys/kernel/random/boot_id)"
+args=(--log-group-name "$RUNNER_LOG_GROUP" --log-stream-name "$stream")
+aws logs create-log-group --log-group-name "$RUNNER_LOG_GROUP" || true
+aws logs create-log-stream "${args[@]}" || true
+events=$(mktemp)
+trap 'rm -f "$events"' EXIT
+while true; do
+  journalctl -q -b -u 'forge-firecracker-*.service' --no-pager -o short-iso \
+    --cursor-file=/run/forge-journal.cursor -n 500 | tail -c 800000 | \
+    jq -Rs --argjson now "$(date +%s%3N)" \
+      'split("\n") | map(select(length > 0) | {timestamp: $now, message: .})' > "$events"
+  if jq -e 'length > 0' "$events" >/dev/null; then
+    until aws logs put-log-events "${args[@]}" --log-events "file://$events" >/dev/null; do
+      sleep 15
+    done
+  fi
+  sleep 15
+done
+SHIP
+chmod 755 /usr/local/libexec/forge-firecracker/ship-journal.sh
+cat > /etc/systemd/system/forge-journal.service <<'UNIT'
+[Unit]
+Description=Forward Firecracker service journals to CloudWatch
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/libexec/forge-firecracker/ship-journal.sh
+Restart=always
+RestartSec=15
+UNIT
+systemctl daemon-reload
+systemctl start --no-block forge-journal.service
+
+if [ ! -c /dev/kvm ]; then
+  modprobe kvm_intel || modprobe kvm_amd
+fi
+ls -l /dev/kvm
+test -c /dev/kvm
+
+# Optionally replace the AMI-baked runner binaries with a pinned tarball from the
+# release bucket. The AMI predates the mutual-TLS worker API, so current releases
+# ship updated forge-firecracker-* binaries this way until the AMI is rebuilt.
+if [ -n "${RUNNER_BIN_TARBALL_SHA:-}" ]; then
+  echo "installing runner binaries sha256=$RUNNER_BIN_TARBALL_SHA"
+  BIN_TMP=$(mktemp -d /tmp/forge-runner-bin.XXXXXX)
+  aws s3 cp --only-show-errors \
+    "s3://$RUNNER_RELEASE_BUCKET/runner-bin/$RUNNER_BIN_TARBALL_SHA/forge-runner-bin.tar.gz" \
+    "$BIN_TMP/forge-runner-bin.tar.gz"
+  echo "$RUNNER_BIN_TARBALL_SHA  $BIN_TMP/forge-runner-bin.tar.gz" | sha256sum --check --strict
+  tar -xzf "$BIN_TMP/forge-runner-bin.tar.gz" -C "$BIN_TMP"
+  for bin in forge-firecracker-artifacts forge-firecracker-jailer forge-firecracker-worker-api; do
+    install -m 0555 -o root -g root "$BIN_TMP/$bin" "/usr/local/bin/$bin"
+  done
+  rm -rf "$BIN_TMP"
+  echo "runner binaries installed"
+fi
+
 mkdir -p "$TLS_DIR" "$DATA/state" "$CACHE"
 chmod 750 "$TLS_DIR"
 chown root:forge-runner "$TLS_DIR"
@@ -38,6 +106,10 @@ DRAIN_PUB=$(aws secretsmanager get-secret-value --secret-id "$RUNNER_DRAIN_PUB_A
 IMDS_TOKEN=$(curl -sf -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
   http://169.254.169.254/latest/api/token || true)
 if [ -n "$IMDS_TOKEN" ]; then
+  PRIVATE_DNS=$(curl -sf -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    http://169.254.169.254/latest/meta-data/local-hostname)
+  openssl verify -purpose sslserver -verify_hostname "$PRIVATE_DNS" \
+    -CAfile "$TLS_DIR/ca.pem" "$TLS_DIR/server.pem"
   INSTANCE_ID=$(curl -sf -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
     http://169.254.169.254/latest/meta-data/instance-id || true)
   PRIVATE_IP=$(curl -sf -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
@@ -169,4 +241,4 @@ jq -n \
 chmod 640 "$ETC/worker-api.json"
 chown root:$(id -g forge-runner) "$ETC/worker-api.json"
 
-echo "Enrolled runner $RUNNER_ID boot $BOOT_ID digest $RELEASE_DIGEST"
+echo "Configured runner $RUNNER_ID boot $BOOT_ID digest $RELEASE_DIGEST"
