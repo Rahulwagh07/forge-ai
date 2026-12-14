@@ -154,6 +154,34 @@ try {
   boxes = [{ sessionId: legacy.sessionId, id: sandbox.id + 'abcdef' }]
   assert.equal(await sweep(), true)
   assert.equal(destroyed.at(-1), boxes[0]!.id)
+  // Before the identity migration, a crash during authentication left all
+  // three identity fields empty. A successful inventory can find no sandbox.
+  const beforeAuth = await claim()
+  await prisma.sessionAttempt.update({
+    where: { id: beforeAuth.attemptId },
+    data: { sandboxDockerHostId: null, leaseExpiresAt: new Date(0) },
+  })
+  boxes = []
+  const removed = destroyed.length
+  assert.equal(await sweep(), true)
+  assert.equal(destroyed.length, removed)
+  const recovered = await prisma.session.findUniqueOrThrow({ where: { id: beforeAuth.sessionId } })
+  assert.equal(recovered.status, 'PAUSED')
+
+  const ambiguous = await claim()
+  await expire(ambiguous.attemptId)
+  boxes = [
+    { sessionId: ambiguous.sessionId, id: 'unrelated-old-container' },
+    { sessionId: ambiguous.sessionId, id: sandbox.id + 'fedcba' },
+  ]
+  assert.equal(await sweep(), false)
+  assert.equal(destroyed.length, removed)
+  await prisma.session.update({
+    where: { id: ambiguous.sessionId },
+    data: { sandboxId: sandbox.id },
+  })
+  assert.equal(await sweep(), true)
+  assert.deepEqual(destroyed.slice(removed), [boxes[1]!.id])
   assert.equal(await prisma.sessionAttempt.count({ where: { status: { not: 'ENDED' } } }), 0)
   console.log('Docker setup and interrupted-attempt recovery passed')
 } finally {

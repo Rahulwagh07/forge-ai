@@ -97,23 +97,28 @@ export async function reconcileLocalAttempts(
       AND a."leaseExpiresAt"<=timezone('UTC',clock_timestamp())
       AND (a."cleanupRetryAt" IS NULL OR a."cleanupRetryAt"<=timezone('UTC',clock_timestamp()))
   `
+  // A single snapshot also keeps discovery stable while we process the batch.
+  const inventory = rows.some((row) => !row.sandboxContainerId || !row.sandboxDockerHostId)
+    ? await provider.listSandboxes().catch(() => null)
+    : null
   let recovered = false
   for (const row of rows) {
     let containerId = row.sandboxContainerId
     if (!containerId || !row.sandboxDockerHostId) {
       // Docker applies labels at creation, before start and clone. Older workers
       // only labeled the session and may have saved a short ID on Session.
-      const savedId = containerId ?? (row.sandboxDockerHostId ? null : row.sandboxId)
-      const inventory = await provider.listSandboxes().catch(() => null)
       if (!inventory) continue
       const local = inventory.filter((box) => box.sessionId === row.sessionId)
       const exact = local.filter((box) => box.attemptId === row.id)
-      const candidates = exact.length
-        ? exact
-        : local.filter((box) => !box.attemptId && (!savedId || box.id.startsWith(savedId)))
-      // A different daemon cannot confirm absence of a known legacy sandbox.
-      if (savedId && !candidates.length) continue
+      const legacy = local.filter((box) => !box.attemptId)
+      const savedId = containerId ?? row.sandboxId
+      const saved = savedId ? legacy.filter((box) => box.id.startsWith(savedId)) : []
+      // A known host can have multiple old session containers. Prefer the
+      // recorded one, but never guess between ambiguous matches.
+      const candidates = exact.length ? exact : saved.length ? saved : legacy
       if (candidates.length > 1) continue
+      // A different daemon cannot confirm absence of a known legacy sandbox.
+      if (!row.sandboxDockerHostId && savedId && !exact.length && !saved.length) continue
       containerId = candidates[0]?.id ?? null
     }
 
