@@ -23,12 +23,12 @@ jobs:
     runs-on: ubuntu-latest
     environment: staging
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate rollout ordering
         run: python3 infra/aws/tests/test_deploy_staging.py
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
