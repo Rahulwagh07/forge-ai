@@ -9,7 +9,11 @@ import {
 } from '@repo/db'
 import { env } from '../env.ts'
 import { runSession } from '../sessions/run.ts'
-import { startSandboxCleanup, startLocalAttemptRecovery } from '../sandbox/manager.ts'
+import {
+  getLocalSandboxHostId,
+  startSandboxCleanup,
+  startLocalAttemptRecovery,
+} from '../sandbox/manager.ts'
 import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
 import type { FirecrackerSandbox } from '@repo/sandbox'
 import { loadSandboxBackend, type RunnerBackend } from '../sandbox/firecracker.ts'
@@ -82,7 +86,8 @@ export class Consumer {
     let hinted = false
     let waiting: AbortController | undefined
     const hasRoom = () =>
-      this.activeProcesses.size < (this.backend ? this.backend.concurrency() : env.WORKER_CONCURRENCY)
+      this.activeProcesses.size <
+      (this.backend ? this.backend.concurrency() : env.WORKER_CONCURRENCY)
     const wake = () => {
       hinted = true
       if (hasRoom()) waiting?.abort()
@@ -100,7 +105,12 @@ export class Consumer {
             for (const runner of runners) {
               if (!this.running) break
               const claimStarted = startupNow()
-              const claim = await claimSessionAttempt(this.workerId, LEASE_MS, runner)
+              const claim = await claimSessionAttempt(
+                this.workerId,
+                LEASE_MS,
+                runner,
+                this.backend ? undefined : await getLocalSandboxHostId(),
+              )
               if (!claim) continue
               const process = this.process(claim.lease, claimStarted)
               this.activeProcesses.add(process)

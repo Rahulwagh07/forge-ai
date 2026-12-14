@@ -16,6 +16,7 @@ const WORKSPACE_DIR = '/workspace'
 const REPO_DIR = '/workspace/repo'
 const DEFAULT_IMAGE = env.SANDBOX_IMAGE
 const LABEL_APP = 'app.forge.sandbox'
+const LABEL_ATTEMPT = 'app.forge.attempt-id'
 const LABEL_SESSION = 'app.forge.session-id'
 const DEFAULT_CMD_TIMEOUT_MS = 30 * 60 * 1000
 const CLONE_TIMEOUT_MS = 120_000
@@ -53,6 +54,7 @@ export class DockerSandboxProvider implements SandboxProvider {
         Labels: {
           [LABEL_APP]: 'true',
           [LABEL_SESSION]: opts.sessionId,
+          ...(opts.attemptId && { [LABEL_ATTEMPT]: opts.attemptId }),
         },
         Env: containerEnvVars.length > 0 ? containerEnvVars : undefined,
         Entrypoint: ['sleep', 'infinity'],
@@ -86,7 +88,7 @@ export class DockerSandboxProvider implements SandboxProvider {
     return handle
   }
 
-  async listSandboxes(): Promise<Array<{ id: string; sessionId: string }>> {
+  async listSandboxes() {
     const containers = await this.docker.listContainers({
       all: true,
       filters: JSON.stringify({ label: [LABEL_APP] }),
@@ -94,9 +96,10 @@ export class DockerSandboxProvider implements SandboxProvider {
     return containers
       .map((containerInfo) => {
         const sessionId = containerInfo.Labels?.[LABEL_SESSION]
-        return sessionId ? { id: containerInfo.Id, sessionId } : null
+        const attemptId = containerInfo.Labels?.[LABEL_ATTEMPT]
+        return sessionId ? { id: containerInfo.Id, sessionId, attemptId } : null
       })
-      .filter((entry): entry is { id: string; sessionId: string } => entry !== null)
+      .filter((entry) => entry !== null)
   }
 
   async destroySandbox(id: string): Promise<void> {

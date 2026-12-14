@@ -52,10 +52,7 @@ export async function getLocalSandboxHostId(): Promise<string> {
 export function startLocalAttemptRecovery(intervalMs = 10_000): () => void {
   const sweep = async () => {
     try {
-      const recovered = await reconcileLocalAttempts(
-        await getLocalSandboxHostId(),
-        (sandboxId) => getProvider().destroySandbox(sandboxId),
-      )
+      const recovered = await reconcileLocalAttempts(await getLocalSandboxHostId(), getProvider())
       if (recovered) log.info('recovered interrupted local attempt')
     } catch (error) {
       log.warn('local attempt recovery failed', {
@@ -162,6 +159,7 @@ async function markSessionPaused(
 }
 
 interface AcquireSandboxOptions {
+  attemptId: string
   sessionId: string
   askMode: boolean
   resumeMode: boolean
@@ -197,6 +195,7 @@ export async function acquireSandbox(
             createBranch: branchName,
           }),
     sessionId,
+    attemptId: opts.attemptId,
     env: sandboxGitEnv(opts.gitToken),
   })
 

@@ -93,16 +93,7 @@ export async function runSession(
   try {
     if (firecracker && !askMode && !firecracker.checkpointStore)
       throw new Error('Firecracker Agent mode requires checkpoint storage')
-    let localDockerHostId: string | undefined
-    if (!firecracker) {
-      localDockerHostId = await getLocalSandboxHostId()
-      await writeAttempt(sessionId, (tx) =>
-        tx.sessionAttempt.update({
-          where: { id: requireAttempt(sessionId).attemptId },
-          data: { sandboxDockerHostId: localDockerHostId },
-        }),
-      )
-    }
+    const localDockerHostId = firecracker ? undefined : await getLocalSandboxHostId()
     const resources = await prepareSession(
       session,
       sessionId,
@@ -219,6 +210,7 @@ async function prepareSession(
     acquired = { sandbox, managed: { sandbox, lastUsedAt: Date.now() } }
   } else {
     acquired = await acquireSandbox({
+      attemptId: requireAttempt(sessionId).attemptId,
       sessionId,
       askMode,
       resumeMode,
@@ -261,11 +253,12 @@ async function prepareSession(
         } else {
           if (!localDockerHostId) throw new Error('Local Docker host identity is unavailable')
           await tx.sessionAttempt.update({
-            where: { id: requireAttempt(sessionId).attemptId, status: 'RESERVED' },
-            data: {
+            where: {
+              id: requireAttempt(sessionId).attemptId,
+              status: 'EXECUTING',
               sandboxDockerHostId: localDockerHostId,
-              sandboxContainerId: acquired.sandbox.id,
             },
+            data: { sandboxContainerId: acquired.sandbox.id },
           })
         }
         await tx.session.update({
