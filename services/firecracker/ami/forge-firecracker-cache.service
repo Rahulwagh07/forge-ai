@@ -1,0 +1,12 @@
+[Unit]
+Description=Verify and cache the approved Firecracker guest release
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/forge-firecracker/cache.env
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/forge-firecracker/cache.env
+ExecStart=/usr/local/libexec/forge-firecracker/fetch-guest-release.sh
+TimeoutStartSec=660

@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { WORKER_READY_TIMEOUT_MS, WORKER_STOP_TIMEOUT_MS } from './env.ts'
 
@@ -7,27 +8,50 @@ const READY_MARKER = '"msg":"consumer started"'
 const OUTPUT_BUFFER_LIMIT = 20_000
 const READY_POLL_INTERVAL_MS = 50
 
-export interface WorkerController {
-  readonly running: boolean
-  start(): Promise<void>
-  stop(): Promise<void>
+interface StartupTiming {
+  marks: Record<string, number>
+  archiveBytes?: number
+  transferBytes?: number
 }
 
-export function createWorkerController(): WorkerController {
+export interface WorkerController {
+  readonly running: boolean
+  start(modelUrl?: string, traceStartup?: boolean): Promise<void>
+  startupTiming(sessionId: string): StartupTiming | undefined
+  stop(): Promise<void>
+  crash(): Promise<void>
+}
+
+export function createWorkerController(
+  runnerConfig?: string,
+  databaseUrl?: string,
+): WorkerController {
   let child: ChildProcess | null = null
   let output = ''
+  const startupTimings = new Map<string, StartupTiming>()
 
   function append(chunk: Buffer): void {
     output = `${output}${chunk.toString('utf8')}`.slice(-OUTPUT_BUFFER_LIMIT)
   }
 
-  async function start(): Promise<void> {
+  async function start(modelUrl?: string, traceStartup = false): Promise<void> {
     if (child && child.exitCode === null) return
     output = ''
+    startupTimings.clear()
     const worker = spawn(process.execPath, ['--import', 'tsx/esm', 'src/index.ts'], {
       cwd: WORKER_DIRECTORY,
       env: {
         ...process.env,
+        ...(databaseUrl ? { DATABASE_URL: databaseUrl } : {}),
+        ...(runnerConfig ? { FORGE_FIRECRACKER_CONFIG: runnerConfig } : {}),
+        ...(modelUrl
+          ? {
+              NODE_ENV: 'test',
+              FORGE_E2E_MODEL_URL: modelUrl,
+              OPENCODE_API_KEY: 'forge-e2e-fixture',
+            }
+          : {}),
+        ...(traceStartup ? { FORGE_TRACE_STARTUP: '1' } : {}),
         WORKER_NAME: `e2e-worker-${process.pid}`,
         WORKER_CONCURRENCY: '1',
       },
@@ -37,6 +61,16 @@ export function createWorkerController(): WorkerController {
     child = worker
     worker.stdout?.on('data', append)
     worker.stderr?.on('data', append)
+    if ((process.env.FORGE_MEASURE_DB === '1' || traceStartup) && worker.stdout) {
+      const lines = createInterface({ input: worker.stdout })
+      lines.on('line', (line) => {
+        if (line.startsWith('{"event":"db_query_sample",')) console.info(line)
+        if (traceStartup && line.includes('"msg":"firecracker startup timing"')) {
+          const { sessionId, marks, archiveBytes, transferBytes } = JSON.parse(line)
+          startupTimings.set(sessionId, { marks, archiveBytes, transferBytes })
+        }
+      })
+    }
 
     try {
       await waitUntilReady(worker)
@@ -104,6 +138,16 @@ export function createWorkerController(): WorkerController {
       return child !== null && child.exitCode === null
     },
     start,
+    async crash() {
+      const running = child
+      if (!running || running.exitCode !== null) throw new Error('Worker is not active')
+      await new Promise<void>((resolve, reject) => {
+        running.once('exit', () => resolve())
+        if (!running.kill('SIGKILL')) reject(new Error('Worker kill failed'))
+      })
+      child = null
+    },
+    startupTiming: (sessionId) => startupTimings.get(sessionId),
     stop,
   }
 }

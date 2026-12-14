@@ -1,0 +1,18 @@
+[Unit]
+Description=Forge unprivileged Firecracker worker API
+Requires=forge-firecracker-jailer.service
+After=forge-firecracker-jailer.service
+ConditionPathExists=/etc/forge-firecracker/worker-api.json
+
+[Service]
+Type=exec
+User=forge-runner
+Group=forge-runner
+ExecStart=/usr/local/bin/forge-firecracker-worker-api /etc/forge-firecracker/worker-api.json
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

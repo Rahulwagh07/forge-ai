@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@repo/db'
-import { requireOwnedSession, requireUser } from '@/lib/auth-guards'
+import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
@@ -14,21 +14,46 @@ export async function DELETE(
   const parsedParams = parseParams({ id: sessionId }, idParamSchema)
   if ('error' in parsedParams) return parsedParams.error
 
-  const user = await requireUser()
+  const user = await requireUser('session-write')
   if ('error' in user) return user.error
 
   try {
-    const owned = await requireOwnedSession(sessionId, user.data.userId, { status: true })
-    if ('error' in owned) return owned.error
-    if (owned.data.status === 'RUNNING') {
-      return NextResponse.json({ error: 'Stop the session before deleting it' }, { status: 409 })
-    }
+    return await prisma.$transaction(async (tx) => {
+      const session = await lockOwnedSession(tx, sessionId, user.data.userId)
+      if (!session) return NextResponse.json({ error: 'Session not found' }, { status: 404 })
+      if (session.publicationId)
+        return NextResponse.json({ error: 'Publication in progress' }, { status: 409 })
 
-    // steps have no FK cascade, so remove them first
-    await prisma.sessionStep.deleteMany({ where: { sessionId } })
-    await prisma.session.deleteMany({ where: { id: sessionId } })
+      const attempts = await tx.sessionAttempt.findMany({
+        where: { sessionId },
+        select: { status: true },
+      })
+      if (session.status === 'RUNNING' || attempts.some((attempt) => attempt.status !== 'ENDED')) {
+        return NextResponse.json(
+          { error: 'Session cleanup is required before deletion' },
+          { status: 409 },
+        )
+      }
 
-    return NextResponse.json({ success: true })
+      const checkpoints = await tx.workspaceCheckpoint.findMany({
+        where: { attempt: { sessionId }, objectKey: { not: null }, objectVersion: { not: null } },
+        select: { objectKey: true, objectVersion: true },
+      })
+      if (checkpoints.length) {
+        await tx.checkpointDeletion.createMany({
+          data: checkpoints.map(({ objectKey, objectVersion }) => ({
+            objectKey: objectKey!,
+            objectVersion: objectVersion!,
+          })),
+          skipDuplicates: true,
+        })
+      }
+      await tx.workspaceCheckpoint.deleteMany({ where: { attempt: { sessionId } } })
+      await tx.sessionAttempt.deleteMany({ where: { sessionId } })
+      await tx.sessionStep.deleteMany({ where: { sessionId } })
+      await tx.session.delete({ where: { id: sessionId } })
+      return NextResponse.json({ success: true })
+    })
   } catch (error) {
     log.error('failed to delete session', {
       sessionId,

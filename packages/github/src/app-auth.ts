@@ -63,6 +63,34 @@ export async function mintInstallationToken(
   return token.data.token
 }
 
+export async function mintRepositoryInstallationToken(
+  config: GitHubAppConfig,
+  scope: { installationId: string; repositoryId: bigint; readOnly: boolean },
+): Promise<string> {
+  const installationId = Number(scope.installationId)
+  const repositoryId = Number(scope.repositoryId)
+  if (
+    !/^\d+$/.test(scope.installationId) ||
+    !Number.isSafeInteger(installationId) ||
+    installationId < 1 ||
+    !Number.isSafeInteger(repositoryId) ||
+    repositoryId < 1
+  ) {
+    throw new Error('Invalid GitHub installation or repository identity')
+  }
+
+  const { data } = await appOctokit(config).rest.apps.createInstallationAccessToken({
+    installation_id: installationId,
+    repository_ids: [repositoryId],
+    permissions: {
+      contents: scope.readOnly ? 'read' : 'write',
+      pull_requests: scope.readOnly ? 'read' : 'write',
+      metadata: 'read',
+    },
+  })
+  return data.token
+}
+
 export function installationOctokit(token: string): Octokit {
   return new Octokit({ auth: token })
 }

@@ -1,10 +1,10 @@
 import { defineConfig, devices } from '@playwright/test'
-import { STORAGE_STATE_PATH } from './helpers/env.ts'
+import { BASE_URL, STORAGE_STATE_PATH } from './helpers/env.ts'
 
-const BASE_URL = 'http://localhost:3000'
 const TEST_TIMEOUT_MS = 240_000
 const EXPECT_TIMEOUT_MS = 15_000
 const WEBSERVER_TIMEOUT_MS = 120_000
+const startProductionWeb = process.env.SANDBOX_PROVIDER === 'firecracker'
 
 export default defineConfig({
   testDir: './tests',
@@ -28,7 +28,9 @@ export default defineConfig({
     screenshot: 'only-on-failure',
   },
   webServer: {
-    command: 'bun run dev',
+    command: startProductionWeb
+      ? `bun run build && bun run start --port ${new URL(BASE_URL).port}`
+      : 'bun run dev',
     cwd: '../apps/web',
     url: BASE_URL,
     reuseExistingServer: true,

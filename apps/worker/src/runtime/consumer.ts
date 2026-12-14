@@ -1,103 +1,259 @@
-import { prisma } from '@repo/db'
+import { randomUUID } from 'node:crypto'
+import { setTimeout } from 'node:timers/promises'
+import {
+  claimSessionAttempt,
+  endSessionAttempt,
+  prisma,
+  withAttemptLease,
+  type AttemptLease,
+} from '@repo/db'
 import { env } from '../env.ts'
 import { runSession } from '../sessions/run.ts'
 import { startSandboxCleanup } from '../sandbox/manager.ts'
+import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
+import type { FirecrackerSandbox } from '@repo/sandbox'
+import { loadSandboxBackend, type RunnerBackend } from '../sandbox/firecracker.ts'
+import { startCheckpointCleanup } from '../sandbox/checkpoint-cleanup.ts'
 import { log } from './log.ts'
+import { onSessionQueued } from './events.ts'
+import { startFirecrackerTiming, startupNow } from './startup-timing.ts'
 
-const POLL_INTERVAL_MS = 1000
-const RECLAIM_INTERVAL_MS = 30_000
-const STALE_SESSION_SECONDS = 120
+const POLL_INTERVAL_MS = 1_000
+const LEASE_MS = 120_000
+const RENEW_INTERVAL_MS = 15_000
+const CONTROL_BATCH_SIZE = 100
+
+interface AttemptControl {
+  controller: AbortController
+  valid: boolean
+  sandbox?: FirecrackerSandbox
+}
 
 export class Consumer {
-  private readonly name: string
+  private readonly backend: RunnerBackend | null = loadSandboxBackend()
+  private readonly workerId: string
   private running = false
-  // sessions this process is actively running
-  private readonly activeSessions = new Set<string>()
   private readonly activeProcesses = new Set<Promise<void>>()
+  private readonly controls = new Map<string, AttemptControl>()
+  private checkingControls = false
+  private nextRenewalAt = Date.now() + RENEW_INTERVAL_MS
+  private consumeLoop?: Promise<void>
 
-  constructor(name = env.WORKER_NAME) {
-    this.name = name
+  constructor(private readonly name = env.WORKER_NAME) {
+    this.workerId = `${name}:${randomUUID()}`
   }
 
-  async start(): Promise<void> {
+  start(): Promise<void> {
     this.running = true
-    log.info('consumer started', { name: this.name })
-    const stopSandboxCleanup = startSandboxCleanup()
+    this.consumeLoop = this.consume()
+    return this.consumeLoop
+  }
 
-    // periodic stale-session reclaim (worker crash recovery). A heartbeat keeps
-    // lastActiveAt fresh while a session runs, so no worker reclaims a live
-    // session, even across processes
-    const reclaimInterval = setInterval(async () => {
-      try {
-        const rows = await prisma.$queryRaw<{ id: string }[]>`
-          UPDATE "Session" s
-          SET "status" = 'QUEUED', "lastActiveAt" = now()
-          WHERE s."status" = 'RUNNING'
-            AND s."lastActiveAt" < now() - make_interval(secs => ${STALE_SESSION_SECONDS})
-          RETURNING s."id"`
-        for (const row of rows) {
-          log.info('reclaimed stale session', { sessionId: row.id })
+  private async consume(): Promise<void> {
+    const legacy = await prisma.session.findFirst({
+      where: { status: 'RUNNING', generation: 0 },
+      select: { id: true },
+    })
+    if (legacy)
+      throw new Error(
+        'Drain legacy workers and settle their running sessions before switching claimers',
+      )
+    const stopSandboxCleanup = this.backend ? undefined : startSandboxCleanup()
+    const stopCheckpointCleanup = this.backend?.checkpointStore
+      ? startCheckpointCleanup(this.backend.checkpointStore)
+      : undefined
+    const controlTimer = setInterval(() => void this.pollControls(), POLL_INTERVAL_MS)
+    let sweep: Promise<void> | undefined
+    const reconcile = () => {
+      const backend = this.backend
+      if (backend && !sweep)
+        sweep = backend
+          .reconcile()
+          .then((recovered) => {
+            if (recovered) wake()
+          })
+          .catch(() => log.warn('runner cleanup awaiting confirmation'))
+          .finally(() => {
+            sweep = undefined
+          })
+    }
+    let nextWarning = 0
+    let hinted = false
+    let waiting: AbortController | undefined
+    const hasRoom = () =>
+      this.activeProcesses.size < (this.backend ? this.backend.concurrency() : env.WORKER_CONCURRENCY)
+    const wake = () => {
+      hinted = true
+      if (hasRoom()) waiting?.abort()
+    }
+    const recoveryTimer = this.backend ? setInterval(reconcile, 10000) : undefined
+    reconcile()
+    const unsubscribe = this.backend && onSessionQueued(wake)
+    log.info('consumer started', { name: this.name })
+    try {
+      while (this.running) {
+        hinted = false
+        if (hasRoom()) {
+          try {
+            const runners = this.backend ? await this.backend.claimable() : [undefined]
+            for (const runner of runners) {
+              if (!this.running) break
+              const claimStarted = startupNow()
+              const claim = await claimSessionAttempt(this.workerId, LEASE_MS, runner)
+              if (!claim) continue
+              const process = this.process(claim.lease, claimStarted)
+              this.activeProcesses.add(process)
+              void process.finally(() => {
+                this.activeProcesses.delete(process)
+                if (this.backend) wake()
+              })
+              break
+            }
+          } catch {
+            if (Date.now() >= nextWarning) {
+              log.warn('runner admission or session claim unavailable', { name: this.name })
+              nextWarning = Date.now() + 30000
+            }
+          }
         }
-      } catch (err) {
-        log.error('reclaim sweep error', {
-          error: err instanceof Error ? err.message : String(err),
+        // Redis only shortens this wait; every claim still goes through PostgreSQL.
+        if (hinted && hasRoom()) continue
+        waiting = new AbortController()
+        try {
+          await setTimeout(POLL_INTERVAL_MS, undefined, { signal: waiting.signal })
+        } catch (error) {
+          if (!waiting.signal.aborted) throw error
+        } finally {
+          waiting = undefined
+        }
+      }
+    } finally {
+      clearInterval(recoveryTimer)
+      await sweep
+      unsubscribe?.()
+      await Promise.all(this.activeProcesses)
+      clearInterval(controlTimer)
+      stopSandboxCleanup?.()
+      await stopCheckpointCleanup?.()
+    }
+  }
+
+  private async process(lease: AttemptLease, claimStarted: number): Promise<void> {
+    const controller = new AbortController()
+    const sandbox = this.backend?.createSandbox(lease)
+    const timing = sandbox && startFirecrackerTiming(lease.sessionId, claimStarted)
+    const control: AttemptControl = { controller, valid: true, sandbox }
+    this.controls.set(lease.attemptId, control)
+    try {
+      await runWithAttempt(
+        lease,
+        () => control.valid,
+        () =>
+          runSession(
+            lease.sessionId,
+            controller,
+            this.backend && lease.firecracker && sandbox
+              ? {
+                  sandbox,
+                  release: this.backend.releaseFor(lease)!,
+                  expiresAtMs: lease.firecracker.expiresAtMs,
+                  checkpointStore: this.backend.checkpointStore,
+                  timing,
+                }
+              : undefined,
+          ),
+      )
+    } catch {
+      log.error('session attempt failed', {
+        sessionId: lease.sessionId,
+        attemptId: lease.attemptId,
+      })
+    } finally {
+      this.controls.delete(lease.attemptId)
+      if (sandbox && control.valid) {
+        await withAttemptLease(
+          lease,
+          (tx) => tx.$executeRaw`
+          UPDATE "SessionAttempt" SET "status"='CLEANING',
+            "cleanupRetryAt"=timezone('UTC',clock_timestamp())+interval '30 seconds'
+          WHERE "id"=${lease.attemptId}::uuid
+        `,
+        ).catch(() => {
+          control.valid = false
         })
       }
-    }, RECLAIM_INTERVAL_MS)
-
-    while (this.running) {
-      if (this.activeSessions.size >= env.WORKER_CONCURRENCY) {
-        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
-        continue
-      }
-      try {
-        // watermark = max step number at claim time, computed atomically with the
-        // RUNNING transition so a stop requested right after claim can't be
-        // mistaken for one left over from a previous run.
-        const rows = await prisma.$queryRaw<{ id: string; watermark: number }[]>`
-          UPDATE "Session" s
-          SET "status" = 'RUNNING', "lastActiveAt" = now()
-          WHERE s."id" = (
-            SELECT "id" FROM "Session"
-            WHERE "status" = 'QUEUED'
-            ORDER BY "createdAt"
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED
-          )
-          RETURNING s."id",
-            (SELECT COALESCE(MAX("stepNumber"), 0) FROM "SessionStep" st WHERE st."sessionId" = s."id") AS "watermark"`
-        if (!this.running) break
-        const sessionId = rows[0]?.id
-        if (!sessionId) {
-          await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS))
-          continue
-        }
-        log.info('claimed session', { sessionId })
-        this.activeSessions.add(sessionId)
-        const processing = this.process(sessionId, rows[0]?.watermark ?? 0)
-        this.activeProcesses.add(processing)
-        void processing.finally(() => this.activeProcesses.delete(processing))
-      } catch (err) {
-        log.error('error claiming session', {
-          error: err instanceof Error ? err.message : String(err),
+      const cleaned = await sandbox?.destroy().then(
+        () => true,
+        () => false,
+      )
+      const settled =
+        cleaned !== false &&
+        control.valid &&
+        (await endSessionAttempt(lease).then(
+          () => true,
+          () => false,
+        ))
+      if (!settled) {
+        log.error('session attempt requires reconciliation', {
+          sessionId: lease.sessionId,
+          attemptId: lease.attemptId,
         })
       }
     }
-
-    clearInterval(reclaimInterval)
-    stopSandboxCleanup()
   }
 
-  private async process(sessionId: string, stopWatermark: number): Promise<void> {
+  private async pollControls(): Promise<void> {
+    if (this.checkingControls || !this.controls.size) return
+    this.checkingControls = true
+    const active = [...this.controls].filter(([, control]) => control.valid)
+    const renew = Date.now() >= this.nextRenewalAt
+    if (renew) this.nextRenewalAt = Date.now() + RENEW_INTERVAL_MS
     try {
-      await runSession(sessionId, stopWatermark)
-    } catch (err) {
-      log.error('error processing session', {
-        sessionId,
-        error: err instanceof Error ? err.message : String(err),
-      })
+      for (let offset = 0; offset < active.length; offset += CONTROL_BATCH_SIZE) {
+        const batch = active.slice(offset, offset + CONTROL_BATCH_SIZE)
+        if (renew) {
+          const rows = await renewAttemptLeases(
+            this.workerId,
+            batch.map(([id]) => id),
+            LEASE_MS,
+          )
+          const renewed = new Map(rows.map(({ id, expiresAt }) => [id, expiresAt]))
+          await Promise.all(
+            batch.map(async ([id, control]) => {
+              const expiry = renewed.get(id)
+              if (!expiry) {
+                control.valid = false
+                control.controller.abort()
+                return
+              }
+              try {
+                await control.sandbox?.renew(expiry.getTime())
+              } catch {
+                control.controller.abort()
+              }
+            }),
+          )
+        }
+        const pending = batch.filter(([, control]) => !control.controller.signal.aborted)
+        if (!pending.length) continue
+        const rows = await readAttemptControls(
+          this.workerId,
+          pending.map(([id]) => id),
+        )
+        const controls = new Map(rows.map((row) => [row.id, row.shouldStop]))
+        for (const [id, control] of pending) {
+          const shouldStop = controls.get(id)
+          if (shouldStop === undefined) control.valid = false
+          if (shouldStop !== false) control.controller.abort()
+        }
+      }
+    } catch {
+      for (const [, control] of active) {
+        control.valid = false
+        control.controller.abort()
+      }
     } finally {
-      this.activeSessions.delete(sessionId)
+      this.checkingControls = false
     }
   }
 
@@ -107,6 +263,7 @@ export class Consumer {
 
   async close(): Promise<void> {
     this.stop()
+    await this.consumeLoop?.catch(() => {})
     await Promise.all(this.activeProcesses)
   }
 }

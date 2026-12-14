@@ -3,6 +3,7 @@ import { redirect } from 'next/navigation'
 import { prisma } from '@repo/db'
 import { HomeChat } from '@/components/workspace/home/home-chat'
 import { LandingPage } from '@/components/landing/landing-page'
+import { ownedRepoScope } from '@/lib/auth-guards'
 
 export default async function Home() {
   const session = await getSession()
@@ -13,12 +14,12 @@ export default async function Home() {
   const userId = session.userId
   if (!userId) redirect('/')
   const repos = await prisma.repo.findMany({
-    where: { installation: { userId } },
+    where: ownedRepoScope(userId),
     orderBy: { fullName: 'asc' },
     select: { id: true, fullName: true, defaultBranch: true },
   })
   const installation = await prisma.githubInstallation.findFirst({
-    where: { userId },
+    where: { userId, revokedAt: null },
     orderBy: { createdAt: 'desc' },
     select: { installationId: true },
   })

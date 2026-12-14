@@ -1,0 +1,533 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Forge staging ECS services, load balancer, and notification cache
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: staging
+    AllowedPattern: '^[a-z0-9-]{1,32}$'
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  AppSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+  AlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  WebSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  WorkerSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  PublisherSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  CertificateArn:
+    Type: String
+    Description: ACM certificate ARN covering the staging domain
+  DomainName:
+    Type: String
+    Description: Public hostname for the staging web application
+  WebImageUri:
+    Type: String
+    Description: Immutable ECR image digest for the web application
+    AllowedPattern: '^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+@sha256:[0-9a-f]{64}$'
+  WorkerImageUri:
+    Type: String
+    Description: Immutable ECR image digest for the worker and publisher
+    AllowedPattern: '^\d{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+@sha256:[0-9a-f]{64}$'
+  CheckpointBucketName:
+    Type: String
+  CheckpointKmsKeyArn:
+    Type: String
+  RunnerFleetTagKey:
+    Type: String
+    Default: ForgeFleet
+  RunnerFleetTagValue:
+    Type: String
+    Default: staging
+  RunnerApiPort:
+    Type: Number
+    Default: 9443
+  ApprovedRunnerReleases:
+    Type: CommaDelimitedList
+    Description: Approved guest release SHA-256 digests the worker fleet accepts
+  NextAuthSecretArn:
+    Type: String
+  DatabaseUrlSecretArn:
+    Type: String
+  RedisUrlSecretArn:
+    Type: String
+  GoogleClientIdSecretArn:
+    Type: String
+  GoogleClientSecretArn:
+    Type: String
+  GithubAppIdSecretArn:
+    Type: String
+  GithubAppPrivateKeySecretArn:
+    Type: String
+  GithubAppClientIdSecretArn:
+    Type: String
+  GithubAppClientSecretArn:
+    Type: String
+  GithubWebhookSecretArn:
+    Type: String
+  OpenCodeApiKeySecretArn:
+    Type: String
+  RunnerCaSecretArn:
+    Type: String
+  RunnerClientCertSecretArn:
+    Type: String
+  RunnerClientKeySecretArn:
+    Type: String
+  WorkerEd25519KeySecretArn:
+    Type: String
+  ExecutionRoleArn:
+    Type: String
+    Description: ECS task execution role ARN from the foundation stack
+  WebTaskRoleArn:
+    Type: String
+  WorkerTaskRoleArn:
+    Type: String
+  PublisherTaskRoleArn:
+    Type: String
+  MigrationTaskRoleArn:
+    Type: String
+  PublicationTarget:
+    Type: String
+    Default: ''
+    Description: Approved publication target in githubRepoId:fullName:base form, required before enabling the publisher
+  WebDesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 4
+  WorkerDesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 4
+  PublisherDesiredCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 2
+Resources:
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub 'forge-${EnvironmentName}'
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enabled
+      Tags:
+        - Key: Application
+          Value: forge
+
+  WebLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/forge/${EnvironmentName}/web'
+      RetentionInDays: 30
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/forge/${EnvironmentName}/worker'
+      RetentionInDays: 30
+
+  PublisherLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/forge/${EnvironmentName}/publisher'
+      RetentionInDays: 30
+
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub 'forge-${EnvironmentName}'
+      Scheme: internet-facing
+      Type: application
+      Subnets: !Ref PublicSubnets
+      SecurityGroups: [!Ref AlbSecurityGroupId]
+      Tags:
+        - Key: Application
+          Value: forge
+
+  AlbListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'forge-${EnvironmentName}-web'
+      VpcId: !Ref VpcId
+      Port: 3000
+      Protocol: HTTP
+      TargetType: ip
+      HealthCheckPath: /api/health
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+
+  RedisSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Forge Redis notification cache
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref WebSecurityGroupId
+        - IpProtocol: tcp
+          FromPort: 6379
+          ToPort: 6379
+          SourceSecurityGroupId: !Ref WorkerSecurityGroupId
+      SecurityGroupEgress:
+        - IpProtocol: '-1'
+          CidrIp: 0.0.0.0/0
+
+  RedisSubnetGroup:
+    Type: AWS::ElastiCache::SubnetGroup
+    Properties:
+      Description: Forge private application subnets
+      SubnetIds: !Ref AppSubnets
+
+  RedisParameterGroup:
+    Type: AWS::ElastiCache::ParameterGroup
+    Properties:
+      CacheParameterGroupFamily: redis7
+      Description: Forge staging Redis parameters
+      Properties:
+        maxmemory-policy: noeviction
+
+  Redis:
+    Type: AWS::ElastiCache::ReplicationGroup
+    Properties:
+      ReplicationGroupId: !Sub 'forge-${EnvironmentName}'
+      ReplicationGroupDescription: Forge session notification cache
+      Engine: redis
+      EngineVersion: '7.1'
+      CacheNodeType: cache.t4g.micro
+      NumCacheClusters: 1
+      AutomaticFailoverEnabled: false
+      MultiAZEnabled: false
+      CacheSubnetGroupName: !Ref RedisSubnetGroup
+      SecurityGroupIds: [!GetAtt RedisSecurityGroup.GroupId]
+      CacheParameterGroupName: !Ref RedisParameterGroup
+      AtRestEncryptionEnabled: true
+      TransitEncryptionEnabled: false
+      SnapshotRetentionLimit: 0
+      Tags:
+        - Key: Application
+          Value: forge
+
+  WebTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub 'forge-${EnvironmentName}-web'
+      Cpu: '512'
+      Memory: '1024'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref WebTaskRoleArn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: web
+          Image: !Ref WebImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: NEXTAUTH_URL
+              Value: !Sub 'https://${DomainName}'
+            - Name: GITHUB_APP_SLUG
+              Value: forge-ai-swe
+            - Name: FORGE_PUBLICATION_TARGET
+              Value: !Ref PublicationTarget
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Ref DatabaseUrlSecretArn
+            - Name: REDIS_URL
+              ValueFrom: !Ref RedisUrlSecretArn
+            - Name: NEXTAUTH_SECRET
+              ValueFrom: !Ref NextAuthSecretArn
+            - Name: GOOGLE_CLIENT_ID
+              ValueFrom: !Ref GoogleClientIdSecretArn
+            - Name: GOOGLE_CLIENT_SECRET
+              ValueFrom: !Ref GoogleClientSecretArn
+            - Name: GITHUB_APP_ID
+              ValueFrom: !Ref GithubAppIdSecretArn
+            - Name: GITHUB_APP_PRIVATE_KEY
+              ValueFrom: !Ref GithubAppPrivateKeySecretArn
+            - Name: GITHUB_APP_CLIENT_ID
+              ValueFrom: !Ref GithubAppClientIdSecretArn
+            - Name: GITHUB_APP_CLIENT_SECRET
+              ValueFrom: !Ref GithubAppClientSecretArn
+            - Name: GITHUB_WEBHOOK_SECRET
+              ValueFrom: !Ref GithubWebhookSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WebLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: web
+      Tags:
+        - Key: Application
+          Value: forge
+
+  WorkerTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub 'forge-${EnvironmentName}-worker'
+      Cpu: '1024'
+      Memory: '2048'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref WorkerTaskRoleArn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: worker
+          Image: !Ref WorkerImageUri
+          Essential: true
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: SANDBOX_PROVIDER
+              Value: firecracker
+            - Name: FORGE_FIRECRACKER_CONFIG
+              Value: /run/forge/fleet.json
+            - Name: FORGE_AWS_CLI
+              Value: /usr/local/bin/aws
+            - Name: AWS_REGION
+              Value: !Ref AWS::Region
+            - Name: FORGE_FLEET_ACCOUNT
+              Value: !Ref AWS::AccountId
+            - Name: FORGE_FLEET_REGION
+              Value: !Ref AWS::Region
+            - Name: FORGE_FLEET_PORT
+              Value: !Ref RunnerApiPort
+            - Name: FORGE_FLEET_TAG_KEY
+              Value: !Ref RunnerFleetTagKey
+            - Name: FORGE_FLEET_TAG_VALUE
+              Value: !Ref RunnerFleetTagValue
+            - Name: FORGE_CHECKPOINT_BUCKET
+              Value: !Ref CheckpointBucketName
+            - Name: FORGE_CHECKPOINT_KMS_ARN
+              Value: !Ref CheckpointKmsKeyArn
+            - Name: FORGE_APPROVED_RELEASES
+              Value: !Join [',', !Ref ApprovedRunnerReleases]
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Ref DatabaseUrlSecretArn
+            - Name: REDIS_URL
+              ValueFrom: !Ref RedisUrlSecretArn
+            - Name: OPENCODE_API_KEY
+              ValueFrom: !Ref OpenCodeApiKeySecretArn
+            - Name: GITHUB_APP_ID
+              ValueFrom: !Ref GithubAppIdSecretArn
+            - Name: GITHUB_APP_PRIVATE_KEY
+              ValueFrom: !Ref GithubAppPrivateKeySecretArn
+            - Name: FORGE_RUNNER_CA
+              ValueFrom: !Ref RunnerCaSecretArn
+            - Name: FORGE_RUNNER_CERT
+              ValueFrom: !Ref RunnerClientCertSecretArn
+            - Name: FORGE_RUNNER_KEY
+              ValueFrom: !Ref RunnerClientKeySecretArn
+            - Name: FORGE_WORKER_ED25519
+              ValueFrom: !Ref WorkerEd25519KeySecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: worker
+      Tags:
+        - Key: Application
+          Value: forge
+
+  PublisherTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub 'forge-${EnvironmentName}-publisher'
+      Cpu: '512'
+      Memory: '1024'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref PublisherTaskRoleArn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: publisher
+          Image: !Ref WorkerImageUri
+          Essential: true
+          Command: ['node', '--import', 'tsx/esm', 'src/publish.ts', '--watch']
+          WorkingDirectory: /app/apps/worker
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: FORGE_PUBLISHER_CHECKPOINTS
+              Value: /run/forge/publisher-checkpoints.json
+            - Name: FORGE_PUBLICATION_TARGET
+              Value: !Ref PublicationTarget
+            - Name: FORGE_CHECKPOINT_BUCKET
+              Value: !Ref CheckpointBucketName
+            - Name: FORGE_CHECKPOINT_KMS_ARN
+              Value: !Ref CheckpointKmsKeyArn
+            - Name: FORGE_AWS_CLI
+              Value: /usr/local/bin/aws
+            - Name: FORGE_FLEET_ACCOUNT
+              Value: !Ref AWS::AccountId
+            - Name: FORGE_FLEET_REGION
+              Value: !Ref AWS::Region
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Ref DatabaseUrlSecretArn
+            - Name: GITHUB_APP_ID
+              ValueFrom: !Ref GithubAppIdSecretArn
+            - Name: GITHUB_APP_PRIVATE_KEY
+              ValueFrom: !Ref GithubAppPrivateKeySecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref PublisherLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: publisher
+      Tags:
+        - Key: Application
+          Value: forge
+
+  MigrationTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub 'forge-${EnvironmentName}-migration'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      TaskRoleArn: !Ref MigrationTaskRoleArn
+      RuntimePlatform:
+        CpuArchitecture: X86_64
+        OperatingSystemFamily: LINUX
+      ContainerDefinitions:
+        - Name: migration
+          Image: !Ref WorkerImageUri
+          Essential: true
+          Command: ['bun', 'run', '--cwd', 'packages/db', 'migrate:deploy']
+          WorkingDirectory: /app
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Ref DatabaseUrlSecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: migration
+      Tags:
+        - Key: Application
+          Value: forge
+
+  WebService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: web
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref WebTaskDefinition
+      DesiredCount: !Ref WebDesiredCount
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref WebSecurityGroupId]
+          Subnets: !Ref AppSubnets
+      LoadBalancers:
+        - ContainerName: web
+          ContainerPort: 3000
+          TargetGroupArn: !Ref WebTargetGroup
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+      EnableExecuteCommand: false
+
+  WorkerService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: worker
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref WorkerTaskDefinition
+      DesiredCount: !Ref WorkerDesiredCount
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref WorkerSecurityGroupId]
+          Subnets: !Ref AppSubnets
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+      EnableExecuteCommand: false
+
+  PublisherService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: publisher
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref PublisherTaskDefinition
+      DesiredCount: !Ref PublisherDesiredCount
+      LaunchType: FARGATE
+      PlatformVersion: LATEST
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups: [!Ref PublisherSecurityGroupId]
+          Subnets: !Ref AppSubnets
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+      EnableExecuteCommand: false
+
+Outputs:
+  ClusterName:
+    Value: !Ref Cluster
+  LoadBalancerDnsName:
+    Value: !GetAtt Alb.DNSName
+  WebServiceName:
+    Value: !GetAtt WebService.Name
+  WorkerServiceName:
+    Value: !GetAtt WorkerService.Name
+  PublisherServiceName:
+    Value: !GetAtt PublisherService.Name
+  MigrationTaskDefinitionArn:
+    Value: !Ref MigrationTaskDefinition
+  RedisEndpoint:
+    Value: !GetAtt Redis.PrimaryEndPoint.Address

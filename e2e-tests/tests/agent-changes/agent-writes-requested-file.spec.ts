@@ -8,15 +8,35 @@ test('agent mode writes the requested file, replies in the transcript, and leave
   page,
   worker,
   runId,
+  modelFixtures,
 }) => {
   const fileName = `E2E_AGENT_${runId.replaceAll('-', '_')}.md`
+  const filePath = `/workspace/repo/${fileName}`
   const fileContent = `${CONTENT_MARKER_PREFIX}-${runId}`
   const prompt = `${PROMPT_PREFIX} ${runId} Create a file at the repository root named ${fileName} whose entire content is exactly: ${fileContent}. Do not modify any other file. Do not commit or open a pull request. Then call finishSession with a one-line summary.`
   const transcript = page.getByRole('main')
+  const model = await modelFixtures([
+    {
+      text: 'I’ll create the requested file.',
+      afterTextDelayMs: 10_000,
+      tool: { name: 'writeFile', input: { path: filePath, content: fileContent } },
+    },
+    {
+      text: 'The file is ready.',
+      tool: { name: 'finishSession', input: { reason: 'Created the requested file.' } },
+    },
+  ])
 
   await test.step('the user sends an agent-mode request from the home composer', async () => {
     await createSessionViaHome(page, { prompt, mode: 'AGENT' })
-    await worker.start()
+    await worker.start(model.url)
+  })
+
+  await test.step('the browser shows model text while the response is still streaming', async () => {
+    await expect(transcript.getByText('I’ll create the requested file.')).toBeVisible({
+      timeout: SESSION_TIMEOUT_MS,
+    })
+    expect(model.completedRequests).toBe(0)
   })
 
   await test.step('the agent finishes its run and waits for the user', async () => {
@@ -37,7 +57,7 @@ test('agent mode writes the requested file, replies in the transcript, and leave
     for (let index = 0; index < workedCount; index += 1) {
       await workedBlocks.nth(index).click()
     }
-    await expect(transcript.getByText(`Writing \`${fileName}\``)).toBeVisible()
+    await expect(transcript.getByText(`Writing \`${filePath}\``)).toBeVisible()
   })
 
   await test.step('the changes panel lists the new file as added', async () => {
@@ -67,5 +87,46 @@ test('agent mode writes the requested file, replies in the transcript, and leave
       }),
     ).toBeVisible()
     await expect(page).toHaveURL(SESSION_URL_PATTERN)
+    expect(model.requests).toBe(2)
   })
+})
+
+test('measures a 20-tool turn with a 100-file diff', async ({
+  page,
+  worker,
+  runId,
+  modelFixtures,
+}) => {
+  test.skip(process.env.FORGE_MEASURE_DB !== '1', 'Run with FORGE_MEASURE_DB=1')
+  const directory = `forge-baseline-${runId}`
+  const model = await modelFixtures([
+    ...Array.from({ length: 19 }, (_, index) => {
+      const first = index === 0 ? 1 : 11 + (index - 1) * 5
+      const last = index === 0 ? 10 : first + 4
+      return {
+        text: `Writing fixture files ${first} through ${last}.`,
+        tool: {
+          name: 'runCommand',
+          input: {
+            cmd: `mkdir -p ${directory} && for i in $(seq ${first} ${last}); do printf "%s\\n" "$i" > "${directory}/file-$i.txt"; done`,
+          },
+        },
+      }
+    }),
+    {
+      text: 'Wrote 100 fixture files.',
+      tool: { name: 'finishSession', input: { reason: 'Completed the measurement workload.' } },
+    },
+  ])
+
+  await createSessionViaHome(page, {
+    mode: 'AGENT',
+    prompt: `${PROMPT_PREFIX} ${runId} Create 100 local fixture files in ${directory}. Do not publish.`,
+  })
+  await worker.start(model.url)
+  await expect(page.getByText(/Forge is waiting on you/)).toBeVisible({
+    timeout: SESSION_TIMEOUT_MS,
+  })
+  expect(model.requests).toBe(20)
+  await expect(page.getByRole('tab', { name: /Changes/ })).toContainText('100')
 })

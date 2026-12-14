@@ -16,7 +16,7 @@ enum SessionStatus {
   QUEUED
   RUNNING
   AWAITING_INPUT // agent paused, sandbox still alive within its idle window
-  PAUSED         // agent paused, sandbox reaped, resumable from pushed branch
+  PAUSED // agent paused, sandbox reaped, resumable from pushed branch
   DONE
   FAILED
 }
@@ -33,16 +33,32 @@ enum SessionMode {
 }
 
 enum StepType {
-  THOUGHT    // model's text/reasoning
+  THOUGHT // model's text/reasoning
   TOOL_CALL
   TOOL_RESULT
-  DIFF       // file change, captured at edit time
+  DIFF // file change, captured at edit time
   CHECKPOINT // automatic WIP commit pushed to session branch.. resume marker
-  STEERING   // user follow-up message injected mid-run
+  STEERING // user follow-up message injected mid-run
   STOP
 }
 
+enum AttemptStatus {
+  RESERVED
+  BOOTING
+  EXECUTING
+  CLEANING
+  ENDED
+}
+
+enum WorkspaceCheckpointStatus {
+  CAPTURING
+  UPLOADING
+  READY
+  FAILED
+}
+
 model User {
+  lastDispatchAt DateTime?
   id            String               @id @default(cuid())
   googleId      String               @unique
   email         String               @unique
@@ -62,43 +78,147 @@ model GithubInstallation {
   userId         String
   user           User     @relation(fields: [userId], references: [id])
   createdAt      DateTime @default(now())
+  revokedAt      DateTime?
+  revision       Int      @default(0)
 
   repos          Repo[]
 }
 
 model Repo {
   id             String             @id @default(cuid())
-  githubRepoId   BigInt             @unique
+  githubRepoId   BigInt
   fullName       String
   defaultBranch  String
   installationId String
   installation   GithubInstallation @relation(fields: [installationId], references: [id])
   updatedAt      DateTime           @updatedAt
+  removedAt      DateTime?
 
   sessions       Session[]
+
+  @@unique([installationId, githubRepoId])
+}
+
+model GithubWebhookDelivery {
+  id         String   @id
+  receivedAt DateTime @default(now())
+}
+
+model GithubLinkState {
+  digest         String   @id
+  userId         String
+  installationId String?
+  expiresAt      DateTime
+
+  @@index([expiresAt])
+}
+
+model WebRateLimit {
+  userId      String
+  scope       String
+  windowStart BigInt
+  count       Int
+
+  @@id([userId, scope])
 }
 
 model Session {
-  id           String        @id @default(cuid())
-  prompt       String
-  status       SessionStatus @default(QUEUED)
-  provider     ModelProvider @default(ANTHROPIC)
-  mode         SessionMode   @default(AGENT)
-  sandboxId    String?
-  branchName   String?
-  branchPushed Boolean       @default(false)
-  baseBranch   String?
-  prUrl        String?
-  userId       String
-  user         User          @relation(fields: [userId], references: [id])
-  repoId       String
-  repo         Repo          @relation(fields: [repoId], references: [id])
-  createdAt    DateTime      @default(now())
-  lastActiveAt DateTime      @default(now())
-  completedAt  DateTime?
+  id             String        @id @default(cuid())
+  prompt         String
+  status         SessionStatus @default(QUEUED)
+  provider       ModelProvider @default(ANTHROPIC)
+  mode           SessionMode   @default(AGENT)
+  sandboxId      String?
+  branchName     String?
+  branchPushed   Boolean       @default(false)
+  baseBranch     String?
+  sandboxBaseCommit String?
+  publicationId String? @db.Uuid
+  prUrl          String?
+  userId         String
+  user           User          @relation(fields: [userId], references: [id])
+  repoId         String
+  repo           Repo          @relation(fields: [repoId], references: [id])
+  createdAt      DateTime      @default(now())
+  lastActiveAt   DateTime      @default(now())
+  completedAt    DateTime?
+  generation     Int           @default(0)
+  eventSequence  BigInt        @default(0)
+  nextEligibleAt DateTime      @default(now())
+  enqueueKey     String?
+  enqueueDigest  String?
 
-  steps SessionStep[]
+  steps     SessionStep[]
   diffFiles SessionDiffFile[]
+  attempts  SessionAttempt[]
+  events    SessionEvent[]
+
+  @@unique([userId, enqueueKey])
+  @@index([status, nextEligibleAt, createdAt, id])
+  @@index([userId, createdAt, id])
+}
+
+model SessionAttempt {
+  cleanupRetryAt DateTime?
+  id              String                @id @default(uuid()) @db.Uuid
+  sessionId       String
+  session         Session               @relation(fields: [sessionId], references: [id], onDelete: Restrict)
+  generation      Int
+  workerId        String
+  status          AttemptStatus         @default(RESERVED)
+  leaseExpiresAt  DateTime
+  stopRequestedAt DateTime?
+  createdAt       DateTime              @default(now())
+  endedAt         DateTime?
+  terminalReason  String?
+  sandboxRunnerId String?              @db.Uuid
+  sandboxReleaseSha256 String?
+  sandboxBootId String?                @db.Uuid
+  sandboxReservationId String?         @unique @db.Uuid
+  checkpoints     WorkspaceCheckpoint[]
+
+  @@unique([sessionId, generation])
+  @@index([status, leaseExpiresAt])
+}
+
+model SessionEvent {
+  sessionId  String
+  session    Session   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  sequence   BigInt
+  generation Int?
+  kind       String
+  payload    Json
+  consumedAt DateTime?
+  createdAt  DateTime  @default(now())
+
+  @@id([sessionId, sequence])
+  @@index([sessionId, kind, consumedAt, sequence])
+}
+
+model WorkspaceCheckpoint {
+  id              String                    @id @default(uuid()) @db.Uuid
+  attemptId       String                    @db.Uuid
+  attempt         SessionAttempt            @relation(fields: [attemptId], references: [id], onDelete: Restrict)
+  status          WorkspaceCheckpointStatus @default(CAPTURING)
+  baseCommit      String
+  eventSequence   BigInt
+  manifestVersion Int
+  objectKey       String?
+  objectVersion   String?
+  sizeBytes       BigInt?
+  sha256          String?
+  createdAt       DateTime                  @default(now())
+
+  @@index([attemptId, status, eventSequence])
+}
+
+model CheckpointDeletion {
+  objectKey     String
+  objectVersion String
+  createdAt     DateTime @default(now())
+
+  @@id([objectKey, objectVersion])
+  @@index([createdAt])
 }
 
 model SessionDiffFile {
@@ -132,4 +252,62 @@ model SessionStep {
 
   @@index([sessionId, stepNumber])
   @@index([sessionId, type, consumedAt])
+}
+
+enum PublicationState {
+  APPROVED
+  PREPARING
+  CREATING_REF
+  CREATING_PR
+  PUBLISHED
+  BLOCKED
+  AMBIGUOUS
+}
+
+model Publication {
+  id String @id @db.Uuid
+  sessionId String
+  userId String
+  repoId String
+  githubRepoId BigInt
+  installationId String
+  installationRevision Int
+  fullName String
+  base String
+  baseCommit String
+  destination String
+  generation Int
+  checkpointId String @db.Uuid
+  digest String
+  reviewDigest String
+  state PublicationState @default(APPROVED)
+  createdAt DateTime @default(now())
+  expiresAt DateTime
+  commitSha String?
+  prNumber Int?
+  updatedAt DateTime @updatedAt
+
+  @@unique([githubRepoId,destination])
+  @@index([state,createdAt])
+  @@index([sessionId,createdAt])
+}
+
+enum RunnerBootState {
+  READY
+  DRAINING
+  RETIRED
+}
+
+model RunnerEnrollment {
+  runnerId String @db.Uuid
+  bootId String @db.Uuid
+  releaseSha256 String
+  state RunnerBootState
+  ec2Account String?
+  ec2Region String?
+  ec2InstanceId String?
+  endpoint String?
+  lastReadyAt DateTime
+
+  @@id([runnerId,bootId])
 }

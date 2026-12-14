@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { prisma } from '@repo/db'
-import { requireOwnedSession, requireUser } from '@/lib/auth-guards'
+import { appendSessionEvent, prisma } from '@repo/db'
+import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
@@ -11,25 +11,37 @@ export async function POST(_request: NextRequest, { params }: { params: Promise<
   const parsedParams = parseParams({ id: sessionId }, idParamSchema)
   if ('error' in parsedParams) return parsedParams.error
 
-  const user = await requireUser()
+  const user = await requireUser('session-write')
   if ('error' in user) return user.error
 
   try {
-    const owned = await requireOwnedSession(sessionId, user.data.userId, { status: true })
-    if ('error' in owned) return owned.error
-    const session = owned.data
-
-    if (session.status === 'RUNNING') {
-      await requestStop(sessionId)
-    } else if (session.status === 'QUEUED') {
-      const cancelled = await prisma.session.updateMany({
-        where: { id: sessionId, status: 'QUEUED' },
-        data: { status: 'AWAITING_INPUT', completedAt: null, lastActiveAt: new Date() },
+    return await prisma.$transaction(async (tx) => {
+      const session = await lockOwnedSession(tx, sessionId, user.data.userId)
+      if (!session) return NextResponse.json({ error: 'Session not found' }, { status: 404 })
+      const [attempt] = await tx.sessionAttempt.updateManyAndReturn({
+        where: {
+          sessionId,
+          status: { in: ['RESERVED', 'BOOTING', 'EXECUTING'] },
+          stopRequestedAt: null,
+        },
+        data: { stopRequestedAt: new Date() },
+        select: { generation: true },
       })
-      if (cancelled.count === 0) await requestStop(sessionId)
-    }
-
-    return NextResponse.json({ success: true })
+      if (attempt) {
+        await appendSessionEvent(tx, sessionId, attempt.generation, 'stop_requested', {})
+      }
+      if (session.status === 'QUEUED') {
+        await tx.session.update({
+          where: { id: sessionId },
+          data: { status: 'AWAITING_INPUT', completedAt: null, lastActiveAt: new Date() },
+        })
+        await appendSessionEvent(tx, sessionId, null, 'queue_cancelled', {})
+      }
+      return NextResponse.json({
+        success: true,
+        status: session.status === 'QUEUED' ? 'AWAITING_INPUT' : session.status,
+      })
+    })
   } catch (error) {
     log.error('failed to stop session', {
       sessionId,
@@ -37,20 +49,4 @@ export async function POST(_request: NextRequest, { params }: { params: Promise<
     })
     return NextResponse.json({ error: 'Failed to stop session' }, { status: 500 })
   }
-}
-
-async function requestStop(sessionId: string): Promise<void> {
-  const lastStep = await prisma.sessionStep.findFirst({
-    where: { sessionId },
-    orderBy: [{ stepNumber: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
-    select: { stepNumber: true },
-  })
-  await prisma.sessionStep.create({
-    data: {
-      sessionId,
-      stepNumber: (lastStep?.stepNumber ?? 0) + 1,
-      type: 'STOP',
-      content: {},
-    },
-  })
 }

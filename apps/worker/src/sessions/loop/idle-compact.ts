@@ -55,7 +55,7 @@ export async function runIdleCompaction(args: {
     idleUsage,
   })
   if (idleCompactions === 0) {
-    publishEvent(sessionId, {
+    await publishEvent(sessionId, {
       type: 'compaction',
       stepNumber: stepNumberOffset,
       compacted: false,

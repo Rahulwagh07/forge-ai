@@ -5,7 +5,8 @@ import type { SandboxHandle, SandboxProvider } from '@repo/sandbox'
 import { log } from '../runtime/log.ts'
 import { GIT_IDENTITY } from '../constants.ts'
 
-const sandboxProvider: SandboxProvider = getSandboxProvider()
+let provider: SandboxProvider | undefined
+const getProvider = () => (provider ??= getSandboxProvider())
 
 export type ManagedSandbox = {
   sandbox: SandboxHandle
@@ -47,19 +48,23 @@ async function destroyIdleSandboxes(): Promise<void> {
     const session = await prisma.session
       .findUnique({
         where: { id: sessionId },
-        select: { status: true },
+        select: { status: true, generation: true },
       })
       .catch(() => null)
-    if (!session || session.status === 'RUNNING') continue
+    if (!session || session.status === 'RUNNING' || session.status === 'QUEUED') continue
+    if (managedSandboxes.get(sessionId) !== managed) continue
 
     managedSandboxes.delete(sessionId)
-    await managed.sandbox.destroy().catch((error) => {
+    try {
+      await managed.sandbox.destroy()
+    } catch (error) {
       log.error('failed to reap idle sandbox', {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
       })
-    })
-    await markSessionPaused(sessionId).catch((error) =>
+      continue
+    }
+    await markSessionPaused(sessionId, session.generation, managed.sandbox.id).catch((error) =>
       log.warn('failed to mark session paused after reap', {
         sessionId,
         error: error instanceof Error ? error.message : String(error),
@@ -73,7 +78,7 @@ async function destroyIdleSandboxes(): Promise<void> {
 
 async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Promise<void> {
   try {
-    const orphans = await sandboxProvider.listSandboxes()
+    const orphans = await getProvider().listSandboxes()
     for (const orphan of orphans) {
       const managed = managedSandboxes.get(orphan.sessionId)
       if (managed?.sandbox.id === orphan.id) continue // this process still owns it
@@ -81,19 +86,19 @@ async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Pr
       const session = await prisma.session
         .findUnique({
           where: { id: orphan.sessionId },
-          select: { status: true, lastActiveAt: true },
+          select: { status: true, lastActiveAt: true, generation: true },
         })
         .catch(() => null)
       if (!session) continue
-      if (session.status === 'RUNNING') continue
+      if (session.status === 'RUNNING' || session.status === 'QUEUED') continue
       if (
         session.status === 'AWAITING_INPUT' &&
         now - session.lastActiveAt.getTime() < idleTimeoutMs
       )
         continue
 
-      await sandboxProvider.destroySandbox(orphan.id)
-      await markSessionPaused(orphan.sessionId).catch((error) =>
+      await getProvider().destroySandbox(orphan.id)
+      await markSessionPaused(orphan.sessionId, session.generation, orphan.id).catch((error) =>
         log.warn('failed to mark orphan session paused', {
           sessionId: orphan.sessionId,
           error: error instanceof Error ? error.message : String(error),
@@ -108,10 +113,20 @@ async function destroyOrphanedContainers(now: number, idleTimeoutMs: number): Pr
   }
 }
 
-async function markSessionPaused(sessionId: string): Promise<void> {
+async function markSessionPaused(
+  sessionId: string,
+  generation: number,
+  sandboxId: string,
+): Promise<void> {
   await prisma.session.updateMany({
-    where: { id: sessionId, status: 'AWAITING_INPUT' },
-    data: { status: 'PAUSED', lastActiveAt: new Date() },
+    where: {
+      id: sessionId,
+      generation,
+      sandboxId,
+      status: 'AWAITING_INPUT',
+      attempts: { none: { status: { not: 'ENDED' } } },
+    },
+    data: { status: 'PAUSED', sandboxId: null, lastActiveAt: new Date() },
   })
 }
 
@@ -138,7 +153,7 @@ export async function acquireSandbox(
   }
 
   log.info('creating sandbox', { sessionId, askMode, resumeMode, branchName, baseBranch })
-  const sandbox = await sandboxProvider.create({
+  const sandbox = await getProvider().create({
     repoCloneUrl,
     ...(askMode
       ? baseBranch

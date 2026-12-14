@@ -1,0 +1,4 @@
+scripts/*.sh text eol=lf
+ami/*.sh text eol=lf
+ami/*.service text eol=lf
+ami/*.pkr.hcl text eol=lf

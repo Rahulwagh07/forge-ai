@@ -1,12 +1,12 @@
 import { NextResponse } from 'next/server'
 import { prisma } from '@repo/db'
 import { syncUserGithubInstallations } from '@/lib/github-sync'
-import { requireUser } from '@/lib/auth-guards'
+import { ownedRepoScope, requireUser } from '@/lib/auth-guards'
 import { env } from '@/env'
 import { log } from '@/lib/log'
 
 export async function POST() {
-  const user = await requireUser()
+  const user = await requireUser('github-link')
   if ('error' in user) return user.error
   const userId = user.data.userId
 
@@ -21,7 +21,7 @@ export async function POST() {
     }
 
     const repos = await prisma.repo.findMany({
-      where: { installationId: installation.id },
+      where: { installationId: installation.id, ...ownedRepoScope(userId) },
       select: { fullName: true },
     })
 
