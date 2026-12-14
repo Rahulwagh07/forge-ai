@@ -42,16 +42,23 @@ deploy_compute() {
   f() { out "$foundation_out" "$1"; }
 
   models=${models//[[:space:]]/}
-  [[ "$models" =~ ^(hoonify|opencode):[a-zA-Z0-9._:/-]+(,(hoonify|opencode):[a-zA-Z0-9._:/-]+)*$ ]] || {
+  # Route rules mirror parseModel in packages/db/model-catalog.ts so a catalog
+  # the application rejects can never reach the tasks.
+  [[ "$models" =~ ^(hoonify|opencode):[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}(,(hoonify|opencode):[A-Za-z0-9][A-Za-z0-9._:/-]{0,159})*$ ]] || {
     echo "Invalid FORGE_MODELS for this ECS deployment" >&2
     exit 1
   }
+  # Saved sessions keep their provider route after the picker catalog changes,
+  # so inject every provider secret the foundation supplies, not only the
+  # providers in FORGE_MODELS.
+  hoonify_arn=$(f HoonifyApiKeySecretArn)
+  opencode_arn=$(f OpenCodeApiKeySecretArn)
+  [ "$hoonify_arn" = None ] && hoonify_arn=''
+  [ "$opencode_arn" = None ] && opencode_arn=''
   if [[ ",$models" == *,hoonify:* ]]; then
-    hoonify_arn=$(f HoonifyApiKeySecretArn)
     need HoonifyApiKeySecretArn "$hoonify_arn"
   fi
   if [[ ",$models" == *,opencode:* ]]; then
-    opencode_arn=$(f OpenCodeApiKeySecretArn)
     need OpenCodeApiKeySecretArn "$opencode_arn"
   fi
 

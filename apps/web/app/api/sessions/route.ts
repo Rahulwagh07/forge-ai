@@ -66,12 +66,6 @@ export async function POST(request: NextRequest) {
     const { repoId, prompt, provider, mode, baseBranch } = parsed.data
     const models = modelCatalog()
     const modelRoute = parsed.data.modelRoute ?? models[0]!.route
-    if (!models.some((option) => option.route === modelRoute)) {
-      return NextResponse.json(
-        { error: 'Model unavailable. Refresh the page and choose another model.' },
-        { status: 400 },
-      )
-    }
     const enqueueDigest = enqueueKey
       ? createHash('sha256')
           .update(
@@ -86,6 +80,27 @@ export async function POST(request: NextRequest) {
           )
           .digest('hex')
       : null
+
+    // Replay a saved request before applying current catalog rules: a retry
+    // must still resolve its session after the model leaves FORGE_MODELS.
+    if (enqueueDigest) {
+      const prior = await prisma.session.findFirst({
+        where: { ...ownedSessionScope(userId), enqueueKey },
+        select: { id: true, status: true, enqueueDigest: true },
+      })
+      if (prior) {
+        return prior.enqueueDigest === enqueueDigest
+          ? NextResponse.json({ sessionId: prior.id, status: prior.status })
+          : NextResponse.json({ error: 'Idempotency key is already in use' }, { status: 409 })
+      }
+    }
+
+    if (!models.some((option) => option.route === modelRoute)) {
+      return NextResponse.json(
+        { error: 'Model unavailable. Refresh the page and choose another model.' },
+        { status: 400 },
+      )
+    }
 
     const repo = await prisma.repo.findFirst({
       where: { id: repoId, ...ownedRepoScope(userId) },

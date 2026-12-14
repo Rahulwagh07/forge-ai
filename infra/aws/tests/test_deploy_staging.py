@@ -52,7 +52,7 @@ elif operation == ["ecs", "describe-tasks"]:
 
 
 class DeployStagingTests(unittest.TestCase):
-    def rollout(self, scenario):
+    def rollout(self, scenario, extra_env=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             aws = root / "aws"
@@ -65,6 +65,7 @@ class DeployStagingTests(unittest.TestCase):
                 ["bash", str(script), "compute"],
                 env={
                     **os.environ,
+                    **(extra_env or {}),
                     "PATH": f"{root}:{os.environ['PATH']}",
                     "SCENARIO": scenario,
                     "AWS_CALLS": str(calls_file),
@@ -77,7 +78,11 @@ class DeployStagingTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            calls = [json.loads(line) for line in calls_file.read_text().splitlines()]
+            calls = (
+                [json.loads(line) for line in calls_file.read_text().splitlines()]
+                if calls_file.exists()
+                else []
+            )
             return result, calls
 
     def test_bootstrap_migrates_before_starting_services(self):
@@ -115,6 +120,46 @@ class DeployStagingTests(unittest.TestCase):
                 deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]
                 self.assertEqual(len(deploys), 1)
                 self.assertIn("WebDesiredCount=0", deploys[0])
+
+    def test_model_catalog_follows_application_route_rules(self):
+        invalid = [
+            "hoonify:/foo",
+            "hoonify:" + "a" * 161,
+            "hoonify:model,,opencode:other",
+            "hoonify:model,",
+            "hoonify:-model",
+            "HOONIFY:model",
+        ]
+        for models in invalid:
+            with self.subTest(models=models):
+                result, calls = self.rollout("update", {"FORGE_MODELS": models})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid FORGE_MODELS", result.stderr)
+                self.assertFalse(
+                    any(c[:2] == ["cloudformation", "deploy"] for c in calls)
+                )
+
+        for models in ("hoonify:" + "a" * 160, "opencode:mimo-v2.6-flash"):
+            with self.subTest(models=models):
+                result, calls = self.rollout("update", {"FORGE_MODELS": models})
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_model_catalog_keeps_credentials_for_saved_sessions(self):
+        result, calls = self.rollout(
+            "update", {"FORGE_MODELS": "hoonify:glm-5,opencode:mimo-v2.6-flash"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
+        self.assertIn("ModelCatalog=hoonify:glm-5,opencode:mimo-v2.6-flash", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=fixture", deploy)
+        self.assertIn("OpenCodeApiKeySecretArn=fixture", deploy)
+
+        result, calls = self.rollout("update", {"FORGE_MODELS": "hoonify:glm-5"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploy = next(c for c in calls if c[:2] == ["cloudformation", "deploy"])
+        self.assertIn("ModelCatalog=hoonify:glm-5", deploy)
+        self.assertIn("HoonifyApiKeySecretArn=fixture", deploy)
+        self.assertIn("OpenCodeApiKeySecretArn=fixture", deploy)
 
     def test_access_denial_is_not_treated_as_a_missing_stack(self):
         result, calls = self.rollout("access-denied")
