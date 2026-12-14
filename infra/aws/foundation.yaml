@@ -27,6 +27,13 @@ Parameters:
     Type: String
     Default: 6938fd4d98bab03faadb97b34396831e3780aea1
     Description: Thumbprint for the GitHub Actions OIDC provider
+  GithubOidcSubjectPrefix:
+    Type: String
+    Default: ''
+    Description: Exact sub_claim_prefix from the repository Actions OIDC API, including immutable owner and repository IDs
+    AllowedPattern: '^$|^repo:[A-Za-z0-9_.-]+@[0-9]+/[A-Za-z0-9_.-]+@[0-9]+$'
+Conditions:
+  HasGithubOidcSubjectPrefix: !Not [!Equals [!Ref GithubOidcSubjectPrefix, '']]
 Resources:
   Vpc:
     Type: AWS::EC2::VPC
@@ -643,8 +650,10 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-              StringLike:
-                token.actions.githubusercontent.com:sub: !Sub 'repo:${GithubRepository}:environment:${EnvironmentName}'
+                token.actions.githubusercontent.com:sub: !If
+                  - HasGithubOidcSubjectPrefix
+                  - !Sub '${GithubOidcSubjectPrefix}:environment:${EnvironmentName}'
+                  - !Sub 'repo:${GithubRepository}:environment:${EnvironmentName}'
       ManagedPolicyArns:
         # PowerUserAccess covers CloudFormation, ELBv2, ACM, ECS, logs and secrets for
         # stack deploys; it excludes IAM mutations, which stay scoped below.

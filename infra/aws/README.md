@@ -52,6 +52,12 @@ cfn-lint --regions ap-southeast-2 infra/aws/*.yaml
 1. **`foundation.yaml`** — VPC, subnets, VPC endpoints, security groups, ECS
    task roles, application secrets, GitHub OIDC deploy role, VPC flow logs.
    Requires `GithubRepository` (owner/repo) and `GithubOidcThumbprint`.
+   For repositories using immutable OIDC subjects, also set
+   `GithubOidcSubjectPrefix` to the exact `sub_claim_prefix` returned by
+   `gh api repos/OWNER/REPO/actions/oidc/customization/sub` (for example,
+   `repo:octocat@123/forge@456`). The deploy role trusts that prefix with
+   `:environment:staging` appended. Keep the stack parameters current after
+   repository renames; a name-only subject does not match an immutable subject.
    Deploy once; it is the bootstrap stack.
 2. **Database — Neon.** Create a Neon project in `ap-southeast-2` and copy
    the **pooled** connection string. Store it in the
