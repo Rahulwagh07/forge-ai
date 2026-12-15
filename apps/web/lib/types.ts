@@ -51,7 +51,9 @@ export type StoredStep = {
   createdAt?: string
 }
 
+export type WorkspaceStatus = { activity: string | null; savedAt: string | null }
 export type SessionEvent =
+  | ({ type: 'workspace_status' } & WorkspaceStatus)
   | { type: 'init'; session: Record<string, unknown> }
   | { type: 'status'; status: SessionStatus; error?: string }
   | {

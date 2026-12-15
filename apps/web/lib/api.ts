@@ -36,19 +36,23 @@ async function request<T>(url: string, init?: Record<string, unknown>): Promise<
   }
 }
 
-export function sessionStreamUrl(sessionId: string): string {
-  return `${API.sessions}/${sessionId}/stream`
+export function sessionStreamUrl(sessionId: string, cursor: string): string {
+  return `${API.sessions}/${sessionId}/stream?cursor=${encodeURIComponent(cursor)}`
 }
 
-export function createSession(input: {
-  repoId: string
-  prompt: string
-  mode: 'ASK' | 'AGENT'
-  baseBranch?: string
-}): Promise<{ sessionId: string; status: string }> {
+export function createSession(
+  input: {
+    repoId: string
+    prompt: string
+    mode: 'ASK' | 'AGENT'
+    modelRoute: string
+    baseBranch?: string
+  },
+  idempotencyKey = crypto.randomUUID(),
+): Promise<{ sessionId: string; status: string }> {
   return request(API.sessions, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idempotencyKey },
     data: input,
   })
 }
@@ -75,7 +79,7 @@ export function sendSteering(sessionId: string, message: string): Promise<void> 
   })
 }
 
-export function stopSession(sessionId: string): Promise<void> {
+export function stopSession(sessionId: string): Promise<{ status: string }> {
   return request(`${API.sessions}/${sessionId}/stop`, { method: 'POST' })
 }
 

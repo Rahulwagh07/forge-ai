@@ -1,0 +1,16 @@
+{
+  "EnvironmentName": "staging",
+  "AmiId": "ami-0f31268eac47ee235",
+  "RunnerBinSha256": "523acead5118eeaa5c7bf7fa19c28bed144becc2ef514b2ba4d84e6f48257566",
+  "InstanceType": "c7i-flex.large",
+  "GuestBucketName": "forge-guest-images-test-1",
+  "GuestBucketOwner": "980564571369",
+  "GuestKmsKeyArn": "arn:aws:kms:ap-southeast-2:980564571369:key/7d251913-59f7-498a-8e5a-277234734bdb",
+  "GuestDigest": "0677a782cff65cdcf17d2ad1c9b6dba70826cee9cf652b85a0c58ee5091f4b4b",
+  "GuestManifestVersion": "UR5Irc5qaB_VgKWoZXg8cULQrhFbjZHH",
+  "GuestSignatureVersion": "3wO_jr0.uYf9.KABRp7xI7hv_2xY1jv9",
+  "GuestKernelSha256": "1fd20d8cca2c2e332e42eb5594e5765f2d05bb960ad55235667d74b990b33942",
+  "GuestRootfsSha256": "077e2d756fa9fdcda1921b4e542f909f470d7fd811acb80a43831ce9ef7b9f91",
+  "GuestVerificationKey": "51f243065fbe285777b67696fa3fbbd0875fc50b720eee608cfa70e54170388c",
+  "ApprovedRunnerRelease": "9d2d10d826c9a4f55beb3f489a42493631e50a2a684f910fcbd4c5d4bd988318"
+}

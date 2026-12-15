@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@repo/db'
 import { appOctokit, loadAppConfigFromEnv } from '@repo/github'
-import { requireUser } from '@/lib/auth-guards'
+import { ownedRepoScope, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
 import { parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
@@ -16,15 +16,12 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   if ('error' in user) return user.error
   const userId = user.data.userId
 
-  const repo = await prisma.repo.findUnique({
-    where: { id: repoId },
+  const repo = await prisma.repo.findFirst({
+    where: { id: repoId, ...ownedRepoScope(userId) },
     include: { installation: true },
   })
   if (!repo) {
     return NextResponse.json({ error: 'Repository not found' }, { status: 404 })
-  }
-  if (repo.installation.userId !== userId) {
-    return NextResponse.json({ error: 'Not authorized for this repo' }, { status: 403 })
   }
 
   try {

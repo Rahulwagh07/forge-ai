@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare Firecracker cgroup controls
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+CPUAccounting=yes
+MemoryAccounting=yes
+IOAccounting=yes
+TasksAccounting=yes
+ExecStart=/usr/local/libexec/forge-firecracker/configure-cgroups.sh

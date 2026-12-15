@@ -1,0 +1,14 @@
+[Unit]
+Description=Forge privileged Firecracker jailer helper
+Requires=forge-firecracker-cgroups.service forge-firecracker-cache.service
+After=forge-firecracker-cgroups.service forge-firecracker-cache.service
+ConditionPathExists=/etc/forge-firecracker/helper.json
+
+[Service]
+Type=exec
+ExecStartPre=/usr/bin/test -c /dev/kvm
+ExecStartPre=/usr/local/bin/forge-firecracker-artifacts check-helper /etc/forge-firecracker/helper.json /etc/forge-firecracker/guest-signing-key
+ExecStart=/usr/local/bin/forge-firecracker-jailer serve /etc/forge-firecracker/helper.json
+Restart=on-failure
+RestartSec=2
+UMask=0077

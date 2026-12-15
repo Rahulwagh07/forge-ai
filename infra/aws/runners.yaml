@@ -1,0 +1,314 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Forge staging runner fleet - release bucket, instance bootstrap, launch template and ASG
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: staging
+    AllowedPattern: '^[a-z0-9-]+$'
+  RunnerSubnets:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private runner subnets with KVM-capable instance placement
+  RunnerSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  RunnerRoleName:
+    Type: String
+    Description: IAM role name created by foundation.yaml for runner instances
+  RunnerInstanceProfileName:
+    Type: String
+    Description: Instance profile name output by foundation.yaml
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Approved Forge runner AMI built by services/firecracker Packer config
+  InstanceType:
+    Type: String
+    Default: c7i-flex.large
+  FleetMinSize:
+    Type: Number
+    Default: 2
+    MinValue: 0
+  FleetMaxSize:
+    Type: Number
+    Default: 4
+    MinValue: 1
+  FleetDesiredSize:
+    Type: Number
+    Default: 2
+    MinValue: 0
+  RunnerApiPort:
+    Type: Number
+    Default: 9443
+    Description: Private worker API port terminated by mutual TLS on each runner
+  CapacityVcpus:
+    Type: Number
+    Default: 2
+  CapacityMemoryMiB:
+    Type: Number
+    Default: 3072
+  CapacityWorkspaceBytes:
+    Type: Number
+    Default: 8589934592
+  Slots:
+    Type: Number
+    Default: 2
+  GuestBucketName:
+    Type: String
+    Description: Existing bucket holding signed guest release artifacts
+  GuestBucketOwner:
+    Type: String
+    AllowedPattern: '^[0-9]{12}$'
+  GuestKmsKeyArn:
+    Type: String
+  GuestDigest:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{64}$'
+    Description: Approved guest release manifest digest
+  GuestManifestVersion:
+    Type: String
+  GuestSignatureVersion:
+    Type: String
+  GuestKernelSha256:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{64}$'
+  GuestRootfsSha256:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{64}$'
+  GuestVerificationKey:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{64}$'
+    Description: Ed25519 guest release verification key baked into the AMI
+  RunnerTlsCaSecretArn:
+    Type: String
+  RunnerServerCertSecretArn:
+    Type: String
+  RunnerServerKeySecretArn:
+    Type: String
+  WorkerSigningPubSecretArn:
+    Type: String
+  RunnerDrainPubSecretArn:
+    Type: String
+  BootstrapScriptSha256:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{64}$'
+    Description: SHA-256 of runner-bootstrap.sh; instances fetch the matching content-addressed object
+  RunnerBinSha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[0-9a-f]{64}$'
+    Description: Optional SHA-256 of a forge-runner-bin tarball that replaces the AMI-baked runner binaries
+
+Resources:
+  RunnerReleaseBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'forge-runner-releases-${EnvironmentName}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+              KMSMasterKeyID: !GetAtt RunnerReleaseKey.Arn
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+
+  RunnerReleaseKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts Forge runner release artifacts
+      EnableKeyRotation: true
+      Tags:
+        - Key: Application
+          Value: !Sub 'forge-${EnvironmentName}-runners'
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EnableAccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+
+  RunnerReleaseBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref RunnerReleaseBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt RunnerReleaseBucket.Arn
+              - !Sub '${RunnerReleaseBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': false
+
+  RunnerInstancePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'forge-${EnvironmentName}-runner-instance'
+      Roles: [!Ref RunnerRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadReleaseArtifacts
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:GetObjectVersion
+              - s3:ListBucket
+            Resource:
+              - !GetAtt RunnerReleaseBucket.Arn
+              - !Sub '${RunnerReleaseBucket.Arn}/*'
+              - !Sub 'arn:aws:s3:::${GuestBucketName}'
+              - !Sub 'arn:aws:s3:::${GuestBucketName}/*'
+          - Sid: DecryptReleaseArtifacts
+            Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:DescribeKey
+            Resource:
+              - !GetAtt RunnerReleaseKey.Arn
+              - !Ref GuestKmsKeyArn
+          - Sid: ReadRunnerSecrets
+            Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource:
+              - !Ref RunnerTlsCaSecretArn
+              - !Ref RunnerServerCertSecretArn
+              - !Ref RunnerServerKeySecretArn
+              - !Ref WorkerSigningPubSecretArn
+              - !Ref RunnerDrainPubSecretArn
+          - Sid: RunnerLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/forge/${EnvironmentName}/*'
+
+  RunnerLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub 'forge-${EnvironmentName}-runner'
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name: !Ref RunnerInstanceProfileName
+        SecurityGroupIds: [!Ref RunnerSecurityGroupId]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        CpuOptions:
+          NestedVirtualization: enabled
+        Monitoring:
+          Enabled: false
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 60
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            export AWS_DEFAULT_REGION=${AWS::Region}
+            aws s3 cp s3://${RunnerReleaseBucket}/bootstrap/${BootstrapScriptSha256}/runner-bootstrap.sh /usr/local/libexec/forge-firecracker/bootstrap.sh
+            echo '${BootstrapScriptSha256}  /usr/local/libexec/forge-firecracker/bootstrap.sh' | sha256sum --check --strict
+            chmod 755 /usr/local/libexec/forge-firecracker/bootstrap.sh
+            cat > /etc/forge-firecracker/bootstrap.env <<'ENV'
+            RUNNER_TLS_CA_ARN=${RunnerTlsCaSecretArn}
+            RUNNER_SERVER_CERT_ARN=${RunnerServerCertSecretArn}
+            RUNNER_SERVER_KEY_ARN=${RunnerServerKeySecretArn}
+            WORKER_SIGNING_PUB_ARN=${WorkerSigningPubSecretArn}
+            RUNNER_DRAIN_PUB_ARN=${RunnerDrainPubSecretArn}
+            GUEST_BUCKET=${GuestBucketName}
+            GUEST_BUCKET_OWNER=${GuestBucketOwner}
+            GUEST_KMS_KEY=${GuestKmsKeyArn}
+            GUEST_DIGEST=${GuestDigest}
+            GUEST_MANIFEST_VERSION=${GuestManifestVersion}
+            GUEST_SIGNATURE_VERSION=${GuestSignatureVersion}
+            GUEST_REGION=${AWS::Region}
+            GUEST_KERNEL_SHA256=${GuestKernelSha256}
+            GUEST_ROOTFS_SHA256=${GuestRootfsSha256}
+            GUEST_VERIFICATION_KEY=${GuestVerificationKey}
+            SLOTS=${Slots}
+            CAPACITY_VCPUS=${CapacityVcpus}
+            CAPACITY_MEMORY_MIB=${CapacityMemoryMiB}
+            CAPACITY_WORKSPACE_BYTES=${CapacityWorkspaceBytes}
+            RUNNER_API_PORT=${RunnerApiPort}
+            RUNNER_LOG_GROUP=/forge/${EnvironmentName}/runner-bootstrap
+            RUNNER_RELEASE_BUCKET=${RunnerReleaseBucket}
+            RUNNER_BIN_TARBALL_SHA=${RunnerBinSha256}
+            ENV
+            chmod 600 /etc/forge-firecracker/bootstrap.env
+            cat > /etc/systemd/system/forge-firecracker-enroll.service <<'UNIT'
+            [Unit]
+            Description=Forge runner boot enrollment
+            After=network-online.target
+            Wants=network-online.target
+            Before=forge-firecracker-worker-api.service forge-firecracker-jailer.service forge-firecracker-cache.service
+
+            [Service]
+            Type=oneshot
+            RemainAfterExit=yes
+            ExecStart=/usr/local/libexec/forge-firecracker/bootstrap.sh
+
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            systemctl daemon-reload
+            systemctl enable forge-firecracker-enroll.service
+            if systemctl start forge-firecracker-enroll.service; then
+              systemctl start forge-firecracker-worker-api.service
+            fi
+
+  RunnerFleet:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub 'forge-${EnvironmentName}-runners'
+      VPCZoneIdentifier: !Ref RunnerSubnets
+      LaunchTemplate:
+        LaunchTemplateId: !Ref RunnerLaunchTemplate
+        Version: !GetAtt RunnerLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref FleetMinSize
+      MaxSize: !Ref FleetMaxSize
+      DesiredCapacity: !Ref FleetDesiredSize
+      HealthCheckType: EC2
+      HealthCheckGracePeriod: 300
+      Tags:
+        - Key: forge:environment
+          Value: !Ref EnvironmentName
+          PropagateAtLaunch: true
+        - Key: forge:component
+          Value: runner
+          PropagateAtLaunch: true
+        - Key: ForgeFleet
+          Value: !Ref EnvironmentName
+          PropagateAtLaunch: true
+
+Outputs:
+  AsgName:
+    Value: !Ref RunnerFleet
+  LaunchTemplateId:
+    Value: !Ref RunnerLaunchTemplate
+  ReleaseBucketName:
+    Value: !Ref RunnerReleaseBucket
+  ReleaseBucketArn:
+    Value: !GetAtt RunnerReleaseBucket.Arn
+  ReleaseKeyArn:
+    Value: !GetAtt RunnerReleaseKey.Arn
+  RunnerInstancePolicyArn:
+    Value: !Ref RunnerInstancePolicy

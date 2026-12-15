@@ -1,117 +1,74 @@
 import { NextRequest, NextResponse } from 'next/server'
-import crypto from 'node:crypto'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import { prisma } from '@repo/db'
 import { env } from '@/env'
-import { log } from '@/lib/log'
-import { parseValue } from '@/lib/validation'
+import { parseValue, readBoundedBody } from '@/lib/validation'
 import {
   installationRepositoriesWebhookSchema,
   installationWebhookSchema,
 } from '@/lib/schemas/github-webhook'
 
-function verifySignature(rawBody: string, signature: string | null, secret: string): boolean {
-  if (!signature) return false
-  const expected = `sha256=${crypto.createHmac('sha256', secret).update(rawBody).digest('hex')}`
-  try {
-    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature))
-  } catch {
-    return false
+const WEBHOOK_BODY_LIMIT = 2 * 1024 * 1024
+
+export async function POST(request: NextRequest) {
+  const signature = request.headers.get('x-hub-signature-256')
+  if (!signature || !/^sha256=[a-f0-9]{64}$/.test(signature)) {
+    return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
   }
-}
-
-export async function POST(req: NextRequest) {
-  const secret = env.GITHUB_WEBHOOK_SECRET
-  const rawBody = await req.text()
-  const signature = req.headers.get('x-hub-signature-256')
-
-  if (secret && !verifySignature(rawBody, signature, secret)) {
+  const body = await readBoundedBody(request, WEBHOOK_BODY_LIMIT)
+  if ('error' in body) return body.error
+  const expected = createHmac('sha256', env.GITHUB_WEBHOOK_SECRET).update(body.data).digest()
+  if (!timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))) {
     return NextResponse.json({ error: 'Invalid signature' }, { status: 401 })
   }
 
-  const event = req.headers.get('x-github-event')
+  const event = request.headers.get('x-github-event')
+  if (event !== 'installation' && event !== 'installation_repositories') {
+    return NextResponse.json({ ok: true, ignored: true })
+  }
+  const deliveryId = request.headers.get('x-github-delivery')
+  if (!deliveryId || !/^[a-f0-9-]{36}$/i.test(deliveryId)) {
+    return NextResponse.json({ error: 'Invalid delivery id' }, { status: 400 })
+  }
   let payload: unknown
   try {
-    payload = JSON.parse(rawBody)
+    payload = JSON.parse(body.data.toString('utf8'))
   } catch {
     return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 })
   }
+  const parsed =
+    event === 'installation'
+      ? parseValue(payload, installationWebhookSchema)
+      : parseValue(payload, installationRepositoriesWebhookSchema)
+  if ('error' in parsed) return parsed.error
+  const data = parsed.data
 
   try {
-    if (event === 'installation') {
-      const parsed = parseValue(payload, installationWebhookSchema)
-      if ('error' in parsed) return parsed.error
-      const data = parsed.data
-      const installation = data.installation
-
-      const installationId = String(installation.id)
-      const accountLogin = installation.account?.login ?? ''
-      const accountType = installation.account?.type ?? 'User'
-
-      if (data.action === 'deleted') {
-        const existing = await prisma.githubInstallation.findUnique({ where: { installationId } })
-        if (existing) {
-          await prisma.repo.deleteMany({ where: { installationId: existing.id } })
-          await prisma.githubInstallation.delete({ where: { installationId } })
-        }
-        return NextResponse.json({ ok: true })
-      }
-
-      const existing = await prisma.githubInstallation.findUnique({ where: { installationId } })
-      if (existing) {
-        await prisma.githubInstallation.update({
-          where: { installationId },
-          data: { accountLogin, accountType },
-        })
-        for (const repo of data.repositories ?? []) {
-          await prisma.repo.upsert({
-            where: { githubRepoId: BigInt(repo.id) },
-            update: { fullName: repo.full_name, defaultBranch: repo.default_branch },
-            create: {
-              githubRepoId: BigInt(repo.id),
-              fullName: repo.full_name,
-              defaultBranch: repo.default_branch,
-              installationId: existing.id,
-            },
-          })
-        }
-      }
-      return NextResponse.json({ ok: true })
-    }
-
-    if (event === 'installation_repositories') {
-      const parsed = parseValue(payload, installationRepositoriesWebhookSchema)
-      if ('error' in parsed) return parsed.error
-      const data = parsed.data
-      const installationId = data.installation.id
-
-      const installation = await prisma.githubInstallation.findUnique({
-        where: { installationId: String(installationId) },
+    const duplicate = await prisma.$transaction(async (tx) => {
+      const receipt = await tx.githubWebhookDelivery.createMany({
+        data: { id: deliveryId.toLowerCase() },
+        skipDuplicates: true,
       })
-      if (!installation) return NextResponse.json({ ok: true })
-
-      for (const repo of data.repositories_added ?? []) {
-        await prisma.repo.upsert({
-          where: { githubRepoId: BigInt(repo.id) },
-          update: { fullName: repo.full_name, defaultBranch: repo.default_branch },
-          create: {
-            githubRepoId: BigInt(repo.id),
-            fullName: repo.full_name,
-            defaultBranch: repo.default_branch,
+      if (receipt.count === 0) return true
+      const revoke = 'action' in data && (data.action === 'deleted' || data.action === 'suspend')
+      const [installation] = await tx.githubInstallation.updateManyAndReturn({
+        where: { installationId: String(data.installation.id) },
+        data: { revision: { increment: 1 }, ...(revoke ? { revokedAt: new Date() } : {}) },
+        select: { id: true },
+      })
+      if (installation && 'repositories_removed' in data && data.repositories_removed?.length) {
+        await tx.repo.updateMany({
+          where: {
             installationId: installation.id,
+            githubRepoId: { in: data.repositories_removed.map((repo) => BigInt(repo.id)) },
           },
+          data: { removedAt: new Date() },
         })
       }
-      for (const repo of data.repositories_removed ?? []) {
-        await prisma.repo.deleteMany({ where: { githubRepoId: BigInt(repo.id) } })
-      }
-      return NextResponse.json({ ok: true })
-    }
-
-    return NextResponse.json({ ok: true, ignored: true })
-  } catch (err) {
-    log.error('github webhook error', {
-      error: err instanceof Error ? err.message : String(err),
+      return false
     })
+    return NextResponse.json({ ok: true, duplicate })
+  } catch {
     return NextResponse.json({ error: 'Webhook handler failed' }, { status: 500 })
   }
 }

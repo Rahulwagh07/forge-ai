@@ -7,7 +7,7 @@ import {
   type FileOps,
 } from '@repo/agent-core'
 import type { AgentMessage, LLMProvider, ProviderResponse } from '@repo/agent-core'
-import { publishEvent, toJsonValue } from '../runtime/events.ts'
+import { commitProgress, publishEvent, toJsonValue } from '../runtime/events.ts'
 import { log } from '../runtime/log.ts'
 
 const RESUMED_FILES_SHOWN = 20
@@ -45,12 +45,17 @@ export async function loadLatestCheckpoint(sessionId: string): Promise<Checkpoin
     orderBy: [{ stepNumber: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
   })
   if (!checkpointRow) return null
-  const content = checkpointRow.content as Partial<CheckpointSummary> & { summary?: unknown }
+  const content = checkpointRow.content as Partial<CheckpointSummary> & {
+    version?: number
+    summary?: unknown
+  }
   if (typeof content.summary !== 'string' || !content.summary) return null
   return {
     summary: content.summary,
     firstKeptStepNumber:
-      typeof content.firstKeptStepNumber === 'number' ? content.firstKeptStepNumber : 0,
+      content.version === 2 && typeof content.firstKeptStepNumber === 'number'
+        ? content.firstKeptStepNumber
+        : 0,
     readFiles: parseStringArray(content.readFiles),
     modifiedFiles: parseStringArray(content.modifiedFiles),
   }
@@ -75,7 +80,7 @@ export function summaryMessage(
   ].filter((section) => section !== '')
   const filesContext = fileSections.length > 0 ? `\n${fileSections.join('\n')}` : ''
   return {
-    role: 'user',
+    role: 'assistant',
     content: `Conversation summary so far:\n${checkpoint.summary}${filesContext}`,
   }
 }
@@ -143,6 +148,7 @@ function capStoredPaths(fileOps: FileOps): FileOps {
 async function persistCheckpoint(args: {
   sessionId: string
   absoluteStepNumber: number
+  firstKeptStepNumber?: number
   tokensBefore: number
   summary: string
   fileOps: FileOps
@@ -151,20 +157,26 @@ async function persistCheckpoint(args: {
 }): Promise<CheckpointSummary> {
   const mergedFileOps = capStoredPaths(mergeFileOps(args.priorCumulative, args.fileOps))
   const checkpointData = {
+    version: 2,
     summary: args.summary,
-    firstKeptStepNumber: args.absoluteStepNumber,
+    firstKeptStepNumber: args.firstKeptStepNumber ?? 0,
     readFiles: mergedFileOps.readFiles,
     modifiedFiles: mergedFileOps.modifiedFiles,
     summaryUsage: args.summaryUsage,
   }
-  await prisma.sessionStep.create({
-    data: {
-      sessionId: args.sessionId,
-      stepNumber: args.absoluteStepNumber,
-      type: 'CHECKPOINT',
-      content: toJsonValue(args.sessionId, checkpointData),
-    },
-  })
+  await commitProgress(
+    args.sessionId,
+    { type: 'compaction', stepNumber: args.absoluteStepNumber },
+    (tx) =>
+      tx.sessionStep.create({
+        data: {
+          sessionId: args.sessionId,
+          stepNumber: args.absoluteStepNumber,
+          type: 'CHECKPOINT',
+          content: toJsonValue(args.sessionId, checkpointData),
+        },
+      }),
+  )
   log.info('compaction checkpoint', {
     sessionId: args.sessionId,
     stepNumber: args.absoluteStepNumber,
@@ -180,6 +192,7 @@ export async function summarizeAndCheckpoint(
   tracker: CompactionTracker,
   request: {
     absoluteStepNumber: number
+    firstKeptStepNumber?: number
     tokensBefore: number
     messagesToSummarize: AgentMessage[]
     previousSummary?: string
@@ -200,6 +213,7 @@ export async function summarizeAndCheckpoint(
   const savedCheckpoint = await persistCheckpoint({
     sessionId,
     absoluteStepNumber: request.absoluteStepNumber,
+    firstKeptStepNumber: request.firstKeptStepNumber,
     tokensBefore: request.tokensBefore,
     summary,
     fileOps: { readFiles, modifiedFiles },
@@ -211,14 +225,7 @@ export async function summarizeAndCheckpoint(
     readFiles: savedCheckpoint.readFiles,
     modifiedFiles: savedCheckpoint.modifiedFiles,
   }
-  publishEvent(sessionId, { type: 'compaction', stepNumber: request.absoluteStepNumber }).catch(
-    (error) =>
-      log.warn('failed to publish compaction', {
-        sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-  )
-  publishEvent(sessionId, {
+  await publishEvent(sessionId, {
     type: 'compaction_usage',
     stepNumber: request.absoluteStepNumber,
     summaryUsage,

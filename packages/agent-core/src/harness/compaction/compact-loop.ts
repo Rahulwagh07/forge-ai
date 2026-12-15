@@ -13,6 +13,7 @@ export interface CompactionOptions {
   keepTokens: number
   summarize: (req: {
     tokensBefore: number
+    firstKeptStepNumber?: number
     messagesToSummarize: AgentMessage[]
     previousSummary?: string
     fileOps: FileOps
@@ -53,29 +54,19 @@ export async function tryCompactLoop(
   if (recentStart <= 2 || recentStart >= messages.length - 1) return false
   const messagesToSummarize = messages.slice(2, recentStart)
   const recentMessages = messages.slice(recentStart)
-  state.cumulativeFileOps = mergeFileOps(
+  const cumulativeFileOps = mergeFileOps(
     state.cumulativeFileOps,
     extractFileOps(messagesToSummarize),
   )
-  //workaround for context lengths on free accounts
-  let attempt = messagesToSummarize
-  let compactionResult:
-    { summary: string; readFiles: string[]; modifiedFiles: string[] } | undefined
-  for (let remaining = 0; remaining < 3 && attempt.length > 0; remaining++) {
-    try {
-      compactionResult = await compaction.summarize({
-        tokensBefore,
-        messagesToSummarize: attempt,
-        previousSummary: state.previousSummary,
-        fileOps: state.cumulativeFileOps,
-      })
-      break
-    } catch {
-      attempt = attempt.slice(Math.ceil(attempt.length / 2))
-    }
-  }
   try {
-    if (!compactionResult) throw new Error('summarization failed')
+    const compactionResult = await compaction.summarize({
+      tokensBefore,
+      firstKeptStepNumber: recentMessages.find((m) => m.transcriptStep !== undefined)
+        ?.transcriptStep,
+      messagesToSummarize,
+      previousSummary: state.previousSummary,
+      fileOps: cumulativeFileOps,
+    })
     state.previousSummary = compactionResult.summary
     state.cumulativeFileOps = {
       readFiles: compactionResult.readFiles,
@@ -86,7 +77,7 @@ export async function tryCompactLoop(
     messages.push(
       ...conversationHead,
       {
-        role: 'user',
+        role: 'assistant',
         content: `Conversation summary so far:\n${compactionResult.summary}`,
       },
       ...recentMessages,

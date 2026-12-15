@@ -7,6 +7,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { DiffViewerStats } from '@/components/ui/diff-viewer'
 import { placeholderFileFromMeta, sumDiffTotals } from '@/lib/diff'
 import { DiffFile } from '@/components/workspace/panels/diff-file'
+import { Publication } from './publication'
 import { ViewToggle, type DiffView } from '@/components/workspace/panels/view-toggle'
 import { useFileDiffs } from '@/hooks/use-file-diffs'
 import type { DiffFileMeta } from '@/lib/types'
@@ -78,6 +79,7 @@ export function FilePanel({ sessionId, files }: { sessionId: string; files: Diff
         <DiffViewerStats additions={totals.additions} deletions={totals.deletions} />
         <ViewToggle view={view} onChange={setView} />
       </div>
+      <Publication key={sessionId} sessionId={sessionId} files={files} />
       <ScrollArea viewportRef={setScrollElement} className="min-h-0 flex-1">
         <div
           role="list"

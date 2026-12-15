@@ -1,4 +1,5 @@
 import { prisma } from '@repo/db'
+import { writeAttempt } from '../../runtime/attempt.ts'
 import type { SessionStep } from '@repo/db'
 import { SYSTEM_PROMPT, truncateToolOutput } from '@repo/agent-core'
 import type { AgentMessage, ToolCall } from '@repo/agent-core'
@@ -42,17 +43,12 @@ export async function claimReplayedSteering(
     .filter((step) => step.type === 'STEERING' && !step.consumedAt)
     .map((step) => step.id)
   if (replayedSteeringIds.length === 0) return
-  await prisma.sessionStep
-    .updateMany({
+  await writeAttempt(sessionId, (tx) =>
+    tx.sessionStep.updateMany({
       where: { id: { in: replayedSteeringIds }, consumedAt: null },
       data: { consumedAt: new Date() },
-    })
-    .catch((error) =>
-      log.warn('failed to claim replayed steering', {
-        sessionId,
-        error: error instanceof Error ? error.message : String(error),
-      }),
-    )
+    }),
+  )
 }
 
 export function buildInitialMessages(
@@ -79,6 +75,7 @@ export function buildInitialMessages(
       if (!step.consumedAt && !isCompactSteering(step.content)) {
         messages.push({
           role: 'user',
+          transcriptStep: step.stepNumber,
           content:
             typeof content.message === 'string' ? content.message : JSON.stringify(step.content),
         })
@@ -86,12 +83,14 @@ export function buildInitialMessages(
     } else if (step.type === 'THOUGHT') {
       messages.push({
         role: 'assistant',
+        transcriptStep: step.stepNumber,
         content: typeof content.text === 'string' ? content.text : '',
       })
     } else if (step.type === 'TOOL_CALL') {
       if (Array.isArray(content.toolCalls))
         messages.push({
           role: 'assistant',
+          transcriptStep: step.stepNumber,
           content: typeof content.text === 'string' ? content.text : '',
           toolCalls: content.toolCalls as ToolCall[],
         })
@@ -104,6 +103,7 @@ export function buildInitialMessages(
             : ''
       messages.push({
         role: 'tool_result',
+        transcriptStep: step.stepNumber,
         toolCallId: typeof content.toolCallId === 'string' ? content.toolCallId : 'unknown',
         content: truncateToolOutput(rawOutput, RESUME_TOOL_OUTPUT_CHARS),
         isError: Boolean(content.isError),

@@ -1,6 +1,16 @@
 import parseGitDiff from 'parse-diff'
 import type { DiffFileMeta, DiffFileStatus, DiffTotals } from '@/lib/types'
 
+export const diffMetaSelect = {
+  path: true,
+  status: true,
+  previousPath: true,
+  additions: true,
+  deletions: true,
+  binary: true,
+  contentTooLarge: true,
+} as const
+
 const DIFF_FILE_STATUSES: DiffFileStatus[] = ['created', 'modified', 'deleted', 'renamed']
 
 function normalizeDiffFileStatus(value: string): DiffFileStatus {

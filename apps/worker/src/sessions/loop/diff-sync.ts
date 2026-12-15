@@ -1,7 +1,19 @@
+import { createHash } from 'node:crypto'
 import { prisma } from '@repo/db'
 import type { SandboxHandle } from '@repo/sandbox'
 import { getFileContents, getSessionDiffSnapshot } from '../../sandbox/git/index.ts'
-import { publishEvent } from '../../runtime/events.ts'
+import { commitProgress } from '../../runtime/events.ts'
+
+export interface DiffRevisionEntry {
+  fingerprint: string
+  contentTooLarge: boolean
+}
+
+export type DiffRevision = Map<string, DiffRevisionEntry>
+
+function fingerprint(patch: string) {
+  return createHash('sha256').update(patch).digest('hex')
+}
 
 export async function syncDiffAfterTool(
   sandbox: SandboxHandle,
@@ -9,52 +21,44 @@ export async function syncDiffAfterTool(
   baseBranch: string,
   fetchBase: boolean,
   authUrl: string,
-): Promise<void> {
+  previous: DiffRevision | undefined,
+): Promise<DiffRevision> {
   const snapshot = await getSessionDiffSnapshot(sandbox, baseBranch, fetchBase, authUrl)
   const currentPaths = new Set(snapshot.files.map((file) => file.path))
-  const existing = await prisma.sessionDiffFile.findMany({
-    where: { sessionId },
-    select: { path: true, patch: true, contentTooLarge: true },
-  })
-  const existingByPath = new Map(existing.map((row) => [row.path, row]))
-  const changed = snapshot.files.filter(
-    (file) => existingByPath.get(file.path)?.patch !== file.patch,
-  )
-  const contents = await getFileContents(sandbox, baseBranch, changed)
-  const tooLargeByPath = new Map<string, boolean>()
-  for (const file of snapshot.files) {
-    tooLargeByPath.set(
-      file.path,
-      existingByPath.get(file.path)?.patch === file.patch
-        ? (existingByPath.get(file.path)?.contentTooLarge ?? false)
-        : (contents.get(file.path)?.contentTooLarge ?? false),
+  if (!previous) {
+    const existing = await prisma.sessionDiffFile.findMany({
+      where: { sessionId },
+      select: { path: true, patch: true, contentTooLarge: true },
+    })
+    previous = new Map(
+      existing.map((row) => [
+        row.path,
+        { fingerprint: fingerprint(row.patch), contentTooLarge: row.contentTooLarge },
+      ]),
     )
   }
-  await prisma.$transaction([
-    prisma.sessionDiffFile.deleteMany({
-      where: { sessionId, path: { notIn: [...currentPaths] } },
-    }),
-    ...changed.map((file) => {
-      const content = contents.get(file.path)
-      const diffFileFields = {
-        status: file.status,
-        previousPath: file.previousPath,
-        additions: file.additions,
-        deletions: file.deletions,
-        binary: file.binary,
-        patch: file.patch,
-        oldContent: content?.oldContent ?? '',
-        newContent: content?.newContent ?? '',
-        contentTooLarge: content?.contentTooLarge ?? false,
-      }
-      return prisma.sessionDiffFile.upsert({
-        where: { sessionId_path: { sessionId, path: file.path } },
-        create: { sessionId, path: file.path, ...diffFileFields },
-        update: diffFileFields,
-      })
-    }),
-  ])
-  await publishEvent(sessionId, {
+  const prior = previous
+  const fingerprints = new Map(snapshot.files.map((file) => [file.path, fingerprint(file.patch)]))
+  const changed = snapshot.files.filter(
+    (file) => prior.get(file.path)?.fingerprint !== fingerprints.get(file.path),
+  )
+  const removed = [...prior.keys()].filter((path) => !currentPaths.has(path))
+  if (changed.length === 0 && removed.length === 0) return prior
+
+  const contents = await getFileContents(sandbox, baseBranch, changed)
+  const revision: DiffRevision = new Map()
+  for (const file of snapshot.files) {
+    const digest = fingerprints.get(file.path)!
+    const stored = prior.get(file.path)
+    revision.set(file.path, {
+      fingerprint: digest,
+      contentTooLarge:
+        digest === stored?.fingerprint
+          ? stored.contentTooLarge
+          : (contents.get(file.path)?.contentTooLarge ?? false),
+    })
+  }
+  const progress = {
     type: 'diff',
     files: snapshot.files.map((file) => ({
       path: file.path,
@@ -63,8 +67,38 @@ export async function syncDiffAfterTool(
       additions: file.additions,
       deletions: file.deletions,
       binary: file.binary,
-      contentTooLarge: tooLargeByPath.get(file.path) ?? false,
+      contentTooLarge: revision.get(file.path)?.contentTooLarge ?? false,
     })),
     totals: snapshot.totals,
+  }
+  await commitProgress(sessionId, progress, async (tx) => {
+    const replaced = [
+      ...removed,
+      ...changed.filter((file) => prior.has(file.path)).map((file) => file.path),
+    ]
+    if (replaced.length) {
+      await tx.sessionDiffFile.deleteMany({ where: { sessionId, path: { in: replaced } } })
+    }
+    if (changed.length) {
+      await tx.sessionDiffFile.createMany({
+        data: changed.map((file) => {
+          const content = contents.get(file.path)
+          return {
+            sessionId,
+            path: file.path,
+            status: file.status,
+            previousPath: file.previousPath,
+            additions: file.additions,
+            deletions: file.deletions,
+            binary: file.binary,
+            patch: file.patch,
+            oldContent: content?.oldContent ?? '',
+            newContent: content?.newContent ?? '',
+            contentTooLarge: content?.contentTooLarge ?? false,
+          }
+        }),
+      })
+    }
   })
+  return revision
 }

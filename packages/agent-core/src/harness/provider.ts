@@ -26,7 +26,7 @@ export interface ProviderResponse {
   usage?: ProviderUsage
 }
 
-export type AgentMessage =
+export type AgentMessage = (
   | { role: 'system'; content: string }
   | { role: 'user'; content: string }
   | { role: 'assistant'; content: string; toolCalls?: ToolCall[] }
@@ -36,6 +36,7 @@ export type AgentMessage =
       content: string
       isError?: boolean
     }
+) & { transcriptStep?: number }
 
 export interface LLMProvider {
   readonly contextWindow: number

@@ -5,7 +5,7 @@ import { GithubIcon } from '@hugeicons/core-free-icons'
 import { prisma } from '@repo/db'
 import { SyncRepositoriesButton } from '@/components/workspace/home/sync-repositories-button'
 import { syncUserGithubInstallations } from '@/lib/github-sync'
-import { GITHUB_INSTALLATIONS_URL } from '@/lib/constants'
+import { ownedRepoScope } from '@/lib/auth-guards'
 import { env } from '@/env'
 import { log } from '@/lib/log'
 
@@ -37,17 +37,14 @@ export default async function ConnectGithubPage() {
   // If we have an installation with repositories, redirect straight to "/"
   if (installationsCount > 0) {
     const reposCount = await prisma.repo.count({
-      where: { installation: { userId } },
+      where: ownedRepoScope(userId),
     })
     if (reposCount > 0) {
       redirect('/')
     }
   }
 
-  const slug = env.GITHUB_APP_SLUG
-  const installUrl = slug
-    ? `https://github.com/apps/${slug}/installations/new`
-    : GITHUB_INSTALLATIONS_URL
+  const installUrl = '/api/github/install'
 
   return (
     <main className="flex min-h-full flex-1 items-center justify-center px-6 py-16 font-sans">

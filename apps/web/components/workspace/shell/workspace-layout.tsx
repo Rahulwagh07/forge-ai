@@ -6,6 +6,7 @@ import { PanelLeftIcon } from '@hugeicons/core-free-icons'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { ActivityFeed } from '@/components/workspace/chat/activity-feed'
 import { describeToolCall } from '@/lib/session-chat'
+import { Sheet, SheetTitle, SheetContent, SheetTrigger } from '@/components/ui/sheet'
 import { AgentDock } from '@/components/workspace/panels/agent-dock'
 import { Composer } from '@/components/workspace/chat/composer'
 import { initialChatItems, toTerminalEntries, withToolResults } from '@/lib/session-chat'
@@ -20,6 +21,7 @@ import {
   TITLE_TRUNCATE_LENGTH,
 } from '@/lib/constants'
 import type {
+  WorkspaceStatus,
   ChatItem,
   DiffFileMeta,
   PullRequestInfo,
@@ -30,8 +32,12 @@ import type {
 
 export function WorkspaceLayout({
   sessionId,
+  initialBefore,
   initialSteps,
+  initialCursor,
   initialStatus,
+  initialFailure,
+  modelLabel,
   initialPrompt,
   mode,
   initialBranchName,
@@ -40,7 +46,11 @@ export function WorkspaceLayout({
   initialDiffFiles,
 }: {
   sessionId: string
+  initialBefore: string | null
   initialSteps: StoredStep[]
+  initialCursor: string
+  initialFailure: string | null
+  modelLabel: string
   initialStatus: string
   initialPrompt?: string
   mode?: string
@@ -70,6 +80,13 @@ export function WorkspaceLayout({
     [initialSteps, initialPrompt, initialPrUrl, initialBranchName],
   )
   const [items, setItems] = useState<ChatItem[]>(initialItems)
+  const [workspace, setWorkspace] = useState<WorkspaceStatus>({ activity: null, savedAt: null })
+  const [disconnected, setDisconnected] = useState(false)
+  const [mobile, setMobile] = useState(false)
+  const [before, setBefore] = useState(initialBefore)
+  const [loading, setLoading] = useState(false)
+  const [historyError, setHistoryError] = useState(false)
+  const [failure, setFailure] = useState(initialFailure)
   const [status, setStatus] = useState<SessionStatus>(initialStatus as SessionStatus)
   const [isThinking, setIsThinking] = useState(initialStatus === 'RUNNING')
   const [chunks, setChunks] = useState<TerminalChunk[]>([])
@@ -95,7 +112,11 @@ export function WorkspaceLayout({
 
   useSessionStream(
     sessionId,
+    initialCursor,
     {
+      setDisconnected,
+      setFailure,
+      setWorkspace,
       setStatus,
       setIsThinking,
       setItems,
@@ -168,6 +189,111 @@ export function WorkspaceLayout({
     if (stickRef.current) bottomRef.current?.scrollIntoView({ behavior: 'auto' })
   }, [chatItems])
 
+  async function older() {
+    if (loading || !before) return
+    setLoading(true)
+    try {
+      const response = await fetch(
+        '/api/sessions/' +
+          encodeURIComponent(sessionId) +
+          '/history?before=' +
+          encodeURIComponent(before),
+      )
+      if (!response.ok) throw new Error()
+      const page = (await response.json()) as { before: string | null; steps: StoredStep[] }
+      const earlier = initialChatItems(page.steps).map((item) => ({
+        ...item,
+        id: before + item.id,
+      }))
+      stickRef.current = false
+      const viewport = viewportRef.current
+      const height = viewport?.scrollHeight ?? 0
+      const top = viewport?.scrollTop ?? 0
+      setItems((previous) =>
+        initialPrompt
+          ? [...previous.slice(0, 1), ...earlier, ...previous.slice(1)]
+          : [...earlier, ...previous],
+      )
+      setBefore(page.before)
+      setHistoryError(false)
+      requestAnimationFrame(() => {
+        if (viewport) viewport.scrollTop = top + viewport.scrollHeight - height
+      })
+    } catch {
+      setHistoryError(true)
+    } finally {
+      setLoading(false)
+    }
+  }
+  const history = before ? (
+    <button
+      className="mx-auto block rounded p-2 text-xs underline"
+      disabled={loading}
+      onClick={older}
+    >
+      {loading
+        ? 'Loading history…'
+        : historyError
+          ? 'Retry loading history'
+          : 'Load earlier messages'}
+    </button>
+  ) : null
+  const label =
+    status === 'FAILED'
+      ? null
+      : disconnected
+        ? 'Reconnecting to live updates…'
+        : (workspace.activity ??
+          (status === 'QUEUED'
+            ? 'Queued'
+            : status === 'RUNNING'
+              ? 'Running'
+              : status === 'PAUSED'
+                ? 'Paused'
+                : null))
+  const progress = (
+    <div className="flex items-center gap-3 px-4 text-xs text-muted-foreground" role="status">
+      <span className="min-w-0 truncate font-medium" title={modelLabel}>
+        {modelLabel}
+      </span>
+      {label ? <span>{label}</span> : null}
+      {workspace.savedAt ? (
+        <time dateTime={workspace.savedAt}>
+          Checkpoint saved {new Date(workspace.savedAt).toLocaleTimeString()}
+        </time>
+      ) : null}
+      {!isAsk ? (
+        <Sheet open={mobile} onOpenChange={setMobile}>
+          <SheetTrigger className="ml-auto rounded p-2 underline lg:hidden">
+            Workspace ({fileCount})
+          </SheetTrigger>
+          <SheetContent showCloseButton={false} className="data-[side=right]:w-full">
+            <SheetTitle className="sr-only">Workspace</SheetTitle>
+            <AgentDock
+              entries={terminalEntries}
+              sessionId={sessionId}
+              diffFiles={diffFiles}
+              fileCount={fileCount}
+              onClose={() => setMobile(false)}
+            />
+          </SheetContent>
+        </Sheet>
+      ) : null}
+    </div>
+  )
+  const failureBanner =
+    status === 'FAILED' ? (
+      <div
+        role="alert"
+        className="mb-3 rounded-lg border border-danger/30 bg-danger/5 px-3 py-2 text-sm text-danger"
+      >
+        <p className="font-medium">Session failed · {modelLabel}</p>
+        <p>{failure || 'The session stopped before completion. Please retry.'}</p>
+        <a href="/" className="mt-1 inline-block underline">
+          Start a new session
+        </a>
+      </div>
+    ) : null
   async function handleSend(message: string) {
     setItems((previous) => [
       ...previous,
@@ -184,7 +310,7 @@ export function WorkspaceLayout({
       await sendSteering(sessionId, message)
       // A follow-up on a completed session requeues it; reopen the SSE stream
       // so the resumed run's events show up live
-      if (!isAsk && (status === 'DONE' || status === 'FAILED')) {
+      if (status === 'DONE' || status === 'FAILED') {
         setStatus('QUEUED')
         setStreamReconnect((k) => k + 1)
       }
@@ -195,13 +321,16 @@ export function WorkspaceLayout({
   }
 
   async function handleStop() {
-    setStatus('AWAITING_INPUT')
-    setIsThinking(false)
-    await stopSession(sessionId).catch(() => {})
+    const result = await stopSession(sessionId).catch(() => null)
+    if (result?.status === 'AWAITING_INPUT') {
+      setStatus('AWAITING_INPUT')
+      setIsThinking(false)
+    }
   }
 
   async function handleWake() {
-    await wakeSession(sessionId)
+    const result = await wakeSession(sessionId)
+    if (!result.queued) return
     setStatus('QUEUED')
     setStreamReconnect((k) => k + 1)
   }
@@ -209,7 +338,9 @@ export function WorkspaceLayout({
   if (isAsk) {
     return (
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        {progress}
+        <div ref={viewportRef} className="min-h-0 flex-1 overflow-y-auto">
+          {history}
           <ActivityFeed
             items={chatItems}
             showThinking={isThinking}
@@ -221,6 +352,7 @@ export function WorkspaceLayout({
         </div>
         <div className="shrink-0 pb-3">
           <div className="mx-auto w-full max-w-3xl px-4">
+            {failureBanner}
             <Composer
               status={status}
               onSend={handleSend}
@@ -239,6 +371,7 @@ export function WorkspaceLayout({
     <div className="flex min-h-0 flex-1 flex-col">
       <div ref={layoutRef} className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          {progress}
           {!dockOpen ? (
             <button
               type="button"
@@ -251,6 +384,7 @@ export function WorkspaceLayout({
             </button>
           ) : null}
           <ScrollArea className="min-h-0 flex-1 chat-scroll" viewportRef={viewportRef}>
+            {history}
             <ActivityFeed
               items={chatItems}
               showThinking={isThinking}
@@ -275,6 +409,7 @@ export function WorkspaceLayout({
           ) : null}
           <div className="shrink-0 pb-3">
             <div className="mx-auto w-full max-w-3xl px-4">
+              {failureBanner}
               <Composer
                 status={status}
                 onSend={handleSend}

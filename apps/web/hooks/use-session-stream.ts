@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import type {
+  WorkspaceStatus,
   ChatItem,
   DiffFileMeta,
   PullRequestInfo,
@@ -16,6 +17,9 @@ import { sessionStreamUrl } from '@/lib/api'
 import { ERROR_PREVIEW_LENGTH } from '@/lib/constants'
 
 interface SessionStreamHandlers {
+  setWorkspace: (status: WorkspaceStatus) => void
+  setDisconnected: (value: boolean) => void
+  setFailure: (message: string | null) => void
   setStatus: (status: SessionStatus) => void
   setIsThinking: (thinking: boolean) => void
   setItems: (updater: (previous: ChatItem[]) => ChatItem[]) => void
@@ -29,12 +33,23 @@ interface SessionStreamHandlers {
 
 export function useSessionStream(
   sessionId: string,
+  initialCursor: string,
   handlers: SessionStreamHandlers,
   reconnectKey = 0,
 ): void {
+  const replay = useRef({ sessionId, initialCursor, cursor: initialCursor, committedStep: -1 })
   useEffect(() => {
-    const es = new EventSource(sessionStreamUrl(sessionId))
+    if (replay.current.sessionId !== sessionId || replay.current.initialCursor !== initialCursor) {
+      replay.current = { sessionId, initialCursor, cursor: initialCursor, committedStep: -1 }
+    }
+    const es = new EventSource(sessionStreamUrl(sessionId, replay.current.cursor))
     let stream: { n: number; id: string } | null = null
+    const discardPartialResponse = () => {
+      if (!stream) return
+      const partialId = stream.id
+      stream = null
+      handlers.setItems((previous) => previous.filter((item) => item.id !== partialId))
+    }
     const toToolItem = (call: ToolCallData): ChatItem => ({
       id: `sse-${handlers.genId()}-${call.id}`,
       role: 'tool' as const,
@@ -43,15 +58,21 @@ export function useSessionStream(
       toolName: call.name,
       toolInput: call.input,
     })
-    es.onmessage = (event) => {
+    const handleEvent = (event: MessageEvent<string>) => {
       try {
         const data = JSON.parse(event.data) as SessionEvent
         switch (data.type) {
+          case 'workspace_status':
+            handlers.setWorkspace(data)
+            return
           case 'init':
+            discardPartialResponse()
             return
           case 'status': {
             const nextStatus = data.status
+            if (nextStatus !== 'RUNNING') discardPartialResponse()
             handlers.setStatus(nextStatus)
+            handlers.setFailure(nextStatus === 'FAILED' ? (data.error ?? null) : null)
             handlers.setIsThinking(nextStatus === 'RUNNING')
             // tell the sidebar so its running indicator stops
             window.dispatchEvent(
@@ -60,12 +81,7 @@ export function useSessionStream(
               }),
             )
             const error = data.error ?? ''
-            if (
-              (nextStatus === 'FAILED' ||
-                nextStatus === 'DONE' ||
-                nextStatus === 'AWAITING_INPUT') &&
-              error
-            ) {
+            if ((nextStatus === 'DONE' || nextStatus === 'AWAITING_INPUT') && error) {
               handlers.setItems((previous) => [
                 ...previous,
                 {
@@ -73,20 +89,19 @@ export function useSessionStream(
                   role: 'system',
                   kind: 'status',
                   text: error.slice(0, ERROR_PREVIEW_LENGTH),
-                  isError: nextStatus === 'FAILED',
+                  isError: false,
                 },
               ])
-            }
-            if (nextStatus === 'DONE' || nextStatus === 'FAILED') {
-              es.close()
             }
             return
           }
           case 'step_delta': {
             if (!data.delta) return
-            handlers.setIsThinking(true)
             const n = data.stepNumber ?? 0
+            if (n <= replay.current.committedStep) return
+            handlers.setIsThinking(true)
             if (!stream || stream.n !== n) {
+              discardPartialResponse()
               const id = `sse-${handlers.genId()}-stream-${n}`
               stream = { n, id }
               const text = data.delta
@@ -117,6 +132,9 @@ export function useSessionStream(
             handlers.setIsThinking(true)
             const step = data.step
             if (!step) return
+            if (data.stepNumber !== undefined) {
+              replay.current.committedStep = Math.max(replay.current.committedStep, data.stepNumber)
+            }
             if (stream && stream.n === data.stepNumber) {
               const provisional = stream.id
               stream = null
@@ -237,8 +255,24 @@ export function useSessionStream(
         // Ignore malformed events
       }
     }
-    return () => es.close()
+    es.onopen = () => handlers.setDisconnected(false)
+    es.onerror = () => handlers.setDisconnected(true)
+    es.onmessage = handleEvent
+    es.addEventListener('committed', (event: MessageEvent<string>) => {
+      const cursor = event.lastEventId
+      if (!/^\d{1,19}$/.test(cursor) || BigInt(cursor) <= BigInt(replay.current.cursor)) return
+      replay.current.cursor = cursor
+      handleEvent(event)
+    })
+    es.addEventListener('resync', () => {
+      es.close()
+      window.location.reload()
+    })
+    return () => {
+      es.close()
+      discardPartialResponse()
+    }
     // reconnectKey lets callers reopen the stream (e.g. after a follow-up on a
     // completed session that the worker has requeued)
-  }, [sessionId, reconnectKey])
+  }, [sessionId, initialCursor, reconnectKey])
 }

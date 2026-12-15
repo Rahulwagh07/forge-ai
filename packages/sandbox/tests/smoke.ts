@@ -57,10 +57,16 @@ async function main(): Promise<void> {
   const sandbox = await provider.create({
     repoCloneUrl: REPO_URL,
     sessionId: 'smoke',
+    attemptId: 'smoke-attempt',
   })
   console.log(`sandbox created: ${sandbox.id}`)
 
   try {
+    await step('inventory identifies the creating attempt', async () => {
+      const box = (await provider.listSandboxes()).find((item) => item.id.startsWith(sandbox.id))
+      assert(box?.sessionId === 'smoke' && box.attemptId === 'smoke-attempt', 'missing labels')
+    })
+
     await step('runCommand: git log succeeds with output', async () => {
       const res = await sandbox.runCommand('git log --oneline -1')
       assert(res.exitCode === 0, `exit ${res.exitCode}: ${res.stderr}`)

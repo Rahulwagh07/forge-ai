@@ -21,10 +21,42 @@ export function parseValue<T>(value: unknown, schema: ZodType<T>): ParseResult<T
   return parse(value, schema)
 }
 
+const JSON_BODY_LIMIT_BYTES = 1024 * 1024
+
+export async function readBoundedBody(request: Request, limit = JSON_BODY_LIMIT_BYTES) {
+  const declaredLength = request.headers.get('content-length')
+  const tooLarge = () => ({
+    error: NextResponse.json({ error: 'Request body too large' }, { status: 413 }),
+  })
+  if (declaredLength !== null && Number(declaredLength) > limit) return tooLarge()
+  if (!request.body) return { data: Buffer.alloc(0) }
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let length = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) return { data: Buffer.concat(chunks, length) }
+      length += value.byteLength
+      if (length > limit) {
+        void reader.cancel().catch(() => {})
+        return tooLarge()
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return { error: NextResponse.json({ error: 'Invalid request body' }, { status: 400 }) }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 export async function parseBody<T>(request: Request, schema: ZodType<T>): Promise<ParseResult<T>> {
+  const body = await readBoundedBody(request)
+  if ('error' in body) return { error: body.error }
   let raw: unknown
   try {
-    raw = await request.json()
+    raw = JSON.parse(body.data.toString('utf8'))
   } catch {
     return { error: NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 }) }
   }

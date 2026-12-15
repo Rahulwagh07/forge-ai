@@ -34,3 +34,19 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+
+## GitHub App linking
+
+Configure the App's setup URL and OAuth callback URL to point to
+`/api/github/callback` on the Forge origin. Set `GITHUB_APP_CLIENT_ID`,
+`GITHUB_APP_CLIENT_SECRET`, and the existing App and webhook secrets.
+The connect button starts installation first. Configure GitHub to use the setup
+URL after installation so Forge can bind the installation before requesting
+user authorization. Organization linking requires GitHub to confirm active
+organization administrator membership.
+
+Stop legacy web and worker deployments before applying the repository identity
+migration. The migration changes the unique repository key from a global GitHub
+ID to an installation and GitHub ID pair. Rolling back to older code after the
+same repository has been linked to multiple installations requires a compatible
+forward fix.

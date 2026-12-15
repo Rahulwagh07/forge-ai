@@ -70,8 +70,11 @@ export function findRecentStart(messages: AgentMessage[], keepTokens: number): n
     }
   }
   let firstKeptIndex = Math.max(PROTECTED_HEAD_MESSAGES, recentStart)
-  while (firstKeptIndex < messages.length && messages[firstKeptIndex]?.role === 'tool_result')
-    firstKeptIndex += 1
+  while (
+    firstKeptIndex > PROTECTED_HEAD_MESSAGES &&
+    messages[firstKeptIndex]?.role === 'tool_result'
+  )
+    firstKeptIndex -= 1
   return Math.min(firstKeptIndex, messages.length)
 }
 

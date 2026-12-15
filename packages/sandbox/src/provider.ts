@@ -18,6 +18,7 @@ export interface RunCommandOptions {
 }
 
 export interface CreateSandboxOptions {
+  attemptId?: string
   repoCloneUrl: string
   //existing branch
   branch?: string
@@ -30,6 +31,12 @@ export interface CreateSandboxOptions {
 export interface SandboxHandle {
   id: string
   runCommand(cmd: string, opts?: RunCommandOptions): Promise<CommandResult>
+  search?(
+    kind: 'find' | 'grep',
+    pattern: string,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<CommandResult>
   readFile(path: string): Promise<string>
   writeFile(path: string, content: string): Promise<void>
   listDir(path: string): Promise<string[]>
@@ -38,7 +45,8 @@ export interface SandboxHandle {
 
 export interface SandboxProvider {
   create(opts: CreateSandboxOptions): Promise<SandboxHandle>
+  hostId?(): Promise<string>
   // List live sandboxes across the host keyed by session
-  listSandboxes(): Promise<Array<{ id: string; sessionId: string }>>
+  listSandboxes(): Promise<Array<{ id: string; sessionId: string; attemptId?: string }>>
   destroySandbox(id: string): Promise<void>
 }

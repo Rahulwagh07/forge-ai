@@ -159,6 +159,10 @@ async function appendToolOutcome(
 
 export async function runAgentLoop(opts: RunLoopOptions): Promise<LoopResult> {
   const { provider, sandbox, maxSteps } = opts
+  const allowed = opts.allowedTools && new Set(opts.allowedTools)
+  const tools = allowed
+    ? TOOL_DEFINITIONS.filter(({ name }) => allowed.has(name))
+    : TOOL_DEFINITIONS
   const deadlineMs = opts.maxWallClockMs ? Date.now() + opts.maxWallClockMs : undefined
 
   const messages: AgentMessage[] = [
@@ -249,7 +253,7 @@ export async function runAgentLoop(opts: RunLoopOptions): Promise<LoopResult> {
     const emitToken = (delta: string) => opts.onToken?.({ stepNumber, delta })
     let response: ProviderResponse
     try {
-      response = await provider.runStep(messages, TOOL_DEFINITIONS, emitToken, opts.signal)
+      response = await provider.runStep(messages, tools, emitToken, opts.signal)
     } catch (err) {
       if (opts.signal?.aborted) {
         stoppedBy = 'aborted'
@@ -258,7 +262,7 @@ export async function runAgentLoop(opts: RunLoopOptions): Promise<LoopResult> {
       // Overflow recovery: one retry, then fail
       const recovered = isContextOverflowError(err) && (await forceCompaction())
       if (!recovered) throw err
-      response = await provider.runStep(messages, TOOL_DEFINITIONS, emitToken, opts.signal)
+      response = await provider.runStep(messages, tools, emitToken, opts.signal)
     }
     if (typeof response.usage?.inputTokens === 'number') {
       lastPromptTokens = response.usage.inputTokens
@@ -282,6 +286,7 @@ export async function runAgentLoop(opts: RunLoopOptions): Promise<LoopResult> {
       role: 'assistant',
       content: response.text ?? '',
       toolCalls: response.toolCalls.length > 0 ? response.toolCalls : undefined,
+      transcriptStep: (opts.transcriptStepOffset ?? 0) + stepNumber,
     })
 
     if (response.stopReason !== 'tool_use' || response.toolCalls.length === 0) {
@@ -320,7 +325,10 @@ export async function runAgentLoop(opts: RunLoopOptions): Promise<LoopResult> {
       onToolOutput: opts.onToolOutput,
       onToolResult: opts.onToolResult,
       signal: opts.signal,
-      beforeToolCall: opts.beforeToolCall,
+      beforeToolCall: (call) =>
+        allowed && !allowed.has(call.name)
+          ? { blocked: 'Tool is unavailable in this workspace' }
+          : opts.beforeToolCall?.(call),
       afterToolCall: opts.afterToolCall,
     })
     if (finished) {
