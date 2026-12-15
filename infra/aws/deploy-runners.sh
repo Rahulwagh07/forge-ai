@@ -212,12 +212,15 @@ retire_runner() {
 }
 
 roll_fleet() {
-  local retained count ids retiring
+  local retained count ids draining retiring
   wait_for_capacity any
 
   while true; do
-    retained=$(jq -c --argjson limit "$desired" \
-      '[.[] | select(.current) | .id][: $limit]' <<<"$fleet")
+    ids=$(jq -r 'map(.id) | join(" ")' <<<"$fleet")
+    draining=$(runner_db -v ids="$ids" -v region="$AWS_REGION" < "$DIR/sql/draining.sql")
+    retained=$(jq -c --argjson limit "$desired" --argjson draining "$draining" '
+      [.[] | select(.current and (.id as $id | ($draining | index($id)) == null)) | .id][: $limit]
+    ' <<<"$fleet")
     count=$(jq length <<<"$retained")
 
     if (( count == 0 || (count < desired && capacity <= desired) )); then

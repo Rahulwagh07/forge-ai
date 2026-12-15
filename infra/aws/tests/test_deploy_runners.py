@@ -64,6 +64,9 @@ read -r url
 sql=$(cat)
 if [[ $sql == *"SET state = 'RETIRED'"* ]]; then
   echo '["db","retire"]' >> calls
+elif [[ $sql == *json_agg* ]]; then
+  echo '["db","draining-state"]' >> calls
+  if [[ $SCENARIO == drained ]]; then echo '["i-c1"]'; else echo '[]'; fi
 elif [[ $sql == *DRAINING* ]]; then
   echo '["db","drain"]' >> calls
   if [[ $SCENARIO == busy ]]; then echo 1; else echo 0; fi
@@ -137,6 +140,12 @@ class DeployRunnersTests(unittest.TestCase):
         ops = self.deploy(old=1, current=1)
         self.assertNotIn("set-desired-capacity", ops)
         self.assertEqual(ops.count("drain"), 1)
+
+    def test_replaces_a_previously_drained_current_host(self):
+        ops = self.deploy("drained", old=0, current=2, desired=2)
+        self.assertEqual(ops.count("set-desired-capacity"), 1)
+        self.assertEqual(ops.count("drain"), 1)
+        self.assertEqual(ops.count("retire"), 1)
 
     def test_busy_boot_is_never_terminated(self):
         ops = self.deploy("busy", success=False)

@@ -348,7 +348,7 @@ Resources:
                 Action: s3:PutObject
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}/bootstrap/*'
               - Effect: Allow
-                Action: kms:GenerateDataKey
+                Action: [kms:GenerateDataKey, kms:Decrypt]
                 Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
                 Condition:
                   StringEquals:
