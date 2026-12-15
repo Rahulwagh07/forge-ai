@@ -5,7 +5,7 @@ Parameters:
   EnvironmentName:
     Type: String
     Default: staging
-    AllowedPattern: '^[a-z0-9-]+$'
+    AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
   RunnerSubnets:
     Type: List<AWS::EC2::Subnet::Id>
     Description: Private runner subnets with KVM-capable instance placement
@@ -23,18 +23,6 @@ Parameters:
   InstanceType:
     Type: String
     Default: c7i-flex.large
-  FleetMinSize:
-    Type: Number
-    Default: 2
-    MinValue: 0
-  FleetMaxSize:
-    Type: Number
-    Default: 4
-    MinValue: 1
-  FleetDesiredSize:
-    Type: Number
-    Default: 2
-    MinValue: 0
   RunnerApiPort:
     Type: Number
     Default: 9443
@@ -87,10 +75,10 @@ Parameters:
     Type: String
   RunnerDrainPubSecretArn:
     Type: String
-  BootstrapScriptSha256:
+  BootstrapArchiveSha256:
     Type: String
     AllowedPattern: '^[0-9a-f]{64}$'
-    Description: SHA-256 of runner-bootstrap.sh; instances fetch the matching content-addressed object
+    Description: SHA-256 of the runner bootstrap archive
   RunnerBinSha256:
     Type: String
     Default: ''
@@ -191,7 +179,6 @@ Resources:
           - Sid: RunnerLogs
             Effect: Allow
             Action:
-              - logs:CreateLogGroup
               - logs:CreateLogStream
               - logs:PutLogEvents
             Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/forge/${EnvironmentName}/*'
@@ -225,9 +212,13 @@ Resources:
             #!/bin/bash
             set -euo pipefail
             export AWS_DEFAULT_REGION=${AWS::Region}
-            aws s3 cp s3://${RunnerReleaseBucket}/bootstrap/${BootstrapScriptSha256}/runner-bootstrap.sh /usr/local/libexec/forge-firecracker/bootstrap.sh
-            echo '${BootstrapScriptSha256}  /usr/local/libexec/forge-firecracker/bootstrap.sh' | sha256sum --check --strict
-            chmod 755 /usr/local/libexec/forge-firecracker/bootstrap.sh
+            archive=$(mktemp)
+            trap 'rm -f "$archive"' EXIT
+            aws s3 cp s3://${RunnerReleaseBucket}/bootstrap/${BootstrapArchiveSha256}.tar "$archive"
+            echo "${BootstrapArchiveSha256}  $archive" | sha256sum --check --strict
+            tar -xf "$archive" -C /usr/local/libexec/forge-firecracker bootstrap.sh ship-journal.sh
+            tar -xf "$archive" -C /etc/systemd/system forge-firecracker-enroll.service forge-journal.service
+            chmod 755 /usr/local/libexec/forge-firecracker/{bootstrap,ship-journal}.sh
             cat > /etc/forge-firecracker/bootstrap.env <<'ENV'
             RUNNER_TLS_CA_ARN=${RunnerTlsCaSecretArn}
             RUNNER_SERVER_CERT_ARN=${RunnerServerCertSecretArn}
@@ -249,31 +240,20 @@ Resources:
             CAPACITY_MEMORY_MIB=${CapacityMemoryMiB}
             CAPACITY_WORKSPACE_BYTES=${CapacityWorkspaceBytes}
             RUNNER_API_PORT=${RunnerApiPort}
-            RUNNER_LOG_GROUP=/forge/${EnvironmentName}/runner-bootstrap
+            RUNNER_LOG_GROUP=${RunnerLogGroup}
             RUNNER_RELEASE_BUCKET=${RunnerReleaseBucket}
             RUNNER_BIN_TARBALL_SHA=${RunnerBinSha256}
             ENV
             chmod 600 /etc/forge-firecracker/bootstrap.env
-            cat > /etc/systemd/system/forge-firecracker-enroll.service <<'UNIT'
-            [Unit]
-            Description=Forge runner boot enrollment
-            After=network-online.target
-            Wants=network-online.target
-            Before=forge-firecracker-worker-api.service forge-firecracker-jailer.service forge-firecracker-cache.service
-
-            [Service]
-            Type=oneshot
-            RemainAfterExit=yes
-            ExecStart=/usr/local/libexec/forge-firecracker/bootstrap.sh
-
-            [Install]
-            WantedBy=multi-user.target
-            UNIT
             systemctl daemon-reload
-            systemctl enable forge-firecracker-enroll.service
-            if systemctl start forge-firecracker-enroll.service; then
-              systemctl start forge-firecracker-worker-api.service
-            fi
+            systemctl enable --now forge-firecracker-enroll.service
+            systemctl start forge-firecracker-worker-api.service
+
+  RunnerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/forge/${EnvironmentName}/runner-bootstrap'
+      RetentionInDays: 30
 
   RunnerFleet:
     Type: AWS::AutoScaling::AutoScalingGroup
@@ -283,9 +263,11 @@ Resources:
       LaunchTemplate:
         LaunchTemplateId: !Ref RunnerLaunchTemplate
         Version: !GetAtt RunnerLaunchTemplate.LatestVersionNumber
-      MinSize: !Ref FleetMinSize
-      MaxSize: !Ref FleetMaxSize
-      DesiredCapacity: !Ref FleetDesiredSize
+      # The rollout controller owns desired capacity and reserves one surge slot.
+      MinSize: '0'
+      MaxSize: '5'
+      MetricsCollection:
+        - Granularity: 1Minute
       HealthCheckType: EC2
       HealthCheckGracePeriod: 300
       Tags:
@@ -302,6 +284,8 @@ Resources:
 Outputs:
   AsgName:
     Value: !Ref RunnerFleet
+  LaunchTemplateVersion:
+    Value: !GetAtt RunnerLaunchTemplate.LatestVersionNumber
   LaunchTemplateId:
     Value: !Ref RunnerLaunchTemplate
   ReleaseBucketName:

@@ -1,0 +1,13 @@
+[Unit]
+Description=Forge runner boot enrollment
+After=network-online.target
+Wants=network-online.target
+Before=forge-firecracker-worker-api.service forge-firecracker-jailer.service forge-firecracker-cache.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/forge-firecracker/bootstrap.sh
+
+[Install]
+WantedBy=multi-user.target

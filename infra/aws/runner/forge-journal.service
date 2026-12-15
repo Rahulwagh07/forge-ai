@@ -1,0 +1,8 @@
+[Unit]
+Description=Forward Firecracker service journals to CloudWatch
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/libexec/forge-firecracker/ship-journal.sh
+Restart=always
+RestartSec=15
