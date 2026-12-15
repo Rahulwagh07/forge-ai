@@ -1,4 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::LanguageExtensions
 Description: Forge staging monitoring - alarms and notifications for compute, runners and data stores
 
 Parameters:
@@ -17,12 +18,9 @@ Parameters:
     Type: String
   ClusterName:
     Type: String
-  WebServiceName:
-    Type: String
-  WorkerServiceName:
-    Type: String
-  PublisherServiceName:
-    Type: String
+  ServiceNames:
+    Type: CommaDelimitedList
+    AllowedPattern: '^[A-Za-z0-9]+$'
   AsgName:
     Type: String
   RedisClusterId:
@@ -119,134 +117,51 @@ Resources:
       AlarmActions:
         - !Ref AlarmTopic
 
-  EcsWebRunning:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-ecs-web-running'
-      AlarmDescription: Web ECS service running fewer tasks than desired
-      Metrics:
-        - Id: running
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: RunningTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WebServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: desired
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: DesiredTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WebServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: shortfall
-          Expression: 'desired - running'
-          Label: MissingTasks
-          ReturnData: true
-      EvaluationPeriods: 2
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmTopic
-
-  EcsWorkerRunning:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-ecs-worker-running'
-      AlarmDescription: Worker ECS service running fewer tasks than desired
-      Metrics:
-        - Id: running
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: RunningTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WorkerServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: desired
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: DesiredTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WorkerServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: shortfall
-          Expression: 'desired - running'
-          Label: MissingTasks
-          ReturnData: true
-      EvaluationPeriods: 2
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmTopic
-
-  EcsPublisherRunning:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-ecs-publisher-running'
-      AlarmDescription: Publisher ECS service running fewer tasks than desired
-      Metrics:
-        - Id: running
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: RunningTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref PublisherServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: desired
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: DesiredTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref PublisherServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: shortfall
-          Expression: 'desired - running'
-          Label: MissingTasks
-          ReturnData: true
-      EvaluationPeriods: 2
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmTopic
+  Fn::ForEach::ServiceAlarms:
+    - Service
+    - !Ref ServiceNames
+    - Ecs${Service}Running:
+        Type: AWS::CloudWatch::Alarm
+        Properties:
+          AlarmName: !Sub 'forge-${EnvironmentName}-ecs-${Service}-running'
+          AlarmDescription: ${Service} ECS service running fewer tasks than desired
+          Metrics:
+            - Id: running
+              MetricStat:
+                Metric:
+                  Namespace: ECS/ContainerInsights
+                  MetricName: RunningTaskCount
+                  Dimensions:
+                    - Name: ClusterName
+                      Value: !Ref ClusterName
+                    - Name: ServiceName
+                      Value: '${Service}'
+                Stat: Average
+                Period: 300
+              ReturnData: false
+            - Id: desired
+              MetricStat:
+                Metric:
+                  Namespace: ECS/ContainerInsights
+                  MetricName: DesiredTaskCount
+                  Dimensions:
+                    - Name: ClusterName
+                      Value: !Ref ClusterName
+                    - Name: ServiceName
+                      Value: '${Service}'
+                Stat: Average
+                Period: 300
+              ReturnData: false
+            - Id: shortfall
+              Expression: 'desired - running'
+              Label: MissingTasks
+              ReturnData: true
+          EvaluationPeriods: 2
+          Threshold: 0
+          ComparisonOperator: GreaterThanThreshold
+          TreatMissingData: notBreaching
+          AlarmActions:
+            - !Ref AlarmTopic
 
   AsgInsufficientCapacity:
     Type: AWS::CloudWatch::Alarm

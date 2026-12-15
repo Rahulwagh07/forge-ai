@@ -36,6 +36,7 @@ if operation == ["cloudformation", "describe-stacks"]:
               "MigrationTaskDefinitionArn": "arn:migration",
               "HoonifyApiKeySecretArn": "arn:secret:hoonify",
               "OpenCodeApiKeySecretArn": "arn:secret:opencode",
+              "WebServiceName": "web", "WorkerServiceName": "worker", "PublisherServiceName": "publisher",
               "RedisReplicationGroupId": "forge-staging"}
     print(json.dumps({
         "StackStatus": "UPDATE_COMPLETE",
@@ -120,10 +121,21 @@ class DeployStagingTests(unittest.TestCase):
         self.assertEqual(sum(c[1] == "describe-stacks" for c in calls), 3)
         self.assertTrue(all(c[1] in ("describe-stacks", "describe-secret") for c in calls))
 
+    def test_all_refreshes_outputs_before_monitoring(self):
+        result, calls = self.rollout("update", target="all")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploys = [c for c in calls if c[1] == "deploy"]
+        self.assertEqual(len(deploys), 2)
+        self.assertIn("forge-staging-compute", deploys[0])
+        self.assertIn("forge-staging-monitoring", deploys[1])
+        self.assertEqual(calls[calls.index(deploys[0]) + 1][1], "describe-stacks")
+        self.assertEqual(sum(c[1] == "describe-stacks" for c in calls), 4)
+
     def test_monitoring_uses_compute_outputs(self):
         result, calls = self.rollout("update", target="monitoring")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("RedisClusterId=forge-staging-001", calls[-1])
+        self.assertIn("ServiceNames=web,worker,publisher", calls[-1])
         self.assertIn("TargetGroupArnSuffix=fixture", calls[-1])
         self.assertIn("forge-staging", calls[-2])
         self.assertFalse(any(c[0] == "rds" for c in calls))
@@ -187,7 +199,7 @@ class DeployStagingTests(unittest.TestCase):
         invalid = [
             "hoonify:/foo",
             "opencode:a b",
-            "hoonify:model\\nopencode:model",
+            "hoonify:model\nopencode:model",
             "hoonify:" + "a" * 161,
             "hoonify:model,,opencode:other",
             "hoonify:model,",
