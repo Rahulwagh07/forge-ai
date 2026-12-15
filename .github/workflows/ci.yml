@@ -25,3 +25,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --workspace --manifest-path services/firecracker/Cargo.toml
       - run: cargo test --workspace --manifest-path services/firecracker/Cargo.toml
+
+  infrastructure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx install cfn-lint==1.63.0
+      - run: bash infra/aws/check.sh

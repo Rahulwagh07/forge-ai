@@ -6,8 +6,23 @@ on:
     paths:
       - 'apps/**'
       - 'packages/**'
-      - 'infra/aws/**'
+      - 'package.json'
+      - 'e2e-tests/package.json'
+      - 'bun.lock'
+      - 'turbo.json'
+      - '.dockerignore'
+      - 'infra/aws/compute.yaml'
+      - 'infra/aws/monitoring.yaml'
+      - 'infra/aws/deploy-staging.sh'
+      - 'infra/aws/lib/aws.sh'
+      - 'infra/aws/lib/compute.sh'
+      - 'infra/aws/lib/migrations.sh'
+      - 'infra/aws/lib/monitoring.sh'
+      - 'infra/aws/resolve-image.sh'
+      - 'infra/aws/staging-runner-release.json'
+      - '.github/workflows/build-image.yml'
       - '.github/workflows/deploy.yml'
+      - '!**/*.md'
   workflow_dispatch:
 
 permissions:
@@ -18,263 +33,42 @@ concurrency:
   group: deploy-staging
   cancel-in-progress: false
 
-env:
-  ECR_REPOSITORY: forge-application
-
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    environment: staging
-    outputs:
-      web: ${{ steps.detect.outputs.web }}
-      worker: ${{ steps.detect.outputs.worker }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
+  web:
+    uses: ./.github/workflows/build-image.yml
+    with:
+      component: web
 
-      - uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
-
-      - name: Detect components missing from the deployed images
-        id: detect
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          web=false
-          worker=false
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            web=true
-            worker=true
-          else
-            shared='^(package\.json|bun\.lock|turbo\.json|\.dockerignore|packages/)'
-            # Compare with each component image currently deployed, not github.event.before.
-            component_needs_build() {
-              local component="$1" parameter deployed_uri image_tag deployed_sha changed
-              case "$component" in
-                web) parameter=WebImageUri ;;
-                worker) parameter=WorkerImageUri ;;
-              esac
-              deployed_uri=$(aws cloudformation describe-stacks \
-                --stack-name forge-staging-compute \
-                --query "Stacks[0].Parameters[?ParameterKey=='$parameter'].ParameterValue" \
-                --output text)
-              if [ -z "$deployed_uri" ] || [ "$deployed_uri" = None ]; then
-                return 0
-              fi
-              if [[ "$deployed_uri" == *@* ]]; then
-                local digest="${deployed_uri##*@}"
-                local tags
-                tags=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-                  --image-ids imageDigest="$digest" \
-                  --query 'imageDetails[0].imageTags' --output text)
-                image_tag=
-                for tag in $tags; do
-                  if [[ "$tag" == "$component-"* ]]; then image_tag="$tag"; fi
-                done
-              else
-                image_tag="${deployed_uri##*:}"
-              fi
-              if [[ ! "$image_tag" =~ ^${component}-([0-9a-f]{40})$ ]]; then
-                return 0
-              fi
-              deployed_sha="${BASH_REMATCH[1]}"
-              if ! git cat-file -e "$deployed_sha^{commit}" 2>/dev/null; then
-                return 0
-              fi
-              changed=$(git diff --name-only "$deployed_sha" "$SHA")
-              if [[ "$component" == web ]]; then
-                grep -Eq "$shared|^apps/web/" <<<"$changed"
-              else
-                grep -Eq "$shared|^apps/worker/" <<<"$changed"
-              fi
-            }
-            if component_needs_build web; then web=true; fi
-            if component_needs_build worker; then worker=true; fi
-          fi
-          echo "web=$web" >> "$GITHUB_OUTPUT"
-          echo "worker=$worker" >> "$GITHUB_OUTPUT"
-          echo "components missing from deployed images: web=$web worker=$worker"
-  build-web:
-    needs: changes
-    if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-latest
-    environment: staging
-    outputs:
-      image_uri: ${{ steps.image.outputs.uri }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
-
-      - name: Login to ECR
-        id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - uses: docker/setup-buildx-action@v3
-
-      # ECR tags are immutable; a retry after a partial push must reuse the
-      # existing image instead of rebuilding onto the same tag.
-      - name: Check for existing web image
-        id: existing
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
-        run: |
-          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-            --image-ids imageTag="web-${{ github.sha }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build and push web image
-        id: build
-        if: steps.existing.outputs.exists != 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: apps/web/Dockerfile
-          push: true
-          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:web-${{ github.sha }}
-          cache-from: type=gha,scope=web
-          cache-to: type=gha,scope=web,mode=max
-          provenance: false
-          sbom: false
-
-      - name: Resolve image digest
-        id: image
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
-        run: |
-          DIGEST=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-            --image-ids imageTag="web-${{ github.sha }}" \
-            --query 'imageDetails[0].imageDigest' --output text)
-          echo "uri=$REGISTRY/$ECR_REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
-
-  build-worker:
-    needs: changes
-    if: needs.changes.outputs.worker == 'true'
-    runs-on: ubuntu-latest
-    environment: staging
-    outputs:
-      image_uri: ${{ steps.image.outputs.uri }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: aws-actions/configure-aws-credentials@v6
-        with:
-          role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
-          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
-
-      - name: Login to ECR
-        id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Check for existing worker image
-        id: existing
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
-        run: |
-          if aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-            --image-ids imageTag="worker-${{ github.sha }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build and push worker image
-        id: build
-        if: steps.existing.outputs.exists != 'true'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: apps/worker/Dockerfile
-          push: true
-          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:worker-${{ github.sha }}
-          cache-from: type=gha,scope=worker
-          cache-to: type=gha,scope=worker,mode=max
-          provenance: false
-          sbom: false
-
-      - name: Resolve image digest
-        id: image
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
-        run: |
-          DIGEST=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" \
-            --image-ids imageTag="worker-${{ github.sha }}" \
-            --query 'imageDetails[0].imageDigest' --output text)
-          echo "uri=$REGISTRY/$ECR_REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
+  worker:
+    uses: ./.github/workflows/build-image.yml
+    with:
+      component: worker
 
   deploy:
-    needs: [changes, build-web, build-worker]
-    if: >-
-      always() && needs.changes.result == 'success' &&
-      (needs.build-web.result == 'success' || needs.build-web.result == 'skipped') &&
-      (needs.build-worker.result == 'success' || needs.build-worker.result == 'skipped')
+    needs: [web, worker]
     runs-on: ubuntu-latest
     environment: staging
     steps:
       - uses: actions/checkout@v7
-
-      - name: Validate rollout ordering
-        run: python3 infra/aws/tests/test_deploy_staging.py
-
+      - run: python3 -B -m unittest discover -s infra/aws/tests
       - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
-
-      - name: Resolve image URIs
-        id: images
+      - name: Deploy compute and monitoring
         env:
-          BUILT_WEB: ${{ needs.build-web.outputs.image_uri }}
-          BUILT_WORKER: ${{ needs.build-worker.outputs.image_uri }}
-        run: |
-          set -euo pipefail
-          stack_param() {
-            aws cloudformation describe-stacks --stack-name forge-staging-compute \
-              --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" \
-              --output text
-          }
-          WEB_IMAGE_URI="${BUILT_WEB:-$(stack_param WebImageUri)}"
-          WORKER_IMAGE_URI="${BUILT_WORKER:-$(stack_param WorkerImageUri)}"
-          for pair in "web:$WEB_IMAGE_URI" "worker:$WORKER_IMAGE_URI"; do
-            name=${pair%%:*} uri=${pair#*:}
-            if [ -z "$uri" ] || [ "$uri" = "None" ]; then
-              echo "No deployed $name image and no build ran; dispatch with a rebuild." >&2
-              exit 1
-            fi
-          done
-          {
-            echo "web=$WEB_IMAGE_URI"
-            echo "worker=$WORKER_IMAGE_URI"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Resolve approved runner releases
-        env:
-          FORGE_APPROVED_RELEASES: ${{ vars.FORGE_APPROVED_RELEASES }}
-        run: |
-          set -euo pipefail
-          effective="${FORGE_APPROVED_RELEASES:-$(jq -r .ApprovedRunnerRelease infra/aws/staging-runner-release.json)}"
-          echo "FORGE_APPROVED_RELEASES=$effective" >> "$GITHUB_ENV"
-
-      - name: Deploy compute and monitoring stacks
-        env:
-          FORGE_WEB_IMAGE_URI: ${{ steps.images.outputs.web }}
-          FORGE_WORKER_IMAGE_URI: ${{ steps.images.outputs.worker }}
+          FORGE_WEB_IMAGE_URI: ${{ needs.web.outputs.uri }}
+          FORGE_WORKER_IMAGE_URI: ${{ needs.worker.outputs.uri }}
           FORGE_CERTIFICATE_ARN: ${{ vars.FORGE_CERTIFICATE_ARN }}
           FORGE_DOMAIN_NAME: ${{ vars.FORGE_DOMAIN_NAME }}
           FORGE_MODELS: ${{ vars.FORGE_MODELS }}
           FORGE_PUBLICATION_TARGET: ${{ vars.FORGE_PUBLICATION_TARGET }}
           FORGE_ALARM_EMAIL: ${{ vars.FORGE_ALARM_EMAIL }}
-        run: bash infra/aws/deploy-staging.sh all
+          FORGE_GITHUB_APP_SLUG: ${{ vars.FORGE_GITHUB_APP_SLUG }}
+          FORGE_WEB_COUNT: ${{ vars.FORGE_WEB_COUNT }}
+          FORGE_WORKER_COUNT: ${{ vars.FORGE_WORKER_COUNT }}
+          FORGE_PUBLISHER_COUNT: ${{ vars.FORGE_PUBLISHER_COUNT }}
+          FORGE_APPROVED_RELEASES: ${{ vars.FORGE_APPROVED_RELEASES }}
+        run: |
+          export FORGE_APPROVED_RELEASES="${FORGE_APPROVED_RELEASES:-$(jq -er .ApprovedRunnerRelease infra/aws/staging-runner-release.json)}"
+          bash infra/aws/deploy-staging.sh all

@@ -1,0 +1,62 @@
+name: build-image
+
+on:
+  workflow_call:
+    inputs:
+      component:
+        type: string
+        required: true
+    outputs:
+      uri:
+        value: ${{ jobs.image.outputs.uri }}
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      ECR_REPOSITORY: forge-application
+      COMPONENT: ${{ inputs.component }}
+    outputs:
+      uri: ${{ steps.resolve.outputs.uri || steps.built.outputs.uri }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+      - name: Reuse deployed image or immutable tag
+        id: resolve
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          uri=$(bash infra/aws/resolve-image.sh "$COMPONENT")
+          echo "uri=$uri" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+        if: steps.resolve.outputs.uri == ''
+      - uses: docker/build-push-action@v6
+        id: build
+        if: steps.resolve.outputs.uri == ''
+        with:
+          context: .
+          file: apps/${{ inputs.component }}/Dockerfile
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ inputs.component }}-${{ github.sha }}
+          cache-from: type=gha,scope=${{ inputs.component }}
+          cache-to: type=gha,scope=${{ inputs.component }},mode=max
+          provenance: false
+          sbom: false
+      - id: built
+        if: steps.resolve.outputs.uri == ''
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "uri=$REGISTRY/$ECR_REPOSITORY@$DIGEST" >> "$GITHUB_OUTPUT"
