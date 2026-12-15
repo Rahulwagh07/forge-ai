@@ -56,7 +56,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /usr/local/aws-cli /usr/local/aws-cli
-COPY --from=build /usr/local/bin/aws /usr/local/bin/aws
+# /usr/local/bin/aws in the build stage is a symlink into the aws-cli bundle;
+# COPY would dereference it and orphan libpython, so link it explicitly.
+RUN ln -sfn /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws
 COPY --from=build /usr/local/bin/bun /usr/local/bin/bun
 
 WORKDIR /app
