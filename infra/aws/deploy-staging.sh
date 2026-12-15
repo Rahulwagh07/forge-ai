@@ -5,6 +5,7 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 source "$DIR/lib/aws.sh"
 
 deploy_foundation() {
+  : "${FORGE_RUNNER_DEPLOY_ROLE_ARN:?Set the runner CloudFormation service role ARN}"
   : "${FORGE_TEMPLATE_BUCKET:?Set the regional S3 bucket for nested templates}"
   : "${FORGE_AVAILABILITY_ZONES:?Set two comma-separated availability zones}"
   : "${FORGE_GITHUB_REPOSITORY:?Set the GitHub owner/repository}"
@@ -18,6 +19,7 @@ deploy_foundation() {
     --output-template-file "$packaged"
   aws cloudformation deploy --template-file "$packaged" --stack-name "$cluster-foundation" \
     --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset --parameter-overrides \
+    "RunnerDeployRoleArn=$FORGE_RUNNER_DEPLOY_ROLE_ARN" \
     "EnvironmentName=$env_name" "AvailabilityZones=$FORGE_AVAILABILITY_ZONES" \
     "GithubRepository=$FORGE_GITHUB_REPOSITORY" "GithubOidcSubjectPrefix=${FORGE_GITHUB_OIDC_SUBJECT_PREFIX:-}" \
     "$@"

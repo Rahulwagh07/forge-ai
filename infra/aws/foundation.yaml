@@ -22,6 +22,10 @@ Parameters:
     Type: String
     Default: 0.0.0.0/0
     Description: Source range allowed to reach the public load balancer
+  RunnerDeployRoleArn:
+    Type: String
+    Description: Existing CloudFormation service role for the runner stack
+    AllowedPattern: '^arn:aws:iam::[0-9]{12}:role/.+$'
   GithubRepository:
     Type: String
     Description: GitHub owner/repository allowed to assume the deploy role, for example octocat/forge
@@ -63,6 +67,8 @@ Resources:
       TemplateURL: templates/deployment.yaml
       Parameters:
         EnvironmentName: !Ref EnvironmentName
+        RunnerDeployRoleArn: !Ref RunnerDeployRoleArn
+        DatabaseUrlSecretArn: !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
         GithubRepository: !Ref GithubRepository
         GithubOidcThumbprint: !Ref GithubOidcThumbprint
         GithubOidcSubjectPrefix: !Ref GithubOidcSubjectPrefix
@@ -193,3 +199,7 @@ Outputs:
     Value: !GetAtt Deployment.Outputs.GithubDeployRoleArn
   CloudFormationDeployRoleArn:
     Value: !GetAtt Deployment.Outputs.CloudFormationDeployRoleArn
+  GithubRunnerRoleArn:
+    Value: !GetAtt Deployment.Outputs.GithubRunnerRoleArn
+  RunnerDeployRoleArn:
+    Value: !Ref RunnerDeployRoleArn

@@ -5,6 +5,10 @@ Parameters:
     Type: String
     Default: staging
     AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
+  RunnerDeployRoleArn:
+    Type: String
+  DatabaseUrlSecretArn:
+    Type: String
   GithubRepository:
     Type: String
     Description: GitHub owner/repository allowed to assume the deploy role, for example octocat/forge
@@ -289,7 +293,77 @@ Resources:
                   - !Ref HoonifyApiKeySecretArn
                   - !Ref OpenCodeApiKeySecretArn
 
+  GithubRunnerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-github-runners'
+      MaxSessionDuration: 14400
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !GetAtt GithubOidcProvider.Arn
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !If
+                  - HasGithubOidcSubjectPrefix
+                  - !Sub '${GithubOidcSubjectPrefix}:ref:refs/heads/main'
+                  - !Sub 'repo:${GithubRepository}:ref:refs/heads/main'
+      Policies:
+        - PolicyName: runner-rollout
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-foundation/*'
+              - Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-runners/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Ref RunnerDeployRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseUrlSecretArn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}/runner-bin/*'
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}/bootstrap/*'
+              - Effect: Allow
+                Action: kms:GenerateDataKey
+                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
+                    'kms:EncryptionContext:aws:s3:arn': !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}'
+              - Effect: Allow
+                Action: [autoscaling:DescribeAutoScalingGroups, ec2:DescribeInstances]
+                Resource: '*'
+              - Effect: Allow
+                Action: [autoscaling:SetDesiredCapacity, autoscaling:TerminateInstanceInAutoScalingGroup]
+                Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/forge-${EnvironmentName}-runners'
+
 Outputs:
+  GithubRunnerRoleArn:
+    Value: !GetAtt GithubRunnerRole.Arn
   GithubDeployRoleArn:
     Value: !GetAtt GithubDeployRole.Arn
   CloudFormationDeployRoleArn:

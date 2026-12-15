@@ -2,25 +2,7 @@ name: deploy-staging
 
 on:
   push:
-    branches: [main, dev]
-    paths:
-      - 'apps/**'
-      - 'packages/**'
-      - 'package.json'
-      - 'e2e-tests/package.json'
-      - 'bun.lock'
-      - 'turbo.json'
-      - '.dockerignore'
-      - 'infra/aws/compute.yaml'
-      - 'infra/aws/monitoring.yaml'
-      - 'infra/aws/deploy-staging.sh'
-      - 'infra/aws/lib/aws.sh'
-      - 'infra/aws/lib/resolve-image.sh'
-      - 'infra/aws/staging-runner-release.json'
-      - '.github/workflows/build-image.yml'
-      - '.github/workflows/deploy.yml'
-      - '!**/*.md'
-  workflow_dispatch:
+    branches: [main]
 
 permissions:
   id-token: write
@@ -45,6 +27,11 @@ jobs:
     needs: [web, worker]
     runs-on: ubuntu-latest
     environment: staging
+    outputs:
+      runner_role: ${{ steps.runners.outputs.role }}
+      runner_cfn_role: ${{ steps.runners.outputs.cfn_role }}
+      runner_count: ${{ vars.FORGE_RUNNER_COUNT || '1' }}
+      region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
     steps:
       - uses: actions/checkout@v7
       - run: python3 -B -m unittest discover -s infra/aws/tests
@@ -52,6 +39,23 @@ jobs:
         with:
           role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+      - name: Check runner release and deployment roles
+        id: runners
+        env:
+          FORGE_APPROVED_RELEASES: ${{ vars.FORGE_APPROVED_RELEASES }}
+        run: |
+          set -euo pipefail
+          source infra/aws/lib/aws.sh
+          foundation=$(stack forge-staging-foundation)
+          role=$(output "$foundation" GithubRunnerRoleArn)
+          cfn_role=$(output "$foundation" RunnerDeployRoleArn)
+          echo "role=$role" >> "$GITHUB_OUTPUT"
+          echo "cfn_role=$cfn_role" >> "$GITHUB_OUTPUT"
+          release=$(jq -er 'select(.EnvironmentName == "staging") | .ApprovedRunnerRelease' infra/aws/staging-runner-release.json)
+          approved=${FORGE_APPROVED_RELEASES:-$release}
+          [[ $release =~ ^[a-f0-9]{64}$ && $approved =~ ^[a-f0-9]{64}(,[a-f0-9]{64})*$ ]] || die "Invalid runner digest"
+          [[ ,$approved, == *,"$release",* ]] || die "The pinned runner release must be approved by the worker"
+          echo "FORGE_APPROVED_RELEASES=$approved" >> "$GITHUB_ENV"
       - name: Deploy compute and monitoring
         env:
           FORGE_WEB_IMAGE_URI: ${{ needs.web.outputs.uri }}
@@ -65,7 +69,21 @@ jobs:
           FORGE_WEB_COUNT: ${{ vars.FORGE_WEB_COUNT }}
           FORGE_WORKER_COUNT: ${{ vars.FORGE_WORKER_COUNT }}
           FORGE_PUBLISHER_COUNT: ${{ vars.FORGE_PUBLISHER_COUNT }}
-          FORGE_APPROVED_RELEASES: ${{ vars.FORGE_APPROVED_RELEASES }}
-        run: |
-          export FORGE_APPROVED_RELEASES="${FORGE_APPROVED_RELEASES:-$(jq -er .ApprovedRunnerRelease infra/aws/staging-runner-release.json)}"
-          bash infra/aws/deploy-staging.sh all
+        run: bash infra/aws/deploy-staging.sh all
+
+  runners:
+    needs: deploy
+    runs-on: ubuntu-latest
+    # Keep the branch in the OIDC subject for the runner role.
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ needs.deploy.outputs.runner_role }}
+          aws-region: ${{ needs.deploy.outputs.region }}
+          role-duration-seconds: 14400
+      - name: Deploy the pinned runner fleet
+        env:
+          FORGE_RUNNER_DEPLOY_ROLE_ARN: ${{ needs.deploy.outputs.runner_cfn_role }}
+          FORGE_RUNNER_COUNT: ${{ needs.deploy.outputs.runner_count }}
+        run: bash infra/aws/deploy-runners.sh

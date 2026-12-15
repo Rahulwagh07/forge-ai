@@ -141,6 +141,7 @@ class DeployStagingTests(unittest.TestCase):
 
     def test_package_before_deploy(self):
         env = {"FORGE_TEMPLATE_BUCKET": "test", "FORGE_GITHUB_REPOSITORY": "org/repo",
+               "FORGE_RUNNER_DEPLOY_ROLE_ARN": "arn:aws:iam::123456789012:role/runner-cfn",
                "FORGE_AVAILABILITY_ZONES": "a,a"}
         result, calls = self.rollout("setup", env, "foundation")
         self.assertNotEqual(result.returncode, 0)
