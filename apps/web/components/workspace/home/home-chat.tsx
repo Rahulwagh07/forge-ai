@@ -100,10 +100,7 @@ export function HomeChat({
     return (
       <div className="w-full max-w-3xl">
         <Welcome userName={userName} />
-        <div className="mb-3 flex items-center justify-between">
-          <div className="flex min-w-0 items-center gap-2">
-            <ModelSelect models={models} value={modelRoute} onChange={setModelRoute} />
-          </div>
+        <div className="mb-3 flex items-center justify-end">
           <div className="flex rounded-full bg-muted p-1">
             <button
               onClick={() => setMode('agent')}
@@ -121,6 +118,9 @@ export function HomeChat({
         </div>
         <div className="mx-auto w-full max-w-3xl">
           <Composer
+            controls={
+              <ModelSelect models={models} value={modelRoute} onChange={setModelRoute} />
+            }
             onSend={async (msg) => {
               if (!msg.trim()) return
               router.push('/connect-github')
@@ -147,10 +147,7 @@ export function HomeChat({
   return (
     <div className="w-full max-w-3xl">
       <Welcome userName={userName} />
-      <div className="mb-3 flex items-center justify-between">
-        <div className="flex min-w-0 items-center gap-2">
-          <ModelSelect models={models} value={modelRoute} onChange={setModelRoute} />
-        </div>
+      <div className="mb-3 flex items-center justify-end">
         <div className="flex rounded-full bg-muted p-1">
           <button
             onClick={() => setMode('agent')}
@@ -168,6 +165,9 @@ export function HomeChat({
       </div>
       <div className="mx-auto w-full max-w-3xl">
         <Composer
+          controls={
+            <ModelSelect models={models} value={modelRoute} onChange={setModelRoute} />
+          }
           onSend={handleSubmit}
           autoFocus
           placeholder={

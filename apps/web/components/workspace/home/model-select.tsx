@@ -18,40 +18,35 @@ export function ModelSelect({
     <Select.Root value={selected.route} onValueChange={(route) => route && onChange(route)}>
       <Select.Trigger
         aria-label={`Model: ${selected.name} ${selected.model}`}
-        className="flex min-w-0 cursor-pointer items-center gap-2 rounded-lg px-2 py-1 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary"
+        className="flex min-w-0 max-w-[11rem] cursor-pointer items-center gap-1.5 rounded px-1.5 py-0.5 text-muted-foreground hover:text-foreground focus-visible:outline-none"
       >
-        <span className="min-w-0">
-          <span className="block truncate text-xs text-muted-foreground">{selected.name}</span>
-          <span className="block truncate text-sm font-medium">{selected.model}</span>
+        <span className="truncate text-sm">
+          {selected.name} {selected.model}
         </span>
-        <HugeiconsIcon
-          icon={ArrowDown01Icon}
-          size={14}
-          className="shrink-0 text-muted-foreground"
-        />
+        <HugeiconsIcon icon={ArrowDown01Icon} size={12} className="shrink-0 opacity-70" />
       </Select.Trigger>
       <Select.Portal>
         <Select.Positioner
+          side="top"
           align="start"
-          sideOffset={6}
+          sideOffset={8}
           alignItemWithTrigger={false}
           className="z-50"
         >
-          <Select.Popup className="w-72 max-w-[90vw] rounded-xl border bg-card p-1.5 text-card-foreground shadow-lg">
-            <div className="px-2 py-1 text-xs text-muted-foreground">Model for this session</div>
-            <Select.List className="max-h-64 overflow-auto">
+          <Select.Popup className="max-h-64 w-72 max-w-[90vw] overflow-auto rounded-lg bg-card p-1 text-sm text-card-foreground shadow-lg outline-none">
+            <Select.List>
               {models.map((option) => (
                 <Select.Item
                   key={option.route}
                   value={option.route}
-                  className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-2 outline-none data-highlighted:bg-muted"
+                  className="flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 outline-none hover:bg-muted data-highlighted:bg-muted"
                 >
                   <Select.ItemText className="min-w-0 flex-1">
                     <span className="block text-xs text-muted-foreground">{option.name}</span>
                     <span className="block break-all text-sm font-medium">{option.model}</span>
                   </Select.ItemText>
                   <Select.ItemIndicator>
-                    <HugeiconsIcon icon={Tick02Icon} size={16} className="text-primary" />
+                    <HugeiconsIcon icon={Tick02Icon} size={14} className="shrink-0 text-primary" />
                   </Select.ItemIndicator>
                 </Select.Item>
               ))}

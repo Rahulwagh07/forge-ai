@@ -1,5 +1,5 @@
 'use client'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { ArrowUp02Icon } from '@hugeicons/core-free-icons'
 import { matchCommands } from '@/lib/commands'
@@ -15,6 +15,7 @@ export function Composer({
   disabled: disabledProp,
   allowCompleted,
   autoFocus,
+  controls,
 }: {
   status?: SessionStatus
   onSend: (msg: string) => Promise<void>
@@ -23,6 +24,7 @@ export function Composer({
   disabled?: boolean
   allowCompleted?: boolean
   autoFocus?: boolean
+  controls?: ReactNode
 }) {
   const [value, setValue] = useState('')
   const [stopping, setStopping] = useState(false)
@@ -145,6 +147,7 @@ export function Composer({
         className="max-h-[200px] w-full resize-none bg-transparent p-2 text-sm outline-none placeholder:text-muted-foreground disabled:opacity-50"
       />
       <div className="mt-2 flex items-center justify-end gap-2">
+        {controls}
         <button
           type="button"
           onClick={showStop ? handleStop : handleSend}
