@@ -25,3 +25,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --workspace --manifest-path services/firecracker/Cargo.toml
       - run: cargo test --workspace --manifest-path services/firecracker/Cargo.toml
+
+  infrastructure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx install cfn-lint==1.63.0
+      - working-directory: infra/aws
+        run: |
+          shellcheck -a -x -P SCRIPTDIR deploy-*.sh lib/resolve-image.sh runner/*.sh
+          cfn-lint -r ap-southeast-2 -t ./*.yaml templates/*.yaml
+          python3 -B -m unittest discover -s tests

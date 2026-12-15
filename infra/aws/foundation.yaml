@@ -1,10 +1,14 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Forge staging network, endpoints, security groups, task roles, and application secrets
+Description: Forge staging foundation
+Metadata:
+  cfn-lint:
+    config:
+      ignore_checks: [W3002]  # Local TemplateURLs are packaged before deployment.
 Parameters:
   EnvironmentName:
     Type: String
     Default: staging
-    AllowedPattern: '^[a-z0-9-]{1,32}$'
+    AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
   AvailabilityZones:
     Type: List<AWS::EC2::AvailabilityZone::Name>
     Description: Exactly two Availability Zones for the staging deployment
@@ -18,9 +22,12 @@ Parameters:
     Type: String
     Default: 0.0.0.0/0
     Description: Source range allowed to reach the public load balancer
+  RunnerDeployRoleArn:
+    Type: String
+    Description: Existing CloudFormation service role for the runner stack
+    AllowedPattern: '^arn:aws:iam::[0-9]{12}:role/.+$'
   GithubRepository:
     Type: String
-    Default: YOUR_ORG/YOUR_REPO
     Description: GitHub owner/repository allowed to assume the deploy role, for example octocat/forge
     AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
   GithubOidcThumbprint:
@@ -32,447 +39,46 @@ Parameters:
     Default: ''
     Description: Exact sub_claim_prefix from the repository Actions OIDC API, including immutable owner and repository IDs
     AllowedPattern: '^$|^repo:[A-Za-z0-9_.-]+@[0-9]+/[A-Za-z0-9_.-]+@[0-9]+$'
-Conditions:
-  HasGithubOidcSubjectPrefix: !Not [!Equals [!Ref GithubOidcSubjectPrefix, '']]
 Resources:
-  Vpc:
-    Type: AWS::EC2::VPC
+  Network:
+    Type: AWS::CloudFormation::Stack
     Properties:
-      CidrBlock: 10.42.0.0/16
-      EnableDnsSupport: true
-      EnableDnsHostnames: true
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}'
-        - Key: Application
-          Value: forge
-
-  InternetGateway:
-    Type: AWS::EC2::InternetGateway
+      TemplateURL: templates/network.yaml
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        AvailabilityZones: !Join [',', !Ref AvailabilityZones]
+        RunnerApiPort: !Ref RunnerApiPort
+        LoadBalancerIngressCidr: !Ref LoadBalancerIngressCidr
+  Roles:
+    Type: AWS::CloudFormation::Stack
     Properties:
-      Tags:
-        - Key: Application
-          Value: forge
-
-  VpcGatewayAttachment:
-    Type: AWS::EC2::VPCGatewayAttachment
+      TemplateURL: templates/roles.yaml
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+  Secrets:
+    Type: AWS::CloudFormation::Stack
     Properties:
-      VpcId: !Ref Vpc
-      InternetGatewayId: !Ref InternetGateway
-
-  PublicSubnetA:
-    Type: AWS::EC2::Subnet
+      TemplateURL: templates/secrets.yaml
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+  Deployment:
+    Type: AWS::CloudFormation::Stack
     Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
-      CidrBlock: 10.42.0.0/20
-      MapPublicIpOnLaunch: false
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-public-a'
-        - Key: Tier
-          Value: public
-
-  PublicSubnetB:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
-      CidrBlock: 10.42.16.0/20
-      MapPublicIpOnLaunch: false
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-public-b'
-        - Key: Tier
-          Value: public
-
-  AppSubnetA:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
-      CidrBlock: 10.42.32.0/20
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-app-a'
-        - Key: Tier
-          Value: app
-
-  AppSubnetB:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
-      CidrBlock: 10.42.48.0/20
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-app-b'
-        - Key: Tier
-          Value: app
-
-  RunnerSubnetA:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
-      CidrBlock: 10.42.80.0/20
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-runner-a'
-        - Key: Tier
-          Value: runner
-
-  RunnerSubnetB:
-    Type: AWS::EC2::Subnet
-    Properties:
-      VpcId: !Ref Vpc
-      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
-      CidrBlock: 10.42.96.0/20
-      Tags:
-        - Key: Name
-          Value: !Sub 'forge-${EnvironmentName}-runner-b'
-        - Key: Tier
-          Value: runner
-
-  PublicRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref Vpc
-      Tags:
-        - Key: Application
-          Value: forge
-
-  PublicDefaultRoute:
-    Type: AWS::EC2::Route
-    DependsOn: VpcGatewayAttachment
-    Properties:
-      RouteTableId: !Ref PublicRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      GatewayId: !Ref InternetGateway
-
-  PublicSubnetARoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PublicSubnetA
-      RouteTableId: !Ref PublicRouteTable
-
-  PublicSubnetBRoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref PublicSubnetB
-      RouteTableId: !Ref PublicRouteTable
-
-  NatEip:
-    Type: AWS::EC2::EIP
-    Properties:
-      Domain: vpc
-      Tags:
-        - Key: Application
-          Value: forge
-
-  NatGateway:
-    Type: AWS::EC2::NatGateway
-    Properties:
-      AllocationId: !GetAtt NatEip.AllocationId
-      SubnetId: !Ref PublicSubnetA
-      Tags:
-        - Key: Application
-          Value: forge
-
-  PrivateRouteTable:
-    Type: AWS::EC2::RouteTable
-    Properties:
-      VpcId: !Ref Vpc
-      Tags:
-        - Key: Application
-          Value: forge
-
-  PrivateDefaultRoute:
-    Type: AWS::EC2::Route
-    Properties:
-      RouteTableId: !Ref PrivateRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGateway
-
-  AppSubnetARoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref AppSubnetA
-      RouteTableId: !Ref PrivateRouteTable
-
-  AppSubnetBRoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref AppSubnetB
-      RouteTableId: !Ref PrivateRouteTable
-
-  RunnerSubnetARoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref RunnerSubnetA
-      RouteTableId: !Ref PrivateRouteTable
-
-  RunnerSubnetBRoute:
-    Type: AWS::EC2::SubnetRouteTableAssociation
-    Properties:
-      SubnetId: !Ref RunnerSubnetB
-      RouteTableId: !Ref PrivateRouteTable
-
-  S3Endpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.s3'
-      VpcEndpointType: Gateway
-      RouteTableIds:
-        - !Ref PrivateRouteTable
-
-  InterfaceEndpointSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Shared security group for staging VPC interface endpoints
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref WebSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref WorkerSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref PublisherSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref MigrationSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref RunnerSecurityGroup
-
-  EcrApiEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.api'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
-  EcrDockerEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.dkr'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
-  SecretsManagerEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
-  LogsEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
-  AlbSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Public load balancer for the Forge web application
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          CidrIp: !Ref LoadBalancerIngressCidr
-      SecurityGroupEgress:
-        # Port-scoped egress avoids a circular dependency with WebSecurityGroup.
-        - IpProtocol: tcp
-          FromPort: 3000
-          ToPort: 3000
-          CidrIp: 0.0.0.0/0
-
-  WebSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Forge web tasks
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 3000
-          ToPort: 3000
-          SourceSecurityGroupId: !Ref AlbSecurityGroup
-      SecurityGroupEgress:
-        - IpProtocol: '-1'
-          CidrIp: 0.0.0.0/0
-
-  WorkerSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Forge worker tasks with no inbound access
-      VpcId: !Ref Vpc
-      SecurityGroupEgress:
-        - IpProtocol: '-1'
-          CidrIp: 0.0.0.0/0
-
-  PublisherSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Forge GitHub publisher tasks with no inbound access
-      VpcId: !Ref Vpc
-      SecurityGroupEgress:
-        - IpProtocol: '-1'
-          CidrIp: 0.0.0.0/0
-
-  MigrationSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Forge schema migration tasks with no inbound access
-      VpcId: !Ref Vpc
-      SecurityGroupEgress:
-        - IpProtocol: '-1'
-          CidrIp: 0.0.0.0/0
-
-  RunnerSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Forge Firecracker runner hosts
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: !Ref RunnerApiPort
-          ToPort: !Ref RunnerApiPort
-          SourceSecurityGroupId: !Ref WorkerSecurityGroup
-      SecurityGroupEgress:
-        - IpProtocol: '-1'
-          CidrIp: 0.0.0.0/0
-
-  EcsExecutionRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-ecs-execution'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
-
-  WebTaskRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-web'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
-            Action: sts:AssumeRole
-
-  WorkerTaskRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-worker'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
-            Action: sts:AssumeRole
-
-  PublisherTaskRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-publisher'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
-            Action: sts:AssumeRole
-
-  MigrationTaskRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-migration'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ecs-tasks.amazonaws.com
-            Action: sts:AssumeRole
-
-  RunnerTaskRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-runner'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ec2.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
-
-  RunnerInstanceProfile:
-    Type: AWS::IAM::InstanceProfile
-    Properties:
-      Roles:
-        - !Ref RunnerTaskRole
-
-  WorkerDiscoveryPolicy:
-    Type: AWS::IAM::Policy
-    Properties:
-      PolicyName: !Sub 'forge-${EnvironmentName}-worker-discovery'
-      Roles: [!Ref WorkerTaskRole]
-      PolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Action: ec2:DescribeInstances
-            Resource: '*'
-            Condition:
-              StringEquals:
-                aws:RequestedRegion: !Ref AWS::Region
-          - Effect: Allow
-            Action: ec2:CreateTags
-            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
-            Condition:
-              StringEquals:
-                aws:RequestedRegion: !Ref AWS::Region
-                ec2:ResourceTag/ForgeFleet: !Ref EnvironmentName
-              ForAllValues:StringEquals:
-                aws:TagKeys:
-                  - forge:enrolled-release
-                  - forge:enrolled-boot-id
+      TemplateURL: templates/deployment.yaml
+      Parameters:
+        EnvironmentName: !Ref EnvironmentName
+        RunnerDeployRoleArn: !Ref RunnerDeployRoleArn
+        DatabaseUrlSecretArn: !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
+        GithubRepository: !Ref GithubRepository
+        GithubOidcThumbprint: !Ref GithubOidcThumbprint
+        GithubOidcSubjectPrefix: !Ref GithubOidcSubjectPrefix
+        EcsExecutionRoleArn: !GetAtt Roles.Outputs.EcsExecutionRoleArn
+        WebTaskRoleArn: !GetAtt Roles.Outputs.WebTaskRoleArn
+        WorkerTaskRoleArn: !GetAtt Roles.Outputs.WorkerTaskRoleArn
+        PublisherTaskRoleArn: !GetAtt Roles.Outputs.PublisherTaskRoleArn
+        MigrationTaskRoleArn: !GetAtt Roles.Outputs.MigrationTaskRoleArn
+        HoonifyApiKeySecretArn: !GetAtt Secrets.Outputs.HoonifyApiKeySecretArn
+        OpenCodeApiKeySecretArn: !GetAtt Secrets.Outputs.OpenCodeApiKeySecretArn
 
   ApplicationSecretsReadPolicy:
     Type: AWS::IAM::Policy
@@ -481,538 +87,119 @@ Resources:
       # Only the ECS execution role fetches secrets; task roles receive them as
       # injected environment variables and never call Secrets Manager directly.
       Roles:
-        - !Ref EcsExecutionRole
+        - !GetAtt Roles.Outputs.EcsExecutionRoleName
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
             Action: secretsmanager:GetSecretValue
-            # Runner-only secrets (server key, drain private key) are excluded;
-            # runner instances read them through the runners.yaml instance policy.
-            # Only secrets actually injected into task definitions are listed.
             Resource:
-              - !Ref NextAuthSecret
-              - !Ref DatabaseUrlSecret
-              - !Ref GoogleClientIdSecret
-              - !Ref GoogleClientSecret
-              - !Ref GithubAppIdSecret
-              - !Ref GithubAppPrivateKeySecret
-              - !Ref GithubAppClientIdSecret
-              - !Ref GithubAppClientSecret
-              - !Ref GithubWebhookSecret
-              - !Ref OpenCodeApiKeySecret
-              - !Ref HoonifyApiKeySecret
-              - !Ref RunnerCaSecret
-              - !Ref RunnerClientCertSecret
-              - !Ref RunnerClientKeySecret
-              - !Ref WorkerEd25519KeySecret
-
-  NextAuthSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/nextauth-secret'
-      Description: NextAuth session signing secret
-      GenerateSecretString:
-        PasswordLength: 48
-        ExcludePunctuation: true
-
-  DatabaseUrlSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/database-url'
-      Description: Postgres connection URL for application tasks, populated after the database stack deploys
-
-  RedisUrlSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/redis-url'
-      Description: Redis connection URL including the auth token, populated after the cache deploys
-
-  GoogleClientIdSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/google-client-id'
-
-  GoogleClientSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/google-client-secret'
-
-  GithubAppIdSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/github-app-id'
-
-  GithubAppPrivateKeySecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/github-app-private-key'
-
-  GithubAppClientIdSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/github-app-client-id'
-
-  GithubAppClientSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/github-app-client-secret'
-
-  GithubWebhookSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/github-webhook-secret'
-      GenerateSecretString:
-        PasswordLength: 48
-        ExcludePunctuation: true
-
-  HoonifyApiKeySecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/hoonify-api-key'
-
-  OpenCodeApiKeySecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/opencode-api-key'
-
-  RunnerCaSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/runner-tls-ca'
-      Description: Fleet CA certificate used to verify runner worker API endpoints
-
-  RunnerClientCertSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/runner-tls-cert'
-      Description: Worker client certificate for runner mutual TLS
-
-  RunnerClientKeySecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/runner-tls-key'
-      Description: Worker client private key for runner mutual TLS
-
-  WorkerEd25519KeySecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/worker-ed25519-key'
-      Description: Ed25519 signing key shared by worker tasks and runner enrollment
-
-  WorkerSigningPubSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/worker-signing-pub'
-      Description: Ed25519 public key runners use to verify worker request signatures
-
-  RunnerDrainKeySecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/runner-drain-key'
-      Description: Ed25519 private key operators use to drain a runner boot
-
-  RunnerDrainPubSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/runner-drain-pub'
-      Description: Ed25519 public key runners accept for drain requests
-
-  RunnerServerCertSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/runner-server-cert'
-      Description: Fleet server certificate for runner worker API endpoints
-
-  RunnerServerKeySecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/runner-server-key'
-      Description: Fleet server private key for runner worker API endpoints
-
-  GithubOidcProvider:
-    Type: AWS::IAM::OIDCProvider
-    Properties:
-      Url: https://token.actions.githubusercontent.com
-      ClientIdList:
-        - sts.amazonaws.com
-      ThumbprintList:
-        - !Ref GithubOidcThumbprint
-
-  # Assumed by CloudFormation (never directly by the deploy role) when the
-  # deploy script runs `aws cloudformation deploy --role-arn`. Permissions are
-  # scoped to the forge-<env> compute and monitoring stacks' resources.
-  GithubDeployCloudFormationRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-cfn-deploy'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: cloudformation.amazonaws.com
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: deploy-stacks
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - ec2:Describe*
-                  - ecs:Describe*
-                  - ecs:List*
-                  - elasticache:Describe*
-                  - elasticache:List*
-                  - elasticloadbalancing:Describe*
-                  - elasticloadbalancing:List*
-                  - logs:DescribeLogGroups
-                  - logs:ListTagsForResource
-                  - sns:GetTopicAttributes
-                  - sns:ListSubscriptionsByTopic
-                  - sns:ListTagsForResource
-                  - cloudwatch:DescribeAlarms
-                  - cloudwatch:ListTagsForResource
-                Resource: '*'
-              - Effect: Allow
-                Action:
-                  - ecs:CreateCluster
-                  - ecs:DeleteCluster
-                  - ecs:CreateService
-                  - ecs:DeleteService
-                  - ecs:UpdateService
-                  - ecs:RegisterTaskDefinition
-                  - ecs:TagResource
-                  - ecs:UntagResource
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/forge-${EnvironmentName}'
-                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/forge-${EnvironmentName}/*'
-                  - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/forge-${EnvironmentName}-*'
-              - Effect: Allow
-                Action: ecs:DeregisterTaskDefinition
-                Resource: '*'
-              - Effect: Allow
-                Action:
-                  - elasticloadbalancing:CreateLoadBalancer
-                  - elasticloadbalancing:DeleteLoadBalancer
-                  - elasticloadbalancing:ModifyLoadBalancerAttributes
-                  - elasticloadbalancing:SetIpAddressType
-                  - elasticloadbalancing:SetSecurityGroups
-                  - elasticloadbalancing:CreateTargetGroup
-                  - elasticloadbalancing:DeleteTargetGroup
-                  - elasticloadbalancing:ModifyTargetGroup
-                  - elasticloadbalancing:ModifyTargetGroupAttributes
-                  - elasticloadbalancing:CreateListener
-                  - elasticloadbalancing:DeleteListener
-                  - elasticloadbalancing:ModifyListener
-                  - elasticloadbalancing:ModifyListenerAttributes
-                  - elasticloadbalancing:AddTags
-                  - elasticloadbalancing:RemoveTags
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:loadbalancer/app/forge-${EnvironmentName}/*'
-                  - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:targetgroup/forge-${EnvironmentName}-*/*'
-                  - !Sub 'arn:${AWS::Partition}:elasticloadbalancing:${AWS::Region}:${AWS::AccountId}:listener/app/forge-${EnvironmentName}/*'
-              - Effect: Allow
-                Action:
-                  - ec2:AuthorizeSecurityGroupIngress
-                  - ec2:AuthorizeSecurityGroupEgress
-                  - ec2:RevokeSecurityGroupIngress
-                  - ec2:RevokeSecurityGroupEgress
-                  - ec2:DeleteSecurityGroup
-                  - ec2:DeleteTags
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    aws:ResourceTag/Application: forge
-              - Effect: Allow
-                Action: ec2:CreateSecurityGroup
-                Resource: '*'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/Application: forge
-              - Effect: Allow
-                Action: ec2:CreateTags
-                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/Application: forge
-              - Effect: Allow
-                Action:
-                  - elasticache:CreateCacheParameterGroup
-                  - elasticache:DeleteCacheParameterGroup
-                  - elasticache:ModifyCacheParameterGroup
-                  - elasticache:CreateCacheSubnetGroup
-                  - elasticache:DeleteCacheSubnetGroup
-                  - elasticache:ModifyCacheSubnetGroup
-                  - elasticache:CreateReplicationGroup
-                  - elasticache:DeleteReplicationGroup
-                  - elasticache:ModifyReplicationGroup
-                  - elasticache:AddTagsToResource
-                  - elasticache:RemoveTagsFromResource
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:replicationgroup:forge-${EnvironmentName}'
-                  - !Sub 'arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:parametergroup:forge-${EnvironmentName}-*'
-                  - !Sub 'arn:${AWS::Partition}:elasticache:${AWS::Region}:${AWS::AccountId}:subnetgroup:forge-${EnvironmentName}-*'
-              - Effect: Allow
-                Action:
-                  - logs:CreateLogGroup
-                  - logs:DeleteLogGroup
-                  - logs:PutRetentionPolicy
-                  - logs:TagResource
-                  - logs:UntagResource
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/forge/${EnvironmentName}/*'
-                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/forge/${EnvironmentName}/*:*'
-              - Effect: Allow
-                Action:
-                  - sns:CreateTopic
-                  - sns:DeleteTopic
-                  - sns:SetTopicAttributes
-                  - sns:Subscribe
-                  - sns:Unsubscribe
-                  - sns:GetTopicAttributes
-                  - sns:TagResource
-                  - sns:UntagResource
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:forge-${EnvironmentName}-alarms'
-                  - !Sub 'arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:forge-${EnvironmentName}-alarms:*'
-              - Effect: Allow
-                Action:
-                  - cloudwatch:PutMetricAlarm
-                  - cloudwatch:DeleteAlarms
-                  - cloudwatch:TagResource
-                  - cloudwatch:UntagResource
-                Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:forge-${EnvironmentName}-*'
-              - Effect: Allow
-                Action: iam:PassRole
-                Resource:
-                  - !GetAtt EcsExecutionRole.Arn
-                  - !GetAtt WebTaskRole.Arn
-                  - !GetAtt WorkerTaskRole.Arn
-                  - !GetAtt PublisherTaskRole.Arn
-                  - !GetAtt MigrationTaskRole.Arn
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: ecs-tasks.amazonaws.com
-
-  GithubDeployRole:
-    Type: AWS::IAM::Role
-    Properties:
-      RoleName: !Sub 'forge-${EnvironmentName}-github-deploy'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Federated: !GetAtt GithubOidcProvider.Arn
-            Action: sts:AssumeRoleWithWebIdentity
-            Condition:
-              StringEquals:
-                token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !If
-                  - HasGithubOidcSubjectPrefix
-                  - !Sub '${GithubOidcSubjectPrefix}:environment:${EnvironmentName}'
-                  - !Sub 'repo:${GithubRepository}:environment:${EnvironmentName}'
-      Policies:
-        - PolicyName: deploy
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - ecr:GetAuthorizationToken
-                Resource: '*'
-              - Effect: Allow
-                Action:
-                  - ecr:BatchCheckLayerAvailability
-                  - ecr:BatchGetImage
-                  - ecr:CompleteLayerUpload
-                  - ecr:DescribeImages
-                  - ecr:DescribeRepositories
-                  - ecr:GetDownloadUrlForLayer
-                  - ecr:InitiateLayerUpload
-                  - ecr:PutImage
-                  - ecr:UploadLayerPart
-                Resource: !Sub 'arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/forge-application'
-              - Effect: Allow
-                Action:
-                  - ecs:DescribeServices
-                  - ecs:DescribeTaskDefinition
-                  - ecs:RegisterTaskDefinition
-                  - ecs:UpdateService
-                  - ecs:RunTask
-                  - ecs:DescribeTasks
-                  - ecs:ListTasks
-                Resource: '*'
-              - Effect: Allow
-                Action:
-                  - cloudformation:CreateChangeSet
-                  - cloudformation:DeleteChangeSet
-                  - cloudformation:DescribeChangeSet
-                  - cloudformation:DescribeStacks
-                  - cloudformation:ExecuteChangeSet
-                  - cloudformation:GetTemplate
-                  - cloudformation:GetTemplateSummary
-                Resource:
-                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-*/*'
-                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:changeSet/*'
-              - Effect: Allow
-                Action:
-                  - iam:PassRole
-                Resource:
-                  - !GetAtt EcsExecutionRole.Arn
-                  - !GetAtt WebTaskRole.Arn
-                  - !GetAtt WorkerTaskRole.Arn
-                  - !GetAtt PublisherTaskRole.Arn
-                  - !GetAtt MigrationTaskRole.Arn
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: ecs-tasks.amazonaws.com
-              - Effect: Allow
-                Action: iam:PassRole
-                Resource: !GetAtt GithubDeployCloudFormationRole.Arn
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: cloudformation.amazonaws.com
-              # Read-only lookups deploy-staging.sh performs before deploying.
-              - Effect: Allow
-                Action:
-                  - elasticloadbalancing:DescribeLoadBalancers
-                  - rds:DescribeDBInstances
-                  - elasticache:DescribeReplicationGroups
-                Resource: '*'
-              # DescribeSecret never returns the value; the deploy script uses
-              # it to skip provider secrets that have not been populated yet.
-              - Effect: Allow
-                Action: secretsmanager:DescribeSecret
-                Resource:
-                  - !Ref HoonifyApiKeySecret
-                  - !Ref OpenCodeApiKeySecret
-
-  FlowLogGroup:
-    Type: AWS::Logs::LogGroup
-    Properties:
-      LogGroupName: !Sub '/forge/${EnvironmentName}/vpc-flow'
-      RetentionInDays: 30
-
-  FlowLogRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: vpc-flow-logs.amazonaws.com
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: flow-logs
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource: !GetAtt FlowLogGroup.Arn
-
-  FlowLog:
-    Type: AWS::EC2::FlowLog
-    Properties:
-      ResourceType: VPC
-      ResourceId: !Ref Vpc
-      TrafficType: ALL
-      LogDestinationType: cloud-watch-logs
-      LogGroupName: !Ref FlowLogGroup
-      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+              - !GetAtt Secrets.Outputs.NextAuthSecretArn
+              - !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
+              - !GetAtt Secrets.Outputs.GoogleClientIdSecretArn
+              - !GetAtt Secrets.Outputs.GoogleClientSecretArn
+              - !GetAtt Secrets.Outputs.GithubAppIdSecretArn
+              - !GetAtt Secrets.Outputs.GithubAppPrivateKeySecretArn
+              - !GetAtt Secrets.Outputs.GithubAppClientIdSecretArn
+              - !GetAtt Secrets.Outputs.GithubAppClientSecretArn
+              - !GetAtt Secrets.Outputs.GithubWebhookSecretArn
+              - !GetAtt Secrets.Outputs.OpenCodeApiKeySecretArn
+              - !GetAtt Secrets.Outputs.HoonifyApiKeySecretArn
+              - !GetAtt Secrets.Outputs.RunnerCaSecretArn
+              - !GetAtt Secrets.Outputs.RunnerClientCertSecretArn
+              - !GetAtt Secrets.Outputs.RunnerClientKeySecretArn
+              - !GetAtt Secrets.Outputs.WorkerEd25519KeySecretArn
 
 Outputs:
+  RunnerApiPort:
+    Value: !Ref RunnerApiPort
   VpcId:
-    Value: !Ref Vpc
+    Value: !GetAtt Network.Outputs.VpcId
   PublicSubnets:
-    Value: !Join [',', [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+    Value: !GetAtt Network.Outputs.PublicSubnets
   AppSubnets:
-    Value: !Join [',', [!Ref AppSubnetA, !Ref AppSubnetB]]
+    Value: !GetAtt Network.Outputs.AppSubnets
   RunnerSubnets:
-    Value: !Join [',', [!Ref RunnerSubnetA, !Ref RunnerSubnetB]]
+    Value: !GetAtt Network.Outputs.RunnerSubnets
   AlbSecurityGroupId:
-    Value: !Ref AlbSecurityGroup
+    Value: !GetAtt Network.Outputs.AlbSecurityGroupId
   WebSecurityGroupId:
-    Value: !Ref WebSecurityGroup
+    Value: !GetAtt Network.Outputs.WebSecurityGroupId
   WorkerSecurityGroupId:
-    Value: !Ref WorkerSecurityGroup
+    Value: !GetAtt Network.Outputs.WorkerSecurityGroupId
   PublisherSecurityGroupId:
-    Value: !Ref PublisherSecurityGroup
+    Value: !GetAtt Network.Outputs.PublisherSecurityGroupId
   MigrationSecurityGroupId:
-    Value: !Ref MigrationSecurityGroup
+    Value: !GetAtt Network.Outputs.MigrationSecurityGroupId
   RunnerSecurityGroupId:
-    Value: !Ref RunnerSecurityGroup
+    Value: !GetAtt Network.Outputs.RunnerSecurityGroupId
   S3EndpointId:
-    Value: !Ref S3Endpoint
+    Value: !GetAtt Network.Outputs.S3EndpointId
   EcsExecutionRoleArn:
-    Value: !GetAtt EcsExecutionRole.Arn
+    Value: !GetAtt Roles.Outputs.EcsExecutionRoleArn
   WebTaskRoleArn:
-    Value: !GetAtt WebTaskRole.Arn
+    Value: !GetAtt Roles.Outputs.WebTaskRoleArn
   WorkerTaskRoleArn:
-    Value: !GetAtt WorkerTaskRole.Arn
+    Value: !GetAtt Roles.Outputs.WorkerTaskRoleArn
   WorkerTaskRoleName:
-    Value: !Ref WorkerTaskRole
+    Value: !GetAtt Roles.Outputs.WorkerTaskRoleName
   PublisherTaskRoleArn:
-    Value: !GetAtt PublisherTaskRole.Arn
+    Value: !GetAtt Roles.Outputs.PublisherTaskRoleArn
   PublisherTaskRoleName:
-    Value: !Ref PublisherTaskRole
+    Value: !GetAtt Roles.Outputs.PublisherTaskRoleName
   MigrationTaskRoleArn:
-    Value: !GetAtt MigrationTaskRole.Arn
+    Value: !GetAtt Roles.Outputs.MigrationTaskRoleArn
   RunnerTaskRoleArn:
-    Value: !GetAtt RunnerTaskRole.Arn
+    Value: !GetAtt Roles.Outputs.RunnerTaskRoleArn
   RunnerTaskRoleName:
-    Value: !Ref RunnerTaskRole
+    Value: !GetAtt Roles.Outputs.RunnerTaskRoleName
   RunnerInstanceProfileName:
-    Value: !Ref RunnerInstanceProfile
-  GithubDeployRoleArn:
-    Value: !GetAtt GithubDeployRole.Arn
-  CloudFormationDeployRoleArn:
-    Value: !GetAtt GithubDeployCloudFormationRole.Arn
+    Value: !GetAtt Roles.Outputs.RunnerInstanceProfileName
   NextAuthSecretArn:
-    Value: !Ref NextAuthSecret
+    Value: !GetAtt Secrets.Outputs.NextAuthSecretArn
   DatabaseUrlSecretArn:
-    Value: !Ref DatabaseUrlSecret
-  RedisUrlSecretArn:
-    Value: !Ref RedisUrlSecret
+    Value: !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
   GoogleClientIdSecretArn:
-    Value: !Ref GoogleClientIdSecret
+    Value: !GetAtt Secrets.Outputs.GoogleClientIdSecretArn
   GoogleClientSecretArn:
-    Value: !Ref GoogleClientSecret
+    Value: !GetAtt Secrets.Outputs.GoogleClientSecretArn
   GithubAppIdSecretArn:
-    Value: !Ref GithubAppIdSecret
+    Value: !GetAtt Secrets.Outputs.GithubAppIdSecretArn
   GithubAppPrivateKeySecretArn:
-    Value: !Ref GithubAppPrivateKeySecret
+    Value: !GetAtt Secrets.Outputs.GithubAppPrivateKeySecretArn
   GithubAppClientIdSecretArn:
-    Value: !Ref GithubAppClientIdSecret
+    Value: !GetAtt Secrets.Outputs.GithubAppClientIdSecretArn
   GithubAppClientSecretArn:
-    Value: !Ref GithubAppClientSecret
+    Value: !GetAtt Secrets.Outputs.GithubAppClientSecretArn
   GithubWebhookSecretArn:
-    Value: !Ref GithubWebhookSecret
+    Value: !GetAtt Secrets.Outputs.GithubWebhookSecretArn
   HoonifyApiKeySecretArn:
-    Value: !Ref HoonifyApiKeySecret
+    Value: !GetAtt Secrets.Outputs.HoonifyApiKeySecretArn
   OpenCodeApiKeySecretArn:
-    Value: !Ref OpenCodeApiKeySecret
+    Value: !GetAtt Secrets.Outputs.OpenCodeApiKeySecretArn
   RunnerCaSecretArn:
-    Value: !Ref RunnerCaSecret
+    Value: !GetAtt Secrets.Outputs.RunnerCaSecretArn
   RunnerClientCertSecretArn:
-    Value: !Ref RunnerClientCertSecret
+    Value: !GetAtt Secrets.Outputs.RunnerClientCertSecretArn
   RunnerClientKeySecretArn:
-    Value: !Ref RunnerClientKeySecret
+    Value: !GetAtt Secrets.Outputs.RunnerClientKeySecretArn
   WorkerEd25519KeySecretArn:
-    Value: !Ref WorkerEd25519KeySecret
+    Value: !GetAtt Secrets.Outputs.WorkerEd25519KeySecretArn
   WorkerSigningPubSecretArn:
-    Value: !Ref WorkerSigningPubSecret
+    Value: !GetAtt Secrets.Outputs.WorkerSigningPubSecretArn
   RunnerDrainKeySecretArn:
-    Value: !Ref RunnerDrainKeySecret
+    Value: !GetAtt Secrets.Outputs.RunnerDrainKeySecretArn
   RunnerDrainPubSecretArn:
-    Value: !Ref RunnerDrainPubSecret
+    Value: !GetAtt Secrets.Outputs.RunnerDrainPubSecretArn
   RunnerServerCertSecretArn:
-    Value: !Ref RunnerServerCertSecret
+    Value: !GetAtt Secrets.Outputs.RunnerServerCertSecretArn
   RunnerServerKeySecretArn:
-    Value: !Ref RunnerServerKeySecret
+    Value: !GetAtt Secrets.Outputs.RunnerServerKeySecretArn
+  GithubDeployRoleArn:
+    Value: !GetAtt Deployment.Outputs.GithubDeployRoleArn
+  CloudFormationDeployRoleArn:
+    Value: !GetAtt Deployment.Outputs.CloudFormationDeployRoleArn
+  GithubRunnerRoleArn:
+    Value: !GetAtt Deployment.Outputs.GithubRunnerRoleArn
+  RunnerDeployRoleArn:
+    Value: !Ref RunnerDeployRoleArn

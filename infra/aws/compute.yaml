@@ -4,7 +4,7 @@ Parameters:
   EnvironmentName:
     Type: String
     Default: staging
-    AllowedPattern: '^[a-z0-9-]{1,32}$'
+    AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
   VpcId:
     Type: AWS::EC2::VPC::Id
   PublicSubnets:
@@ -37,17 +37,12 @@ Parameters:
     Type: String
   CheckpointKmsKeyArn:
     Type: String
-  RunnerFleetTagKey:
-    Type: String
-    Default: ForgeFleet
-  RunnerFleetTagValue:
-    Type: String
-    Default: staging
   RunnerApiPort:
     Type: Number
     Default: 9443
   ApprovedRunnerReleases:
     Type: CommaDelimitedList
+    AllowedPattern: '^[0-9a-f]{64}$'
     Description: Approved guest release SHA-256 digests the worker fleet accepts
   NextAuthSecretArn:
     Type: String
@@ -95,10 +90,17 @@ Parameters:
     Type: String
   MigrationTaskRoleArn:
     Type: String
+  GithubAppSlug:
+    Type: String
+    Default: forge-ai-swe
   PublicationTarget:
     Type: String
-    Default: ''
+    MinLength: 1
     Description: Approved publication target in githubRepoId:fullName:base form, required before enabling the publisher
+  StartServices:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
   WebDesiredCount:
     Type: Number
     Default: 1
@@ -115,6 +117,7 @@ Parameters:
     MinValue: 0
     MaxValue: 2
 Conditions:
+  ServicesEnabled: !Equals [!Ref StartServices, 'true']
   HasHoonify: !Not [!Equals [!Ref HoonifyApiKeySecretArn, '']]
   HasOpenCode: !Not [!Equals [!Ref OpenCodeApiKeySecretArn, '']]
 
@@ -276,7 +279,7 @@ Resources:
             - Name: REDIS_URL
               Value: !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
             - Name: GITHUB_APP_SLUG
-              Value: forge-ai-swe
+              Value: !Ref GithubAppSlug
             - Name: FORGE_PUBLICATION_TARGET
               Value: !Ref PublicationTarget
           Secrets:
@@ -345,9 +348,9 @@ Resources:
             - Name: FORGE_FLEET_PORT
               Value: !Ref RunnerApiPort
             - Name: FORGE_FLEET_TAG_KEY
-              Value: !Ref RunnerFleetTagKey
+              Value: tag:ForgeFleet
             - Name: FORGE_FLEET_TAG_VALUE
-              Value: !Ref RunnerFleetTagValue
+              Value: !Ref EnvironmentName
             - Name: FORGE_CHECKPOINT_BUCKET
               Value: !Ref CheckpointBucketName
             - Name: FORGE_CHECKPOINT_KMS_ARN
@@ -482,7 +485,7 @@ Resources:
       ServiceName: web
       Cluster: !Ref Cluster
       TaskDefinition: !Ref WebTaskDefinition
-      DesiredCount: !Ref WebDesiredCount
+      DesiredCount: !If [ServicesEnabled, !Ref WebDesiredCount, 0]
       LaunchType: FARGATE
       PlatformVersion: LATEST
       NetworkConfiguration:
@@ -505,7 +508,7 @@ Resources:
       ServiceName: worker
       Cluster: !Ref Cluster
       TaskDefinition: !Ref WorkerTaskDefinition
-      DesiredCount: !Ref WorkerDesiredCount
+      DesiredCount: !If [ServicesEnabled, !Ref WorkerDesiredCount, 0]
       LaunchType: FARGATE
       PlatformVersion: LATEST
       NetworkConfiguration:
@@ -524,7 +527,7 @@ Resources:
       ServiceName: publisher
       Cluster: !Ref Cluster
       TaskDefinition: !Ref PublisherTaskDefinition
-      DesiredCount: !Ref PublisherDesiredCount
+      DesiredCount: !If [ServicesEnabled, !Ref PublisherDesiredCount, 0]
       LaunchType: FARGATE
       PlatformVersion: LATEST
       NetworkConfiguration:
@@ -538,6 +541,12 @@ Resources:
       EnableExecuteCommand: false
 
 Outputs:
+  LoadBalancerArnSuffix:
+    Value: !GetAtt Alb.LoadBalancerFullName
+  TargetGroupArnSuffix:
+    Value: !GetAtt WebTargetGroup.TargetGroupFullName
+  RedisReplicationGroupId:
+    Value: !Ref Redis
   ClusterName:
     Value: !Ref Cluster
   LoadBalancerDnsName:

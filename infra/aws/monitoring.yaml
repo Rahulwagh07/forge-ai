@@ -1,11 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Forge staging monitoring - alarms and dashboard for compute, runners and data stores
+Transform: AWS::LanguageExtensions
+Description: Forge staging monitoring - alarms and notifications for compute, runners and data stores
 
 Parameters:
   EnvironmentName:
     Type: String
     Default: staging
-    AllowedPattern: '^[a-z0-9-]+$'
+    AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
   AlarmEmail:
     Type: String
     Default: ''
@@ -13,27 +14,20 @@ Parameters:
   LoadBalancerArnSuffix:
     Type: String
     Description: ALB ARN suffix output by compute.yaml
+  TargetGroupArnSuffix:
+    Type: String
   ClusterName:
     Type: String
-  WebServiceName:
-    Type: String
-  WorkerServiceName:
-    Type: String
-  PublisherServiceName:
-    Type: String
+  ServiceNames:
+    Type: CommaDelimitedList
+    AllowedPattern: '^[A-Za-z0-9]+$'
   AsgName:
     Type: String
-  DbInstanceIdentifier:
-    Type: String
-    Default: none
-    Description: RDS instance identifier, or 'none' when using an external database such as Neon
-  RedisReplicationGroupId:
+  RedisClusterId:
     Type: String
 
 Conditions:
   HasEmail: !Not [!Equals [!Ref AlarmEmail, '']]
-  HasRds: !Not [!Equals [!Ref DbInstanceIdentifier, 'none']]
-
 Resources:
   AlarmTopic:
     Type: AWS::SNS::Topic
@@ -73,6 +67,8 @@ Resources:
       Dimensions:
         - Name: LoadBalancer
           Value: !Ref LoadBalancerArnSuffix
+        - Name: TargetGroup
+          Value: !Ref TargetGroupArnSuffix
       Statistic: Maximum
       Period: 60
       EvaluationPeriods: 2
@@ -121,189 +117,88 @@ Resources:
       AlarmActions:
         - !Ref AlarmTopic
 
-  EcsWebRunning:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-ecs-web-running'
-      AlarmDescription: Web ECS service running fewer tasks than desired
-      Metrics:
-        - Id: running
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: RunningTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WebServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: desired
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: DesiredTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WebServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: shortfall
-          Expression: 'desired - running'
-          Label: MissingTasks
-          ReturnData: true
-      EvaluationPeriods: 2
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmTopic
-
-  EcsWorkerRunning:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-ecs-worker-running'
-      AlarmDescription: Worker ECS service running fewer tasks than desired
-      Metrics:
-        - Id: running
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: RunningTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WorkerServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: desired
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: DesiredTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref WorkerServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: shortfall
-          Expression: 'desired - running'
-          Label: MissingTasks
-          ReturnData: true
-      EvaluationPeriods: 2
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmTopic
-
-  EcsPublisherRunning:
-    Type: AWS::CloudWatch::Alarm
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-ecs-publisher-running'
-      AlarmDescription: Publisher ECS service running fewer tasks than desired
-      Metrics:
-        - Id: running
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: RunningTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref PublisherServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: desired
-          MetricStat:
-            Metric:
-              Namespace: ECS/ContainerInsights
-              MetricName: DesiredTaskCount
-              Dimensions:
-                - Name: ClusterName
-                  Value: !Ref ClusterName
-                - Name: ServiceName
-                  Value: !Ref PublisherServiceName
-            Stat: Average
-            Period: 300
-          ReturnData: false
-        - Id: shortfall
-          Expression: 'desired - running'
-          Label: MissingTasks
-          ReturnData: true
-      EvaluationPeriods: 2
-      Threshold: 0
-      ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmTopic
+  Fn::ForEach::ServiceAlarms:
+    - Service
+    - !Ref ServiceNames
+    - Ecs${Service}Running:
+        Type: AWS::CloudWatch::Alarm
+        Properties:
+          AlarmName: !Sub 'forge-${EnvironmentName}-ecs-${Service}-running'
+          AlarmDescription: ${Service} ECS service running fewer tasks than desired
+          Metrics:
+            - Id: running
+              MetricStat:
+                Metric:
+                  Namespace: ECS/ContainerInsights
+                  MetricName: RunningTaskCount
+                  Dimensions:
+                    - Name: ClusterName
+                      Value: !Ref ClusterName
+                    - Name: ServiceName
+                      Value: '${Service}'
+                Stat: Average
+                Period: 300
+              ReturnData: false
+            - Id: desired
+              MetricStat:
+                Metric:
+                  Namespace: ECS/ContainerInsights
+                  MetricName: DesiredTaskCount
+                  Dimensions:
+                    - Name: ClusterName
+                      Value: !Ref ClusterName
+                    - Name: ServiceName
+                      Value: '${Service}'
+                Stat: Average
+                Period: 300
+              ReturnData: false
+            - Id: shortfall
+              Expression: 'desired - running'
+              Label: MissingTasks
+              ReturnData: true
+          EvaluationPeriods: 2
+          Threshold: 0
+          ComparisonOperator: GreaterThanThreshold
+          TreatMissingData: notBreaching
+          AlarmActions:
+            - !Ref AlarmTopic
 
   AsgInsufficientCapacity:
     Type: AWS::CloudWatch::Alarm
     Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-asg-no-healthy-instances'
-      AlarmDescription: Runner ASG has fewer healthy instances than desired
-      Namespace: AWS/AutoScaling
-      MetricName: GroupInServiceInstances
-      Dimensions:
-        - Name: AutoScalingGroupName
-          Value: !Ref AsgName
-      Statistic: Minimum
-      Period: 300
+      AlarmName: !Sub 'forge-${EnvironmentName}-runner-capacity'
+      AlarmDescription: Runner fleet below desired capacity
+      Metrics:
+        - Id: running
+          MetricStat:
+            Metric:
+              Namespace: AWS/AutoScaling
+              MetricName: GroupInServiceInstances
+              Dimensions:
+                - Name: AutoScalingGroupName
+                  Value: !Ref AsgName
+            Stat: Average
+            Period: 300
+          ReturnData: false
+        - Id: desired
+          MetricStat:
+            Metric:
+              Namespace: AWS/AutoScaling
+              MetricName: GroupDesiredCapacity
+              Dimensions:
+                - Name: AutoScalingGroupName
+                  Value: !Ref AsgName
+            Stat: Average
+            Period: 300
+          ReturnData: false
+        - Id: shortfall
+          Expression: 'desired - running'
+          Label: MissingRunners
+          ReturnData: true
       EvaluationPeriods: 2
-      Threshold: 1
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: breaching
-      AlarmActions:
-        - !Ref AlarmTopic
-
-  RdsCpuAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: HasRds
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-rds-cpu'
-      Namespace: AWS/RDS
-      MetricName: CPUUtilization
-      Dimensions:
-        - Name: DBInstanceIdentifier
-          Value: !Ref DbInstanceIdentifier
-      Statistic: Average
-      Period: 300
-      EvaluationPeriods: 3
-      Threshold: 80
+      Threshold: 0
       ComparisonOperator: GreaterThanThreshold
-      TreatMissingData: notBreaching
-      AlarmActions:
-        - !Ref AlarmTopic
-
-  RdsFreeStorageAlarm:
-    Type: AWS::CloudWatch::Alarm
-    Condition: HasRds
-    Properties:
-      AlarmName: !Sub 'forge-${EnvironmentName}-rds-free-storage'
-      Namespace: AWS/RDS
-      MetricName: FreeStorageSpace
-      Dimensions:
-        - Name: DBInstanceIdentifier
-          Value: !Ref DbInstanceIdentifier
-      Statistic: Minimum
-      Period: 300
-      EvaluationPeriods: 1
-      Threshold: 5368709120
-      ComparisonOperator: LessThanThreshold
-      TreatMissingData: notBreaching
+      TreatMissingData: breaching
       AlarmActions:
         - !Ref AlarmTopic
 
@@ -314,8 +209,8 @@ Resources:
       Namespace: AWS/ElastiCache
       MetricName: DatabaseMemoryUsagePercentage
       Dimensions:
-        - Name: ReplicationGroupId
-          Value: !Ref RedisReplicationGroupId
+        - Name: CacheClusterId
+          Value: !Ref RedisClusterId
       Statistic: Maximum
       Period: 300
       EvaluationPeriods: 2

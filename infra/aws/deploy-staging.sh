@@ -1,285 +1,249 @@
 #!/usr/bin/env bash
-# Deploys the Forge staging compute and monitoring stacks.
-#
-# Prerequisites (one-time, manual):
-#   1. Deploy foundation.yaml and artifacts.yaml (see README.md).
-#   2. Populate the application secrets listed in foundation outputs.
-#   3. Issue an ACM certificate for FORGE_DOMAIN_NAME and set FORGE_CERTIFICATE_ARN.
-#   4. Build and push the web/worker images; pass their digest URIs as
-#      FORGE_WEB_IMAGE_URI / FORGE_WORKER_IMAGE_URI.
-#
-# Usage: FORGE_WEB_IMAGE_URI=... FORGE_WORKER_IMAGE_URI=... \
-#          FORGE_CERTIFICATE_ARN=... FORGE_DOMAIN_NAME=... \
-#          FORGE_APPROVED_RELEASES=<sha256,...> \
-#        ./deploy-staging.sh [compute|monitoring|all]
 set -euo pipefail
 
-AWS_REGION="${AWS_REGION:-ap-southeast-2}"
-ENV_NAME="${FORGE_ENV:-staging}"
-TARGET="${1:-all}"
+DIR=$(cd "$(dirname "$0")" && pwd)
+source "$DIR/lib/aws.sh"
 
-FOUNDATION="forge-${ENV_NAME}-foundation"
-ARTIFACTS="forge-${ENV_NAME}-artifacts"
-COMPUTE="forge-${ENV_NAME}-compute"
-MONITORING="forge-${ENV_NAME}-monitoring"
+main() {
+  local target=${1:-all}
+  env_name=${FORGE_ENV:-staging}
+  [[ $env_name =~ ^[a-z][a-z0-9-]{0,20}$ ]] || die "Invalid FORGE_ENV"
+  cluster="forge-$env_name"
 
-out() {
-  aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$1" \
-    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text
+  case "$target" in
+    foundation)
+      shift
+      deploy_foundation "$@"
+      ;;
+    artifacts)
+      deploy_artifacts
+      ;;
+    compute|validate|all)
+      validate_inputs
+      load_stacks
+      prepare_compute
+      prepare_migration
+
+      if [[ $target == validate ]]; then
+        echo "Validated inputs for $cluster-compute"
+        return
+      fi
+
+      deploy_compute
+      if [[ $target == all ]]; then
+        compute=$(stack "$cluster-compute")
+        deploy_monitoring
+      fi
+      ;;
+    monitoring)
+      load_stacks
+      deploy_monitoring
+      ;;
+    *)
+      die "Usage: $0 [foundation|artifacts|compute|monitoring|all|validate]"
+      ;;
+  esac
 }
 
-need() {
-  local name=$1 value=$2
-  if [ -z "$value" ] || [ "$value" = "None" ]; then
-    echo "Missing required value: $name" >&2
-    exit 1
+load_stacks() {
+  foundation=$(stack "$cluster-foundation")
+  role=$(output "$foundation" CloudFormationDeployRoleArn)
+  compute=$(stack "$cluster-compute" optional)
+}
+
+deploy_foundation() {
+  : "${FORGE_RUNNER_DEPLOY_ROLE_ARN:?Set the runner CloudFormation service role ARN}"
+  : "${FORGE_TEMPLATE_BUCKET:?Set the regional S3 bucket for nested templates}"
+  : "${FORGE_AVAILABILITY_ZONES:?Set two comma-separated availability zones}"
+  : "${FORGE_GITHUB_REPOSITORY:?Set the GitHub owner/repository}"
+  [[ $FORGE_AVAILABILITY_ZONES =~ ^([^,]+),([^,]+)$ && ${BASH_REMATCH[1]} != "${BASH_REMATCH[2]}" ]] ||
+    die "Expected two distinct availability zones"
+
+  packaged=$(mktemp)
+  trap 'rm -f "$packaged"' EXIT
+  aws cloudformation package --template-file "$DIR/foundation.yaml" \
+    --s3-bucket "$FORGE_TEMPLATE_BUCKET" --s3-prefix "forge/$env_name/foundation" \
+    --output-template-file "$packaged"
+  aws cloudformation deploy --template-file "$packaged" --stack-name "$cluster-foundation" \
+    --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset --parameter-overrides \
+    "RunnerDeployRoleArn=$FORGE_RUNNER_DEPLOY_ROLE_ARN" \
+    "EnvironmentName=$env_name" "AvailabilityZones=$FORGE_AVAILABILITY_ZONES" \
+    "GithubRepository=$FORGE_GITHUB_REPOSITORY" "GithubOidcSubjectPrefix=${FORGE_GITHUB_OIDC_SUBJECT_PREFIX:-}" \
+    "$@"
+}
+
+deploy_artifacts() {
+  local params=()
+  foundation=$(stack "$cluster-foundation")
+  append_outputs params "$foundation" \
+    CheckpointEndpointId=S3EndpointId \
+    WorkerRoleName=WorkerTaskRoleName \
+    PublisherRoleName=PublisherTaskRoleName
+
+  stack_deploy "$cluster-artifacts" artifacts "" "${params[@]}" --capabilities CAPABILITY_IAM
+}
+
+validate_inputs() {
+  local release_list='^[a-f0-9]{64}(,[a-f0-9]{64})*$'
+  local publication_target='^[0-9]+:[^/:[:space:]]+/[^/:[:space:]]+:[^:[:space:]]+$'
+  local image='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+@sha256:[0-9a-f]{64}$'
+
+  [[ ${FORGE_WEB_IMAGE_URI:-} =~ $image ]] || die "Invalid FORGE_WEB_IMAGE_URI"
+  [[ ${FORGE_WORKER_IMAGE_URI:-} =~ $image ]] || die "Invalid FORGE_WORKER_IMAGE_URI"
+  [[ ${FORGE_CERTIFICATE_ARN:-} == arn:aws:acm:"$AWS_REGION":*:certificate/* ]] || die "Invalid FORGE_CERTIFICATE_ARN"
+  [[ ${FORGE_DOMAIN_NAME:-} =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]+$ ]] || die "Invalid FORGE_DOMAIN_NAME"
+  [[ ${FORGE_APPROVED_RELEASES:-} =~ $release_list ]] || die "Invalid FORGE_APPROVED_RELEASES"
+  [[ ${FORGE_PUBLICATION_TARGET:-} =~ $publication_target ]] || die "Invalid FORGE_PUBLICATION_TARGET"
+
+  models=${FORGE_MODELS:-opencode:mimo-v2.6-flash}
+  models=$(jq -ersR 'split(",") | map(gsub("^\\s+|\\s+$";"")) |
+    if all(.[]; test("^(hoonify|opencode):[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$"))
+    then join(",") else error("Invalid FORGE_MODELS") end' <<<"$models")
+}
+
+provider_secret() {
+  local provider=$1 key=$2 arn stages populated
+  arn=$(output "$foundation" "$key") || return 1
+  stages=$(aws secretsmanager describe-secret --secret-id "$arn" \
+    --query VersionIdsToStages --output json) || die "Failed to inspect secret $arn"
+  populated=$(jq -r '(. // {}) | any(.[]; index("AWSCURRENT") != null)' <<<"$stages")
+  # Saved sessions may still use providers removed from the picker.
+  if [[ $populated == true ]]; then
+    echo "$arn"
+  elif [[ $populated != false ]]; then
+    die "Invalid secret metadata for $arn"
+  elif [[ ,$models == *,"$provider":* ]]; then
+    die "Missing required value: $key"
   fi
+}
+
+desired_count() {
+  local count
+  count=${2:-$(jq -r --arg key "$1" '.params[$key] // "1"' <<<"$compute")}
+  [[ $count =~ ^[0-9]$ && $count -le $3 ]] || die "Invalid $1"
+  echo "$count"
+}
+
+prepare_compute() {
+  local artifacts hoonify opencode web_count worker_count publisher_count
+  artifacts=$(stack "$cluster-artifacts")
+  hoonify=$(provider_secret hoonify HoonifyApiKeySecretArn)
+  opencode=$(provider_secret opencode OpenCodeApiKeySecretArn)
+  web_count=$(desired_count WebDesiredCount "${FORGE_WEB_COUNT:-}" 4)
+  worker_count=$(desired_count WorkerDesiredCount "${FORGE_WORKER_COUNT:-}" 4)
+  publisher_count=$(desired_count PublisherDesiredCount "${FORGE_PUBLISHER_COUNT:-}" 2)
+
+  compute_params=(
+    "EnvironmentName=$env_name"
+    "DomainName=$FORGE_DOMAIN_NAME"
+    "CertificateArn=$FORGE_CERTIFICATE_ARN"
+    "GithubAppSlug=${FORGE_GITHUB_APP_SLUG:-forge-ai-swe}"
+    "PublicationTarget=$FORGE_PUBLICATION_TARGET"
+    "ApprovedRunnerReleases=$FORGE_APPROVED_RELEASES"
+
+    "WebImageUri=$FORGE_WEB_IMAGE_URI"
+    "WorkerImageUri=$FORGE_WORKER_IMAGE_URI"
+    "WebDesiredCount=$web_count"
+    "WorkerDesiredCount=$worker_count"
+    "PublisherDesiredCount=$publisher_count"
+
+    "ModelCatalog=$models"
+    "HoonifyApiKeySecretArn=$hoonify"
+    "OpenCodeApiKeySecretArn=$opencode"
+  )
+
+  append_outputs compute_params "$artifacts" \
+    CheckpointBucketName CheckpointKmsKeyArn=CheckpointKeyArn
+
+  append_outputs compute_params "$foundation" \
+    VpcId PublicSubnets AppSubnets RunnerApiPort \
+    AlbSecurityGroupId WebSecurityGroupId WorkerSecurityGroupId PublisherSecurityGroupId \
+    ExecutionRoleArn=EcsExecutionRoleArn WebTaskRoleArn WorkerTaskRoleArn \
+    PublisherTaskRoleArn MigrationTaskRoleArn
+
+  append_outputs compute_params "$foundation" \
+    NextAuthSecretArn DatabaseUrlSecretArn GoogleClientIdSecretArn GoogleClientSecretArn \
+    GithubAppIdSecretArn GithubAppPrivateKeySecretArn GithubAppClientIdSecretArn \
+    GithubAppClientSecretArn GithubWebhookSecretArn \
+    RunnerCaSecretArn RunnerClientCertSecretArn RunnerClientKeySecretArn WorkerEd25519KeySecretArn
+}
+
+apply_compute() {
+  stack_deploy "$cluster-compute" compute "$role" "${compute_params[@]}" "StartServices=$1"
 }
 
 deploy_compute() {
-  local models="${FORGE_MODELS:-opencode:mimo-v2.6-flash}" hoonify_arn='' opencode_arn=''
-  local foundation_out="${FOUNDATION}"
-  f() { out "$foundation_out" "$1"; }
-
-  models=${models//[[:space:]]/}
-  # Route rules mirror parseModel in packages/db/model-catalog.ts so a catalog
-  # the application rejects can never reach the tasks.
-  [[ "$models" =~ ^(hoonify|opencode):[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}(,(hoonify|opencode):[A-Za-z0-9][A-Za-z0-9._:/-]{0,159})*$ ]] || {
-    echo "Invalid FORGE_MODELS for this ECS deployment" >&2
-    exit 1
-  }
-  # Saved sessions keep their provider route after the picker catalog changes,
-  # so inject every populated provider secret the foundation supplies, not only
-  # the providers in FORGE_MODELS. Secrets Manager secrets start unpopulated
-  # and ECS refuses to start a task whose secret has no AWSCURRENT version, so
-  # unpopulated secrets must be omitted entirely. A failed lookup is not proof
-  # of an empty secret: abort rather than risk dropping a working credential.
-  secret_populated() {
-    local arn=$1 stages status
-    [ -n "$arn" ] || return 1
-    if ! stages=$(aws secretsmanager describe-secret --region "$AWS_REGION" \
-        --secret-id "$arn" --query 'VersionIdsToStages' --output json); then
-      echo "Failed to inspect secret $arn" >&2
-      exit 1
-    fi
-    jq -e '(. // {}) | to_entries | any(.value | index("AWSCURRENT"))' \
-      <<<"$stages" >/dev/null
-    status=$?
-    if [ "$status" -eq 1 ]; then
-      return 1
-    fi
-    if [ "$status" -ne 0 ]; then
-      echo "Failed to inspect secret $arn" >&2
-      exit 1
-    fi
-    return 0
-  }
-  hoonify_arn=$(f HoonifyApiKeySecretArn)
-  opencode_arn=$(f OpenCodeApiKeySecretArn)
-  [ "$hoonify_arn" = None ] && hoonify_arn=''
-  [ "$opencode_arn" = None ] && opencode_arn=''
-  secret_populated "$hoonify_arn" || hoonify_arn=''
-  secret_populated "$opencode_arn" || opencode_arn=''
-  if [[ ",$models" == *,hoonify:* ]]; then
-    need HoonifyApiKeySecretArn "$hoonify_arn"
-  fi
-  if [[ ",$models" == *,opencode:* ]]; then
-    need OpenCodeApiKeySecretArn "$opencode_arn"
-  fi
-
-  # Stack resource changes run as the scoped CloudFormation service role when
-  # the foundation stack provides one; otherwise they run as the caller.
-  local cfn_role_arn role_args=()
-  cfn_role_arn=$(f CloudFormationDeployRoleArn)
-  if [ -n "$cfn_role_arn" ] && [ "$cfn_role_arn" != "None" ]; then
-    role_args=(--role-arn "$cfn_role_arn")
-  fi
-
-  local web_image="${FORGE_WEB_IMAGE_URI:-}"
-  local worker_image="${FORGE_WORKER_IMAGE_URI:-}"
-  local cert_arn="${FORGE_CERTIFICATE_ARN:-}"
-  local domain="${FORGE_DOMAIN_NAME:-}"
-  local approved="${FORGE_APPROVED_RELEASES:-}"
-  local publication="${FORGE_PUBLICATION_TARGET:-}"
-
-  need FORGE_WEB_IMAGE_URI "$web_image"
-  need FORGE_WORKER_IMAGE_URI "$worker_image"
-  need FORGE_CERTIFICATE_ARN "$cert_arn"
-  need FORGE_DOMAIN_NAME "$domain"
-  need FORGE_APPROVED_RELEASES "$approved"
-
-  local checkpoint_bucket checkpoint_kms
-  checkpoint_bucket=$(out "$ARTIFACTS" CheckpointBucketName)
-  checkpoint_kms=$(out "$ARTIFACTS" CheckpointKeyArn)
-  need artifacts.CheckpointBucketName "$checkpoint_bucket"
-  need artifacts.CheckpointKeyArn "$checkpoint_kms"
-
-  local bootstrap=false stack_status
-  local stack_error
-  stack_error=$(mktemp)
-  if stack_status=$(aws cloudformation describe-stacks --region "$AWS_REGION" \
-      --stack-name "$COMPUTE" --query 'Stacks[0].StackStatus' --output text 2>"$stack_error"); then
-    if [ "$stack_status" = ROLLBACK_COMPLETE ]; then
-      rm -f "$stack_error"
-      echo "$COMPUTE is ROLLBACK_COMPLETE; review and delete the failed empty stack before retrying." >&2
-      exit 1
-    fi
-  elif grep -q 'does not exist' "$stack_error"; then
-    bootstrap=true
+  if [[ $compute == null ]]; then
+    apply_compute false
+    compute=$(stack "$cluster-compute")
+    migration=$(output "$compute" MigrationTaskDefinitionArn)
   else
-    cat "$stack_error" >&2
-    rm -f "$stack_error"
-    exit 1
+    register_migration
   fi
-  rm -f "$stack_error"
+  run_migrations
+  apply_compute true
+}
 
-  # On an existing stack, migrate with the new worker image before replacing
-  # running services. On the first deploy, create services at zero tasks first.
-  if [ "$bootstrap" = false ]; then
-    local migration_definition
-    migration_definition=$(aws ecs describe-task-definition --region "$AWS_REGION" \
-      --task-definition "$(out "$COMPUTE" MigrationTaskDefinitionArn)" \
-      --query taskDefinition --output json | jq --arg image "$worker_image" \
-      'del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy,.deregisteredAt) |
-       .containerDefinitions[0].image = $image')
-    migration_definition=$(aws ecs register-task-definition --region "$AWS_REGION" \
-      --cli-input-json "$migration_definition" --query taskDefinition.taskDefinitionArn --output text)
-    run_migrations "$migration_definition"
-  fi
+prepare_migration() {
+  local subnets group
+  subnets=$(output "$foundation" AppSubnets)
+  group=$(output "$foundation" MigrationSecurityGroupId)
+  network=$(jq -nc --arg subnets "$subnets" --arg group "$group" '
+    {awsvpcConfiguration: {
+      subnets: ($subnets | split(",")),
+      securityGroups: [$group],
+      assignPublicIp: "DISABLED"
+    }}')
 
-  deploy_compute_stack() {
-    aws cloudformation deploy --region "$AWS_REGION" \
-      --stack-name "$COMPUTE" \
-      --template-file "$(dirname "$0")/compute.yaml" \
-      --capabilities CAPABILITY_NAMED_IAM \
-      "${role_args[@]}" \
-      --no-fail-on-empty-changeset \
-      --parameter-overrides \
-        EnvironmentName="$ENV_NAME" \
-        VpcId="$(f VpcId)" \
-        PublicSubnets="$(f PublicSubnets)" \
-        AppSubnets="$(f AppSubnets)" \
-        AlbSecurityGroupId="$(f AlbSecurityGroupId)" \
-        WebSecurityGroupId="$(f WebSecurityGroupId)" \
-        WorkerSecurityGroupId="$(f WorkerSecurityGroupId)" \
-        PublisherSecurityGroupId="$(f PublisherSecurityGroupId)" \
-        CertificateArn="$cert_arn" \
-        DomainName="$domain" \
-        WebImageUri="$web_image" \
-        WorkerImageUri="$worker_image" \
-        CheckpointBucketName="$checkpoint_bucket" \
-        CheckpointKmsKeyArn="$checkpoint_kms" \
-        RunnerFleetTagKey=tag:ForgeFleet \
-        RunnerFleetTagValue="$ENV_NAME" \
-        RunnerApiPort=9443 \
-        ApprovedRunnerReleases="$approved" \
-        NextAuthSecretArn="$(f NextAuthSecretArn)" \
-        DatabaseUrlSecretArn="$(f DatabaseUrlSecretArn)" \
-        GoogleClientIdSecretArn="$(f GoogleClientIdSecretArn)" \
-        GoogleClientSecretArn="$(f GoogleClientSecretArn)" \
-        GithubAppIdSecretArn="$(f GithubAppIdSecretArn)" \
-        GithubAppPrivateKeySecretArn="$(f GithubAppPrivateKeySecretArn)" \
-        GithubAppClientIdSecretArn="$(f GithubAppClientIdSecretArn)" \
-        GithubAppClientSecretArn="$(f GithubAppClientSecretArn)" \
-        GithubWebhookSecretArn="$(f GithubWebhookSecretArn)" \
-        ModelCatalog="$models" \
-        HoonifyApiKeySecretArn="$hoonify_arn" \
-        OpenCodeApiKeySecretArn="$opencode_arn" \
-        RunnerCaSecretArn="$(f RunnerCaSecretArn)" \
-        RunnerClientCertSecretArn="$(f RunnerClientCertSecretArn)" \
-        RunnerClientKeySecretArn="$(f RunnerClientKeySecretArn)" \
-        WorkerEd25519KeySecretArn="$(f WorkerEd25519KeySecretArn)" \
-        ExecutionRoleArn="$(f EcsExecutionRoleArn)" \
-        WebTaskRoleArn="$(f WebTaskRoleArn)" \
-        WorkerTaskRoleArn="$(f WorkerTaskRoleArn)" \
-        PublisherTaskRoleArn="$(f PublisherTaskRoleArn)" \
-        MigrationTaskRoleArn="$(f MigrationTaskRoleArn)" \
-        PublicationTarget="$publication" \
-        WebDesiredCount="$1" \
-        WorkerDesiredCount="$2" \
-        PublisherDesiredCount="$3"
-  }
+  if [[ $compute != null ]]; then migration=$(output "$compute" MigrationTaskDefinitionArn); fi
+}
 
-  if [ "$bootstrap" = true ]; then
-    deploy_compute_stack 0 0 0
-    run_migrations "$(out "$COMPUTE" MigrationTaskDefinitionArn)"
-  fi
-  deploy_compute_stack 1 1 1
-
-  echo "Compute stack deployed: $COMPUTE"
+register_migration() {
+  local definition
+  definition=$(aws ecs describe-task-definition --task-definition "$migration" \
+    --query taskDefinition --output json | jq -ec --arg image "$FORGE_WORKER_IMAGE_URI" '
+    del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,
+        .registeredAt,.registeredBy,.deregisteredAt) |
+    select(any(.containerDefinitions[]; .name == "migration")) |
+    (.containerDefinitions[] | select(.name == "migration")).image = $image')
+  migration=$(aws ecs register-task-definition --cli-input-json "$definition" \
+    --query taskDefinition.taskDefinitionArn --output text)
 }
 
 run_migrations() {
-  local definition=$1 network result task exit_code
-  network=$(jq -n --arg subnets "$(out "$FOUNDATION" AppSubnets)" \
-    --arg group "$(out "$FOUNDATION" MigrationSecurityGroupId)" \
-    '{awsvpcConfiguration:{subnets:($subnets|split(",")),securityGroups:[$group],assignPublicIp:"DISABLED"}}')
-  result=$(aws ecs run-task --region "$AWS_REGION" --cluster "forge-${ENV_NAME}" \
-    --launch-type FARGATE --task-definition "$definition" \
-    --network-configuration "$network" --output json)
-  if ! jq -e '(.failures | length) == 0 and (.tasks | length) == 1' <<<"$result" >/dev/null; then
-    echo "Migration task could not start: $result" >&2
-    exit 1
-  fi
-  task=$(jq -r '.tasks[0].taskArn' <<<"$result")
-  aws ecs wait tasks-stopped --region "$AWS_REGION" --cluster "forge-${ENV_NAME}" --tasks "$task"
-  result=$(aws ecs describe-tasks --region "$AWS_REGION" --cluster "forge-${ENV_NAME}" \
-    --tasks "$task" --output json)
-  exit_code=$(jq -r '.tasks[0].containers[] | select(.name == "migration") | .exitCode' <<<"$result")
-  if [ "$exit_code" != 0 ]; then
-    echo "Database migration failed: $result" >&2
-    exit 1
-  fi
+  local result task
+  require_value MigrationTaskDefinitionArn "$migration"
+  result=$(aws ecs run-task --cluster "$cluster" --launch-type FARGATE \
+    --task-definition "$migration" --network-configuration "$network" --output json)
+  task=$(jq -er 'select((.failures | length) == 0 and (.tasks | length) == 1) |
+    .tasks[0].taskArn' <<<"$result") || die "Migration failed to launch: $result"
+  aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
+  result=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" --output json)
+  jq -e '.tasks[0].containers[] | select(.name == "migration") | .exitCode == 0' \
+    <<<"$result" >/dev/null || die "Database migration failed: $result"
   echo "Database migrations completed: $task"
 }
 
 deploy_monitoring() {
-  local alb_suffix cluster web worker publisher asg db redis_rg
+  local group redis web worker publisher
+  local params=(
+    "EnvironmentName=$env_name"
+    "AlarmEmail=${FORGE_ALARM_EMAIL:-}"
+    "AsgName=$cluster-runners"
+  )
+  append_outputs params "$compute" LoadBalancerArnSuffix TargetGroupArnSuffix ClusterName
 
-  alb_suffix=$(aws elbv2 describe-load-balancers --region "$AWS_REGION" \
-    --names "forge-${ENV_NAME}" --query 'LoadBalancers[0].LoadBalancerArn' --output text \
-    | sed 's/.*loadbalancer\///')
-  cluster="forge-${ENV_NAME}"
-  # ECS service names are unprefixed in compute.yaml
-  web="web"
-  worker="worker"
-  publisher="publisher"
-  asg="forge-${ENV_NAME}-runners"
-  db=$(aws rds describe-db-instances --region "$AWS_REGION" \
-    --query "DBInstances[?contains(DBInstanceIdentifier,'forge')].DBInstanceIdentifier | [0]" --output text)
-  [ "$db" = "None" ] && db=none
-  redis_rg=$(aws elasticache describe-replication-groups --region "$AWS_REGION" \
-    --query "ReplicationGroups[?contains(ReplicationGroupId,'forge')].ReplicationGroupId | [0]" --output text)
+  web=$(output "$compute" WebServiceName)
+  worker=$(output "$compute" WorkerServiceName)
+  publisher=$(output "$compute" PublisherServiceName)
+  params+=("ServiceNames=$web,$worker,$publisher")
 
-  local cfn_role_arn role_args=()
-  cfn_role_arn=$(out "$FOUNDATION" CloudFormationDeployRoleArn)
-  if [ -n "$cfn_role_arn" ] && [ "$cfn_role_arn" != "None" ]; then
-    role_args=(--role-arn "$cfn_role_arn")
-  fi
-
-  aws cloudformation deploy --region "$AWS_REGION" \
-    --stack-name "$MONITORING" \
-    --template-file "$(dirname "$0")/monitoring.yaml" \
-    "${role_args[@]}" \
-    --no-fail-on-empty-changeset \
-    --parameter-overrides \
-      EnvironmentName="$ENV_NAME" \
-      AlarmEmail="${FORGE_ALARM_EMAIL:-}" \
-      LoadBalancerArnSuffix="$alb_suffix" \
-      ClusterName="$cluster" \
-      WebServiceName="$web" \
-      WorkerServiceName="$worker" \
-      PublisherServiceName="$publisher" \
-      AsgName="$asg" \
-      DbInstanceIdentifier="$db" \
-      RedisReplicationGroupId="$redis_rg"
-
-  echo "Monitoring stack deployed: $MONITORING"
+  group=$(output "$compute" RedisReplicationGroupId)
+  redis=$(aws elasticache describe-replication-groups --replication-group-id "$group" \
+    --query "ReplicationGroups[0].MemberClusters[0]" --output text)
+  require_value RedisClusterId "$redis"
+  params+=("RedisClusterId=$redis")
+  stack_deploy "$cluster-monitoring" monitoring "$role" "${params[@]}"
 }
 
-case "$TARGET" in
-  compute) deploy_compute ;;
-  monitoring) deploy_monitoring ;;
-  all) deploy_compute; deploy_monitoring ;;
-  *) echo "Usage: $0 [compute|monitoring|all]" >&2; exit 2 ;;
-esac
+main "$@"
