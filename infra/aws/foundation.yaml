@@ -683,13 +683,15 @@ Resources:
                   - ecs:DeleteService
                   - ecs:UpdateService
                   - ecs:RegisterTaskDefinition
-                  - ecs:DeregisterTaskDefinition
                   - ecs:TagResource
                   - ecs:UntagResource
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/forge-${EnvironmentName}'
                   - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/forge-${EnvironmentName}/*'
                   - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/forge-${EnvironmentName}-*'
+              - Effect: Allow
+                Action: ecs:DeregisterTaskDefinition
+                Resource: '*'
               - Effect: Allow
                 Action:
                   - elasticloadbalancing:CreateLoadBalancer

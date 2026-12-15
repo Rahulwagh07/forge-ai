@@ -63,6 +63,7 @@ WORKDIR /app
 COPY package.json bun.lock ./
 COPY --from=build /app/node_modules ./node_modules
 COPY apps/worker/package.json apps/worker/package.json
+COPY --from=build /app/apps/worker/node_modules ./apps/worker/node_modules
 COPY apps/worker/src apps/worker/src
 COPY apps/worker/entrypoint.sh apps/worker/entrypoint.sh
 # Copy from the build stage so generated artifacts (e.g. the Prisma client)
