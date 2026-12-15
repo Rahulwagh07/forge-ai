@@ -134,9 +134,6 @@ Resources:
               - Effect: Allow
                 Action: ec2:CreateSecurityGroup
                 Resource: '*'
-                Condition:
-                  StringEquals:
-                    aws:RequestTag/Application: forge
               - Effect: Allow
                 Action: ec2:CreateTags
                 Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
@@ -190,6 +187,9 @@ Resources:
                   - cloudwatch:TagResource
                   - cloudwatch:UntagResource
                 Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:forge-${EnvironmentName}-*'
+              - Effect: Allow
+                Action: cloudformation:CreateChangeSet
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/*'
               - Effect: Allow
                 Action: iam:PassRole
                 Resource:
