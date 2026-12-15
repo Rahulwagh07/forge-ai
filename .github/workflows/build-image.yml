@@ -1,4 +1,4 @@
-name: build-image
+name: Build or reuse a Forge container image in Amazon ECR
 
 on:
   workflow_call:
@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   image:
+    name: Build or reuse the ${{ inputs.component }} image in ECR
     runs-on: ubuntu-latest
     environment: staging
     env:
@@ -42,7 +43,8 @@ jobs:
           echo "uri=$uri" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
         if: steps.resolve.outputs.uri == ''
-      - uses: docker/build-push-action@v6
+      - name: Build and publish the ${{ inputs.component }} image
+        uses: docker/build-push-action@v6
         id: build
         if: steps.resolve.outputs.uri == ''
         with:
@@ -54,7 +56,8 @@ jobs:
           cache-to: type=gha,scope=${{ inputs.component }},mode=max
           provenance: false
           sbom: false
-      - id: built
+      - name: Record the published image digest
+        id: built
         if: steps.resolve.outputs.uri == ''
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}

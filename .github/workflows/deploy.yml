@@ -1,4 +1,4 @@
-name: deploy-staging
+name: Deploy Forge to AWS staging
 
 on:
   push:
@@ -14,16 +14,19 @@ concurrency:
 
 jobs:
   web:
+    name: Web container
     uses: ./.github/workflows/build-image.yml
     with:
       component: web
 
   worker:
+    name: Worker container
     uses: ./.github/workflows/build-image.yml
     with:
       component: worker
 
   deploy:
+    name: Deploy ECS services and CloudWatch alarms
     needs: [web, worker]
     runs-on: ubuntu-latest
     environment: staging
@@ -34,12 +37,14 @@ jobs:
       region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -B -m unittest discover -s infra/aws/tests
-      - uses: aws-actions/configure-aws-credentials@v6
+      - name: Test deployment scripts
+        run: python3 -B -m unittest discover -s infra/aws/tests
+      - name: Authenticate to AWS with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
-      - name: Check runner release and deployment roles
+      - name: Verify the worker accepts the pinned runner release
         id: runners
         env:
           FORGE_APPROVED_RELEASES: ${{ vars.FORGE_APPROVED_RELEASES }}
@@ -56,7 +61,7 @@ jobs:
           [[ $release =~ ^[a-f0-9]{64}$ && $approved =~ ^[a-f0-9]{64}(,[a-f0-9]{64})*$ ]] || die "Invalid runner digest"
           [[ ,$approved, == *,"$release",* ]] || die "The pinned runner release must be approved by the worker"
           echo "FORGE_APPROVED_RELEASES=$approved" >> "$GITHUB_ENV"
-      - name: Deploy compute and monitoring
+      - name: Run database migrations and deploy services and alarms
         env:
           FORGE_WEB_IMAGE_URI: ${{ needs.web.outputs.uri }}
           FORGE_WORKER_IMAGE_URI: ${{ needs.worker.outputs.uri }}
@@ -72,12 +77,14 @@ jobs:
         run: bash infra/aws/deploy-staging.sh all
 
   runners:
+    name: Roll out Firecracker runners on EC2
     needs: deploy
     runs-on: ubuntu-latest
     # Keep the branch in the OIDC subject for the runner role.
     steps:
       - uses: actions/checkout@v7
-      - uses: aws-actions/configure-aws-credentials@v6
+      - name: Authenticate to AWS with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ needs.deploy.outputs.runner_role }}
           aws-region: ${{ needs.deploy.outputs.region }}
