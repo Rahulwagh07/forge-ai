@@ -140,13 +140,26 @@ class DeployStagingTests(unittest.TestCase):
         deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]
         self.assertEqual(len(deploys), 2)
         for service in ("Web", "Worker", "Publisher"):
-            self.assertIn(f"{service}DesiredCount=0", deploys[0])
+            self.assertIn(f"{service}DesiredCount=1", deploys[0])
             self.assertIn(f"{service}DesiredCount=1", deploys[1])
+        self.assertIn("StartServices=false", deploys[0])
+        self.assertIn("StartServices=true", deploys[1])
         migration = next(c for c in calls if c[:2] == ["ecs", "run-task"])
         self.assertLess(calls.index(deploys[0]), calls.index(migration))
         self.assertLess(calls.index(migration), calls.index(deploys[1]))
         network = json.loads(migration[migration.index("--network-configuration") + 1])
         self.assertEqual(network["awsvpcConfiguration"]["assignPublicIp"], "DISABLED")
+
+    def test_failed_bootstrap_keeps_requested_counts_for_retry(self):
+        result, calls = self.rollout("migration-failure", {"FORGE_WORKER_COUNT": "3"})
+        self.assertNotEqual(result.returncode, 0)
+        initial = next(c for c in calls if c[1] == "deploy")
+        self.assertIn("WorkerDesiredCount=3", initial)
+        self.assertIn("StartServices=false", initial)
+        result, calls = self.rollout("update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WorkerDesiredCount=3", calls[-1])
+        self.assertIn("StartServices=true", calls[-1])
 
     def test_update_migrates_new_image_before_replacing_services(self):
         result, calls = self.rollout("update")
@@ -168,11 +181,13 @@ class DeployStagingTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]
                 self.assertEqual(len(deploys), 1)
-                self.assertIn("WebDesiredCount=0", deploys[0])
+                self.assertIn("StartServices=false", deploys[0])
 
     def test_model_catalog_follows_application_route_rules(self):
         invalid = [
             "hoonify:/foo",
+            "opencode:a b",
+            "hoonify:model\\nopencode:model",
             "hoonify:" + "a" * 161,
             "hoonify:model,,opencode:other",
             "hoonify:model,",
