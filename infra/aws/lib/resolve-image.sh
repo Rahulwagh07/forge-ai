@@ -3,7 +3,7 @@
 set -euo pipefail
 
 DIR=$(cd "$(dirname "$0")" && pwd)
-source "$DIR/lib/aws.sh"
+source "$DIR/aws.sh"
 component=$1
 case "$component" in
   web) parameter=WebImageUri ;;

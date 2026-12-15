@@ -38,7 +38,7 @@ jobs:
         env:
           REGISTRY: ${{ steps.ecr.outputs.registry }}
         run: |
-          uri=$(bash infra/aws/resolve-image.sh "$COMPONENT")
+          uri=$(bash infra/aws/lib/resolve-image.sh "$COMPONENT")
           echo "uri=$uri" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
         if: steps.resolve.outputs.uri == ''

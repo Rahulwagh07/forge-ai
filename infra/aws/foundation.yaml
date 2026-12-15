@@ -3,7 +3,7 @@ Description: Forge staging foundation
 Metadata:
   cfn-lint:
     config:
-      ignore_checks: [W3002]  # deploy-foundation.sh packages local TemplateURLs.
+      ignore_checks: [W3002]  # Local TemplateURLs are packaged before deployment.
 Parameters:
   EnvironmentName:
     Type: String

@@ -31,4 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: pipx install cfn-lint==1.63.0
-      - run: bash infra/aws/check.sh
+      - working-directory: infra/aws
+        run: |
+          shellcheck -a -x -P SCRIPTDIR deploy-*.sh lib/resolve-image.sh runner/*.sh
+          cfn-lint -r ap-southeast-2 -t ./*.yaml templates/*.yaml
+          python3 -B -m unittest discover -s tests

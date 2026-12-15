@@ -3,9 +3,18 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
+
+
+AWS = Path(__file__).resolve().parents[1]
+MOCK_GIT = r'''#!/bin/bash
+if [[ $1 == cat-file ]]; then exit 0; fi
+[[ $1 == diff && "$*" == *bun.lock* && "$*" == *apps/web/* ]] || exit 2
+[[ $SCENARIO == unchanged ]]
+'''
 
 
 MOCK_AWS = r'''#!/usr/bin/env python3
@@ -42,8 +51,20 @@ if operation == ["cloudformation", "describe-stacks"]:
         "StackStatus": "UPDATE_COMPLETE",
         "Outputs": [{"OutputKey": k, "OutputValue": values.get(k, "fixture")}
                     for k in keys if k != os.getenv("MISSING")],
-        "Parameters": [{"ParameterKey": "WorkerDesiredCount", "ParameterValue": "3"}],
+        "Parameters": [
+            {"ParameterKey": "WorkerDesiredCount", "ParameterValue": "3"},
+            {"ParameterKey": "WebImageUri", "ParameterValue": "registry/app@sha256:deployed"},
+        ],
     }))
+elif operation == ["ecr", "describe-images"]:
+    if any(arg.startswith("imageDigest=") for arg in args):
+        print("web-" + "1".zfill(40))
+    elif scenario == "retry":
+        print("sha256:" + "2".zfill(64))
+    elif scenario == "unavailable":
+        sys.exit("Service unavailable")
+    else:
+        sys.exit("ImageNotFoundException")
 elif operation == ["elasticache", "describe-replication-groups"]:
     print("forge-staging-001")
 elif operation == ["secretsmanager", "describe-secret"]:
@@ -72,19 +93,20 @@ elif operation == ["ecs", "describe-tasks"]:
 
 
 class DeployStagingTests(unittest.TestCase):
-    def rollout(self, scenario, extra_env=None, target="compute"):
+    def rollout(self, scenario, extra_env=None, target="compute", script="deploy-staging.sh"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            aws = root / "aws"
-            aws.write_text(MOCK_AWS)
-            aws.chmod(0o755)
-            script = Path(__file__).parents[1] / "deploy-staging.sh"
+            for name, content in (("aws", MOCK_AWS), ("git", MOCK_GIT)):
+                path = root / name
+                path.write_text(content)
+                path.chmod(0o755)
             calls_file = root / "calls.jsonl"
             result = subprocess.run(
-                ["bash", str(script), target],
+                ["bash", str(AWS / script), target],
                 env={
                     **os.environ,
-                    "TEMPLATES": str(script.parent.resolve()),
+                    "TEMPLATES": str(AWS),
+                    "AWS_REGION": "ap-southeast-2",
                     "PATH": f"{root}:{os.environ['PATH']}",
                     "SCENARIO": scenario,
                     "AWS_CALLS": str(calls_file),
@@ -105,6 +127,51 @@ class DeployStagingTests(unittest.TestCase):
                 else []
             )
             return result, calls
+
+    def test_nested_outputs_exist(self):
+        template = (AWS / "foundation.yaml").read_text()
+        stacks = dict(re.findall(
+            r"^  (\w+):\n    Type: AWS::CloudFormation::Stack\n    Properties:\n      TemplateURL: (.+)",
+            template, re.M,
+        ))
+        self.assertEqual(len(stacks), 4)
+        for stack, key in re.findall(r"!GetAtt (\w+)\.Outputs\.(\w+)", template):
+            outputs = (AWS / stacks[stack]).read_text().split("\nOutputs:\n")[1]
+            self.assertIn(f"  {key}:\n", outputs)
+
+    def test_package_before_deploy(self):
+        env = {"FORGE_TEMPLATE_BUCKET": "test", "FORGE_GITHUB_REPOSITORY": "org/repo",
+               "FORGE_AVAILABILITY_ZONES": "a,a"}
+        result, calls = self.rollout("setup", env, "foundation")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(calls)
+        env["FORGE_AVAILABILITY_ZONES"] = "a,b"
+        result, calls = self.rollout("setup", env, "foundation")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        package, deploy = calls
+        self.assertEqual(package[1], "package")
+        self.assertEqual(deploy[1], "deploy")
+        self.assertEqual(package[package.index("--output-template-file") + 1],
+                         deploy[deploy.index("--template-file") + 1])
+
+    def test_artifacts_only_uses_foundation(self):
+        result, calls = self.rollout("setup", target="artifacts")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call[1] for call in calls], ["describe-stacks", "deploy"])
+        self.assertIn("CheckpointEndpointId=fixture", calls[-1])
+
+    def test_image_resolution(self):
+        env = {"REGISTRY": "registry", "ECR_REPOSITORY": "app",
+               "GITHUB_EVENT_NAME": "push", "GITHUB_SHA": "a" * 40}
+        for case, uri in {
+            "bootstrap": "", "changed": "", "unchanged": "registry/app@sha256:deployed",
+            "retry": "registry/app@sha256:" + "2".zfill(64),
+            "access-denied": None, "unavailable": None,
+        }.items():
+            with self.subTest(case=case):
+                result, _ = self.rollout(case, env, "web", "lib/resolve-image.sh")
+                self.assertEqual(result.returncode == 0, uri is not None, result.stderr)
+                self.assertEqual(result.stdout.strip(), uri or "")
 
     def test_invalid_inputs_stop_before_migration(self):
         for env in ({"FORGE_PUBLICATION_TARGET": ""}, {"FORGE_WORKER_IMAGE_URI": "latest"},
