@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Forge staging roles
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: staging
+    AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
+Resources:
+  EcsExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-ecs-execution'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  WebTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-web'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  WorkerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-worker'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  PublisherTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-publisher'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  MigrationTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-migration'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+
+  RunnerTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'forge-${EnvironmentName}-runner'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  RunnerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref RunnerTaskRole
+
+  WorkerDiscoveryPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub 'forge-${EnvironmentName}-worker-discovery'
+      Roles: [!Ref WorkerTaskRole]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: ec2:DescribeInstances
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+          - Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref AWS::Region
+                ec2:ResourceTag/ForgeFleet: !Ref EnvironmentName
+              ForAllValues:StringEquals:
+                aws:TagKeys:
+                  - forge:enrolled-release
+                  - forge:enrolled-boot-id
+
+Outputs:
+  EcsExecutionRoleArn:
+    Value: !GetAtt EcsExecutionRole.Arn
+  WebTaskRoleArn:
+    Value: !GetAtt WebTaskRole.Arn
+  WorkerTaskRoleArn:
+    Value: !GetAtt WorkerTaskRole.Arn
+  WorkerTaskRoleName:
+    Value: !Ref WorkerTaskRole
+  PublisherTaskRoleArn:
+    Value: !GetAtt PublisherTaskRole.Arn
+  PublisherTaskRoleName:
+    Value: !Ref PublisherTaskRole
+  MigrationTaskRoleArn:
+    Value: !GetAtt MigrationTaskRole.Arn
+  RunnerTaskRoleArn:
+    Value: !GetAtt RunnerTaskRole.Arn
+  RunnerTaskRoleName:
+    Value: !Ref RunnerTaskRole
+  RunnerInstanceProfileName:
+    Value: !Ref RunnerInstanceProfile
+  EcsExecutionRoleName:
+    Value: !Ref EcsExecutionRole
