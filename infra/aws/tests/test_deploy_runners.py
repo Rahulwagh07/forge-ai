@@ -85,6 +85,16 @@ fi
 
 
 class DeployRunnersTests(unittest.TestCase):
+    def test_github_runner_kms_permissions_require_release_key_tag(self):
+        deployment = (AWS / "templates/deployment.yaml").read_text()
+        runners = (AWS / "runners.yaml").read_text()
+        self.assertIn("Action: [kms:GenerateDataKey, kms:Decrypt]", deployment)
+        self.assertIn(
+            "'aws:ResourceTag/Application': !Sub 'forge-${EnvironmentName}-runners'",
+            deployment,
+        )
+        self.assertIn("Value: !Sub 'forge-${EnvironmentName}-runners'", runners)
+
     def deploy(self, scenario="existing", old=1, current=0, desired=1, success=True):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

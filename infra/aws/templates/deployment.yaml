@@ -354,6 +354,7 @@ Resources:
                   StringEquals:
                     kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
                     'kms:EncryptionContext:aws:s3:arn': !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}'
+                    'aws:ResourceTag/Application': !Sub 'forge-${EnvironmentName}-runners'
               - Effect: Allow
                 Action: [autoscaling:DescribeAutoScalingGroups, ec2:DescribeInstances]
                 Resource: '*'
