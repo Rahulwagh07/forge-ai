@@ -1,4 +1,4 @@
-deploy-runners.sh text eol=lf
-deploy-staging.sh text eol=lf
-runner-bootstrap.sh text eol=lf
-drain-runner.sql text eol=lf
+*.sh text eol=lf
+*.sql text eol=lf
+*.service text eol=lf
+*.jq text eol=lf

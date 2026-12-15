@@ -21,22 +21,30 @@ with open(os.environ["AWS_CALLS"], "a") as log:
 scenario = os.environ["SCENARIO"]
 operation = args[:2]
 if operation == ["cloudformation", "describe-stacks"]:
-    query = args[args.index("--query") + 1]
-    if "StackStatus" in query:
-        if scenario in ("bootstrap", "migration-failure", "launch-failure"):
+    stack = args[args.index("--stack-name") + 1]
+    if stack.endswith("-compute"):
+        if scenario in ("bootstrap", "migration-failure", "launch-failure") and "deploy" not in Path(os.environ["AWS_CALLS"]).read_text():
             print("ValidationError: Stack does not exist", file=sys.stderr)
             sys.exit(1)
         if scenario == "access-denied":
             print("AccessDenied: not authorized", file=sys.stderr)
             sys.exit(1)
-        print("UPDATE_COMPLETE")
-    else:
-        key = re.search("OutputKey=='([^']+)'", query)[1]
-        print({"AppSubnets": "subnet-a,subnet-b",
-               "MigrationSecurityGroupId": "sg-migration",
-               "MigrationTaskDefinitionArn": "arn:migration",
-               "HoonifyApiKeySecretArn": "arn:secret:hoonify",
-               "OpenCodeApiKeySecretArn": "arn:secret:opencode"}.get(key, "fixture"))
+    template = Path(os.environ["TEMPLATES"]) / (stack.split("-")[-1] + ".yaml")
+    keys = re.findall(r"^  (\w+):", template.read_text().split("\nOutputs:\n")[1], re.M)
+    values = {"AppSubnets": "subnet-a,subnet-b",
+              "MigrationSecurityGroupId": "sg-migration",
+              "MigrationTaskDefinitionArn": "arn:migration",
+              "HoonifyApiKeySecretArn": "arn:secret:hoonify",
+              "OpenCodeApiKeySecretArn": "arn:secret:opencode",
+              "RedisReplicationGroupId": "forge-staging"}
+    print(json.dumps({
+        "StackStatus": "UPDATE_COMPLETE",
+        "Outputs": [{"OutputKey": k, "OutputValue": values.get(k, "fixture")}
+                    for k in keys if k != os.getenv("MISSING")],
+        "Parameters": [{"ParameterKey": "WorkerDesiredCount", "ParameterValue": "3"}],
+    }))
+elif operation == ["elasticache", "describe-replication-groups"]:
+    print("forge-staging-001")
 elif operation == ["secretsmanager", "describe-secret"]:
     secret_id = args[args.index("--secret-id") + 1]
     failures = set(filter(None, os.environ.get("SECRET_LOOKUP_FAILURES", "").split(",")))
@@ -63,28 +71,29 @@ elif operation == ["ecs", "describe-tasks"]:
 
 
 class DeployStagingTests(unittest.TestCase):
-    def rollout(self, scenario, extra_env=None):
+    def rollout(self, scenario, extra_env=None, target="compute"):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             aws = root / "aws"
             aws.write_text(MOCK_AWS)
             aws.chmod(0o755)
-            script = root / "deploy-staging.sh"
-            script.write_text((Path(__file__).parents[1] / "deploy-staging.sh").read_text())
+            script = Path(__file__).parents[1] / "deploy-staging.sh"
             calls_file = root / "calls.jsonl"
             result = subprocess.run(
-                ["bash", str(script), "compute"],
+                ["bash", str(script), target],
                 env={
                     **os.environ,
-                    **(extra_env or {}),
+                    "TEMPLATES": str(script.parent.resolve()),
                     "PATH": f"{root}:{os.environ['PATH']}",
                     "SCENARIO": scenario,
                     "AWS_CALLS": str(calls_file),
-                    "FORGE_WEB_IMAGE_URI": "web@sha256:fixture",
-                    "FORGE_WORKER_IMAGE_URI": "worker@sha256:fixture",
-                    "FORGE_CERTIFICATE_ARN": "arn:certificate",
+                    "FORGE_WEB_IMAGE_URI": "123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/web@sha256:" + "b" * 64,
+                    "FORGE_WORKER_IMAGE_URI": "123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/worker@sha256:" + "a" * 64,
+                    "FORGE_CERTIFICATE_ARN": "arn:aws:acm:ap-southeast-2:123456789012:certificate/fixture",
                     "FORGE_DOMAIN_NAME": "staging.example.com",
-                    "FORGE_APPROVED_RELEASES": "fixture",
+                    "FORGE_APPROVED_RELEASES": "a" * 64,
+                    "FORGE_PUBLICATION_TARGET": "12:org/repo:main",
+                    **(extra_env or {}),
                 },
                 capture_output=True,
                 text=True,
@@ -95,6 +104,35 @@ class DeployStagingTests(unittest.TestCase):
                 else []
             )
             return result, calls
+
+    def test_invalid_inputs_stop_before_migration(self):
+        for env in ({"FORGE_PUBLICATION_TARGET": ""}, {"FORGE_WORKER_IMAGE_URI": "latest"},
+                    {"FORGE_APPROVED_RELEASES": "bad"}, {"MISSING": "WebTaskRoleArn"},
+                    {"FORGE_WORKER_COUNT": "5"}):
+            with self.subTest(env=env):
+                result, calls = self.rollout("update", env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(any(c[1] in ("deploy", "run-task", "register-task-definition") for c in calls))
+
+    def test_validate_only_reads_once_per_stack(self):
+        result, calls = self.rollout("update", target="validate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(c[1] == "describe-stacks" for c in calls), 3)
+        self.assertTrue(all(c[1] in ("describe-stacks", "describe-secret") for c in calls))
+
+    def test_monitoring_uses_compute_outputs(self):
+        result, calls = self.rollout("update", target="monitoring")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("RedisClusterId=forge-staging-001", calls[-1])
+        self.assertIn("TargetGroupArnSuffix=fixture", calls[-1])
+        self.assertIn("forge-staging", calls[-2])
+        self.assertFalse(any(c[0] == "rds" for c in calls))
+
+    def test_preserve_counts_unless_overridden(self):
+        result, calls = self.rollout("update", {"FORGE_WEB_COUNT": "2"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WorkerDesiredCount=3", calls[-1])
+        self.assertIn("WebDesiredCount=2", calls[-1])
 
     def test_bootstrap_migrates_before_starting_services(self):
         result, calls = self.rollout("bootstrap")
@@ -115,7 +153,7 @@ class DeployStagingTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         registration = next(c for c in calls if c[:2] == ["ecs", "register-task-definition"])
         definition = json.loads(registration[registration.index("--cli-input-json") + 1])
-        self.assertEqual(definition["containerDefinitions"][0]["image"], "worker@sha256:fixture")
+        self.assertEqual(definition["containerDefinitions"][0]["image"], "123456789012.dkr.ecr.ap-southeast-2.amazonaws.com/worker@sha256:" + "a" * 64)
         self.assertNotIn("taskDefinitionArn", definition)
         self.assertNotIn("revision", definition)
         deploys = [c for c in calls if c[:2] == ["cloudformation", "deploy"]]

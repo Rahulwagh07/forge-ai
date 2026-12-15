@@ -4,7 +4,7 @@ Parameters:
   EnvironmentName:
     Type: String
     Default: staging
-    AllowedPattern: '^[a-z0-9-]{1,32}$'
+    AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
   AvailabilityZones:
     Type: List<AWS::EC2::AvailabilityZone::Name>
     Description: Exactly two Availability Zones for the staging deployment
@@ -487,9 +487,6 @@ Resources:
         Statement:
           - Effect: Allow
             Action: secretsmanager:GetSecretValue
-            # Runner-only secrets (server key, drain private key) are excluded;
-            # runner instances read them through the runners.yaml instance policy.
-            # Only secrets actually injected into task definitions are listed.
             Resource:
               - !Ref NextAuthSecret
               - !Ref DatabaseUrlSecret
@@ -520,13 +517,7 @@ Resources:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub 'forge/${EnvironmentName}/database-url'
-      Description: Postgres connection URL for application tasks, populated after the database stack deploys
-
-  RedisUrlSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub 'forge/${EnvironmentName}/redis-url'
-      Description: Redis connection URL including the auth token, populated after the cache deploys
+      Description: Neon connection URL for services and migrations
 
   GoogleClientIdSecret:
     Type: AWS::SecretsManager::Secret
@@ -840,10 +831,8 @@ Resources:
                   - ecs:DescribeServices
                   - ecs:DescribeTaskDefinition
                   - ecs:RegisterTaskDefinition
-                  - ecs:UpdateService
                   - ecs:RunTask
                   - ecs:DescribeTasks
-                  - ecs:ListTasks
                 Resource: '*'
               - Effect: Allow
                 Action:
@@ -878,8 +867,6 @@ Resources:
               # Read-only lookups deploy-staging.sh performs before deploying.
               - Effect: Allow
                 Action:
-                  - elasticloadbalancing:DescribeLoadBalancers
-                  - rds:DescribeDBInstances
                   - elasticache:DescribeReplicationGroups
                 Resource: '*'
               # DescribeSecret never returns the value; the deploy script uses
@@ -928,6 +915,8 @@ Resources:
       DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
 
 Outputs:
+  RunnerApiPort:
+    Value: !Ref RunnerApiPort
   VpcId:
     Value: !Ref Vpc
   PublicSubnets:
@@ -978,8 +967,6 @@ Outputs:
     Value: !Ref NextAuthSecret
   DatabaseUrlSecretArn:
     Value: !Ref DatabaseUrlSecret
-  RedisUrlSecretArn:
-    Value: !Ref RedisUrlSecret
   GoogleClientIdSecretArn:
     Value: !Ref GoogleClientIdSecret
   GoogleClientSecretArn:
