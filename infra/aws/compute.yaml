@@ -217,12 +217,14 @@ Resources:
   RedisSubnetGroup:
     Type: AWS::ElastiCache::SubnetGroup
     Properties:
+      CacheSubnetGroupName: !Sub 'forge-${EnvironmentName}-redis-subnets'
       Description: Forge private application subnets
       SubnetIds: !Ref AppSubnets
 
   RedisParameterGroup:
     Type: AWS::ElastiCache::ParameterGroup
     Properties:
+      CacheParameterGroupName: !Sub 'forge-${EnvironmentName}-redis-params'
       CacheParameterGroupFamily: redis7
       Description: Forge staging Redis parameters
       Properties:
