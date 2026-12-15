@@ -211,6 +211,8 @@ class DeployStagingTests(unittest.TestCase):
     def test_preserve_counts_unless_overridden(self):
         result, calls = self.rollout("update", {"FORGE_WEB_COUNT": "2"})
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ExecutionRoleArn=fixture", calls[-1])
+        self.assertIn("CheckpointKmsKeyArn=fixture", calls[-1])
         self.assertIn("WorkerDesiredCount=3", calls[-1])
         self.assertIn("WebDesiredCount=2", calls[-1])
 

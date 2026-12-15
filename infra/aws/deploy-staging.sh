@@ -4,6 +4,53 @@ set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 source "$DIR/lib/aws.sh"
 
+main() {
+  local target=${1:-all}
+  env_name=${FORGE_ENV:-staging}
+  [[ $env_name =~ ^[a-z][a-z0-9-]{0,20}$ ]] || die "Invalid FORGE_ENV"
+  cluster="forge-$env_name"
+
+  case "$target" in
+    foundation)
+      shift
+      deploy_foundation "$@"
+      ;;
+    artifacts)
+      deploy_artifacts
+      ;;
+    compute|validate|all)
+      validate_inputs
+      load_stacks
+      prepare_compute
+      prepare_migration
+
+      if [[ $target == validate ]]; then
+        echo "Validated inputs for $cluster-compute"
+        return
+      fi
+
+      deploy_compute
+      if [[ $target == all ]]; then
+        compute=$(stack "$cluster-compute")
+        deploy_monitoring
+      fi
+      ;;
+    monitoring)
+      load_stacks
+      deploy_monitoring
+      ;;
+    *)
+      die "Usage: $0 [foundation|artifacts|compute|monitoring|all|validate]"
+      ;;
+  esac
+}
+
+load_stacks() {
+  foundation=$(stack "$cluster-foundation")
+  role=$(output "$foundation" CloudFormationDeployRoleArn)
+  compute=$(stack "$cluster-compute" optional)
+}
+
 deploy_foundation() {
   : "${FORGE_RUNNER_DEPLOY_ROLE_ARN:?Set the runner CloudFormation service role ARN}"
   : "${FORGE_TEMPLATE_BUCKET:?Set the regional S3 bucket for nested templates}"
@@ -26,22 +73,27 @@ deploy_foundation() {
 }
 
 deploy_artifacts() {
-  local endpoint worker publisher
-  endpoint=$(output "$foundation" S3EndpointId)
-  worker=$(output "$foundation" WorkerTaskRoleName)
-  publisher=$(output "$foundation" PublisherTaskRoleName)
-  stack_deploy "$cluster-artifacts" artifacts "" "CheckpointEndpointId=$endpoint" \
-    "WorkerRoleName=$worker" "PublisherRoleName=$publisher" --capabilities CAPABILITY_IAM
+  local params=()
+  foundation=$(stack "$cluster-foundation")
+  append_outputs params "$foundation" \
+    CheckpointEndpointId=S3EndpointId \
+    WorkerRoleName=WorkerTaskRoleName \
+    PublisherRoleName=PublisherTaskRoleName
+
+  stack_deploy "$cluster-artifacts" artifacts "" "${params[@]}" --capabilities CAPABILITY_IAM
 }
 
 validate_inputs() {
+  local release_list='^[a-f0-9]{64}(,[a-f0-9]{64})*$'
+  local publication_target='^[0-9]+:[^/:[:space:]]+/[^/:[:space:]]+:[^:[:space:]]+$'
   local image='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+@sha256:[0-9a-f]{64}$'
+
   [[ ${FORGE_WEB_IMAGE_URI:-} =~ $image ]] || die "Invalid FORGE_WEB_IMAGE_URI"
   [[ ${FORGE_WORKER_IMAGE_URI:-} =~ $image ]] || die "Invalid FORGE_WORKER_IMAGE_URI"
   [[ ${FORGE_CERTIFICATE_ARN:-} == arn:aws:acm:"$AWS_REGION":*:certificate/* ]] || die "Invalid FORGE_CERTIFICATE_ARN"
   [[ ${FORGE_DOMAIN_NAME:-} =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]+$ ]] || die "Invalid FORGE_DOMAIN_NAME"
-  [[ ${FORGE_APPROVED_RELEASES:-} =~ ^[a-f0-9]{64}(,[a-f0-9]{64})*$ ]] || die "Invalid FORGE_APPROVED_RELEASES"
-  [[ ${FORGE_PUBLICATION_TARGET:-} =~ ^[0-9]+:[^/:[:space:]]+/[^/:[:space:]]+:[^:[:space:]]+$ ]] || die "Invalid FORGE_PUBLICATION_TARGET"
+  [[ ${FORGE_APPROVED_RELEASES:-} =~ $release_list ]] || die "Invalid FORGE_APPROVED_RELEASES"
+  [[ ${FORGE_PUBLICATION_TARGET:-} =~ $publication_target ]] || die "Invalid FORGE_PUBLICATION_TARGET"
 
   models=${FORGE_MODELS:-opencode:mimo-v2.6-flash}
   models=$(jq -ersR 'split(",") | map(gsub("^\\s+|\\s+$";"")) |
@@ -73,10 +125,8 @@ desired_count() {
 }
 
 prepare_compute() {
-  local artifacts key value hoonify opencode bucket kms
+  local artifacts hoonify opencode web_count worker_count publisher_count
   artifacts=$(stack "$cluster-artifacts")
-  bucket=$(output "$artifacts" CheckpointBucketName)
-  kms=$(output "$artifacts" CheckpointKeyArn)
   hoonify=$(provider_secret hoonify HoonifyApiKeySecretArn)
   opencode=$(provider_secret opencode OpenCodeApiKeySecretArn)
   web_count=$(desired_count WebDesiredCount "${FORGE_WEB_COUNT:-}" 4)
@@ -84,25 +134,38 @@ prepare_compute() {
   publisher_count=$(desired_count PublisherDesiredCount "${FORGE_PUBLISHER_COUNT:-}" 2)
 
   compute_params=(
-    "WebDesiredCount=$web_count" "WorkerDesiredCount=$worker_count" "PublisherDesiredCount=$publisher_count"
-    "EnvironmentName=$env_name" "CertificateArn=$FORGE_CERTIFICATE_ARN"
-    "DomainName=$FORGE_DOMAIN_NAME" "ApprovedRunnerReleases=$FORGE_APPROVED_RELEASES"
-    "WebImageUri=$FORGE_WEB_IMAGE_URI" "WorkerImageUri=$FORGE_WORKER_IMAGE_URI"
-    "CheckpointBucketName=$bucket" "CheckpointKmsKeyArn=$kms"
-    "ModelCatalog=$models" "HoonifyApiKeySecretArn=$hoonify" "OpenCodeApiKeySecretArn=$opencode"
-    "PublicationTarget=$FORGE_PUBLICATION_TARGET" "GithubAppSlug=${FORGE_GITHUB_APP_SLUG:-forge-ai-swe}"
+    "EnvironmentName=$env_name"
+    "DomainName=$FORGE_DOMAIN_NAME"
+    "CertificateArn=$FORGE_CERTIFICATE_ARN"
+    "GithubAppSlug=${FORGE_GITHUB_APP_SLUG:-forge-ai-swe}"
+    "PublicationTarget=$FORGE_PUBLICATION_TARGET"
+    "ApprovedRunnerReleases=$FORGE_APPROVED_RELEASES"
+
+    "WebImageUri=$FORGE_WEB_IMAGE_URI"
+    "WorkerImageUri=$FORGE_WORKER_IMAGE_URI"
+    "WebDesiredCount=$web_count"
+    "WorkerDesiredCount=$worker_count"
+    "PublisherDesiredCount=$publisher_count"
+
+    "ModelCatalog=$models"
+    "HoonifyApiKeySecretArn=$hoonify"
+    "OpenCodeApiKeySecretArn=$opencode"
   )
-  for key in VpcId PublicSubnets AppSubnets AlbSecurityGroupId WebSecurityGroupId \
-      WorkerSecurityGroupId PublisherSecurityGroupId RunnerApiPort NextAuthSecretArn \
-      DatabaseUrlSecretArn GoogleClientIdSecretArn GoogleClientSecretArn GithubAppIdSecretArn \
-      GithubAppPrivateKeySecretArn GithubAppClientIdSecretArn GithubAppClientSecretArn \
-      GithubWebhookSecretArn RunnerCaSecretArn RunnerClientCertSecretArn RunnerClientKeySecretArn \
-      WorkerEd25519KeySecretArn EcsExecutionRoleArn WebTaskRoleArn WorkerTaskRoleArn \
-      PublisherTaskRoleArn MigrationTaskRoleArn; do
-    value=$(output "$foundation" "$key")
-    compute_params+=("${key#Ecs}=$value")
-  done
-  prepare_migration
+
+  append_outputs compute_params "$artifacts" \
+    CheckpointBucketName CheckpointKmsKeyArn=CheckpointKeyArn
+
+  append_outputs compute_params "$foundation" \
+    VpcId PublicSubnets AppSubnets RunnerApiPort \
+    AlbSecurityGroupId WebSecurityGroupId WorkerSecurityGroupId PublisherSecurityGroupId \
+    ExecutionRoleArn=EcsExecutionRoleArn WebTaskRoleArn WorkerTaskRoleArn \
+    PublisherTaskRoleArn MigrationTaskRoleArn
+
+  append_outputs compute_params "$foundation" \
+    NextAuthSecretArn DatabaseUrlSecretArn GoogleClientIdSecretArn GoogleClientSecretArn \
+    GithubAppIdSecretArn GithubAppPrivateKeySecretArn GithubAppClientIdSecretArn \
+    GithubAppClientSecretArn GithubWebhookSecretArn \
+    RunnerCaSecretArn RunnerClientCertSecretArn RunnerClientKeySecretArn WorkerEd25519KeySecretArn
 }
 
 apply_compute() {
@@ -125,8 +188,13 @@ prepare_migration() {
   local subnets group
   subnets=$(output "$foundation" AppSubnets)
   group=$(output "$foundation" MigrationSecurityGroupId)
-  network=$(jq -nc --arg subnets "$subnets" --arg group "$group" \
-    '{awsvpcConfiguration:{subnets:($subnets|split(",")),securityGroups:[$group],assignPublicIp:"DISABLED"}}')
+  network=$(jq -nc --arg subnets "$subnets" --arg group "$group" '
+    {awsvpcConfiguration: {
+      subnets: ($subnets | split(",")),
+      securityGroups: [$group],
+      assignPublicIp: "DISABLED"
+    }}')
+
   if [[ $compute != null ]]; then migration=$(output "$compute" MigrationTaskDefinitionArn); fi
 }
 
@@ -157,51 +225,25 @@ run_migrations() {
 }
 
 deploy_monitoring() {
-  local key value group redis web worker publisher
-  local params=("EnvironmentName=$env_name" "AlarmEmail=${FORGE_ALARM_EMAIL:-}" "AsgName=$cluster-runners")
-  for key in LoadBalancerArnSuffix TargetGroupArnSuffix ClusterName; do
-    value=$(output "$compute" "$key")
-    params+=("$key=$value")
-  done
+  local group redis web worker publisher
+  local params=(
+    "EnvironmentName=$env_name"
+    "AlarmEmail=${FORGE_ALARM_EMAIL:-}"
+    "AsgName=$cluster-runners"
+  )
+  append_outputs params "$compute" LoadBalancerArnSuffix TargetGroupArnSuffix ClusterName
+
   web=$(output "$compute" WebServiceName)
   worker=$(output "$compute" WorkerServiceName)
   publisher=$(output "$compute" PublisherServiceName)
   params+=("ServiceNames=$web,$worker,$publisher")
+
   group=$(output "$compute" RedisReplicationGroupId)
   redis=$(aws elasticache describe-replication-groups --replication-group-id "$group" \
     --query "ReplicationGroups[0].MemberClusters[0]" --output text)
   require_value RedisClusterId "$redis"
   params+=("RedisClusterId=$redis")
   stack_deploy "$cluster-monitoring" monitoring "$role" "${params[@]}"
-}
-
-main() {
-  local target=${1:-all}
-  env_name=${FORGE_ENV:-staging}
-  [[ $env_name =~ ^[a-z][a-z0-9-]{0,20}$ ]] || die "Invalid FORGE_ENV"
-  cluster="forge-$env_name"
-  case "$target" in
-    foundation) shift; deploy_foundation "$@"; return ;;
-    artifacts) foundation=$(stack "$cluster-foundation"); deploy_artifacts; return ;;
-    compute|validate|all) validate_inputs ;;
-    monitoring) ;;
-    *) die "Usage: $0 [foundation|artifacts|compute|monitoring|all|validate]" ;;
-  esac
-
-  foundation=$(stack "$cluster-foundation")
-  role=$(output "$foundation" CloudFormationDeployRoleArn)
-  compute=$(stack "$cluster-compute" optional)
-
-  if [[ $target != monitoring ]]; then
-    prepare_compute
-    if [[ $target == validate ]]; then
-      echo "Validated inputs for $cluster-compute"
-      return
-    fi
-    deploy_compute
-  fi
-  if [[ $target == all ]]; then compute=$(stack "$cluster-compute"); fi
-  if [[ $target == all || $target == monitoring ]]; then deploy_monitoring; fi
 }
 
 main "$@"

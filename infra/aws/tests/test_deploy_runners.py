@@ -154,6 +154,13 @@ class DeployRunnersTests(unittest.TestCase):
 
     def test_initial_stack_creates_bucket_before_launch(self):
         ops = self.deploy("new", old=0)
+        deploy = self.calls[ops.index("deploy")]
+        self.assertIn("RunnerRoleName=fixture", deploy)
+        self.assertIn("RunnerTlsCaSecretArn=fixture", deploy)
+        release = json.loads((AWS / "staging-runner-release.json").read_text())
+        for key, value in release.items():
+            if key != "ApprovedRunnerRelease":
+                self.assertIn(f"{key}={value}", deploy)
         self.assertLess(ops.index("deploy"), ops.index("cp"))
         self.assertLess(ops.index("cp"), ops.index("set-desired-capacity"))
         self.assertNotIn("drain", ops)

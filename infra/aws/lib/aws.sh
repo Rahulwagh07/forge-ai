@@ -38,6 +38,18 @@ output() {
   ' <<<"$1"
 }
 
+# A parameter can use the output name directly or specify Parameter=Output.
+append_outputs() {
+  local -n destination=$1
+  local source_stack=$2 mapping value
+  shift 2
+
+  for mapping in "$@"; do
+    value=$(output "$source_stack" "${mapping#*=}")
+    destination+=("${mapping%%=*}=$value")
+  done
+}
+
 stack_deploy() {
   local name=$1 template=$2 role=$3
   shift 3
