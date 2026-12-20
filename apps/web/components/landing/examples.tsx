@@ -85,7 +85,7 @@ export function Examples() {
             </h2>
           </div>
         </Reveal>
-        <div className="flex w-[calc(100%+3rem)] gap-10 overflow-x-auto pr-12 [scrollbar-width:none] max-md:w-[calc(100%+2rem)] max-md:pr-8">
+        <div className="flex w-[calc(100%+2.5rem)] gap-10 overflow-x-auto pr-12 [scrollbar-width:none] max-md:w-[calc(100%+2rem)] max-md:pr-8">
           {EXAMPLES.map((example, index) => (
             <Reveal
               key={example.req}
@@ -94,7 +94,7 @@ export function Examples() {
             >
               <article className="flex min-h-[25rem] h-full flex-col rounded border border-brand-surface bg-brand-background p-5">
                 <div
-                  className={`h-60 shrink-0 rounded bg-cover bg-center ${example.kind === 'bug' ? "bg-[url('/landing/media/example-1.png')]" : example.kind === 'feature' ? "bg-[url('/landing/media/example-2.png')]" : "bg-[url('/landing/media/example-3.png')]"}`}
+                  className={`aspect-[13/10] w-full shrink-0 rounded bg-cover bg-center ${example.kind === 'bug' ? "bg-[url('/landing/media/example-1.png')]" : example.kind === 'feature' ? "bg-[url('/landing/media/example-2.png')]" : "bg-[url('/landing/media/example-3.png')]"}`}
                 />
                 <span className="mt-5 inline-flex w-fit items-center gap-2 rounded-full border border-brand-border px-2 py-1 text-xs tracking-[0.08em] text-brand-text-muted">
                   <span className="text-brand-accent-strong">

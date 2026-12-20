@@ -37,8 +37,8 @@ export function Control() {
       id="control"
       aria-labelledby="control-h"
     >
-      <div className="grid w-full max-w-7xl items-start gap-12 px-10 py-[var(--brand-section-space)] max-md:px-8 max-md:py-16 lg:grid-cols-2 lg:gap-16">
-        <Reveal>
+      <div className="grid w-full max-w-7xl grid-cols-1 items-start gap-12 px-10 py-[var(--brand-section-space)] max-md:px-8 max-md:py-16 lg:grid-cols-2 lg:gap-16">
+        <Reveal className="min-w-0">
           <span className="text-sm text-brand-text-muted">Control</span>
           <h2
             className="mt-3 max-w-[12em] font-[var(--font-marketing)] text-4xl font-normal leading-tight tracking-tight max-md:text-3xl"
@@ -62,9 +62,9 @@ export function Control() {
           </ul>
         </Reveal>
 
-        <Reveal delay={100}>
-          <div className="flex aspect-[6/5] flex-col justify-center rounded bg-brand-border p-10 max-md:p-6">
-            <div className="mx-auto flex min-h-[20rem] w-full max-w-sm flex-col justify-center rounded bg-brand-background p-6 max-md:p-5">
+        <Reveal delay={100} className="min-w-0">
+          <div className="flex aspect-[6/5] flex-col justify-center rounded bg-brand-border p-10 max-md:aspect-auto max-md:p-6">
+            <div className="mx-auto flex min-h-[20rem] w-full min-w-0 max-w-sm flex-col justify-center rounded bg-brand-background p-6 max-md:p-5">
               <ul className="flex flex-col gap-7">
                 {SESSIONS.map((session) => (
                   <li key={session.id} className="flex items-center gap-3">
