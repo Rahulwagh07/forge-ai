@@ -1,23 +1,38 @@
-![Forge](docs/hero.png)
+# Forge
 
-Forge is an autonomous software engineer. You can ask questions about your code, run agents that will fix issues or build features, and have them create PRs. Basically, an engineer for you that will work for you.
+Forge is a coding agent that works in your repository. It reads the code, plans the change, edits files, runs the tests and hands you a pull request. Every run gets its own Firecracker VM.
 
-## Features
+## What it does
 
-- Ask questions about your code and get answers without changing anything
-- Hand off an issue or a feature idea and let the agent do the work
-- Every finished run pushes a branch and opens a pull request for review
-- Steer mid-run, pause, and resume sessions when plans change
-- Watch everything stream in live: tool calls, code diffs, and every file the agent touches
-- Each session runs in its own sandbox, isolated from your machine
-
-## How it works
-
-- Connect a GitHub repo and start a session. Ask a question or describe the issue or feature.
-- The agent works in an isolated sandbox where it reads code, runs commands, and edits files.
-- You watch progress live and steer mid-run if it drifts off course.
-- When the work is done, your branch is pushed and a pull request is opened for review.
+- Ask mode answers questions without changing files.
+- Agent mode edits code, runs commands and tests, and fixes failures.
+- Run several sessions on the same repo from any branch.
+- Watch tool calls, diffs and status updates live.
+- Steer a run, stop it, or resume later from a saved workspace checkpoint.
+- Approve the final diff before Forge pushes a branch and opens a PR.
+- Each session runs in its own Firecracker VM.
 
 ## Architecture
 
-![Architecture](docs/architecture.png)
+![Forge architecture](docs/architecture.png)
+
+Forge runs three services on ECS Fargate: a Next.js web app, a worker and a publisher. Each session runs in a Firecracker VM on an EC2 runner. The guest has no network, so the worker fetches the repo and sends files over vsock. Checkpoints go to encrypted S3 storage.
+
+## Setup
+
+Local setup is in [docs/setup.md](docs/setup.md).
+
+## Deploy
+
+Forge runs on AWS with CloudFormation. A new deployment needs its own Firecracker guest release, runner AMI and release pins. See [infra/aws/README.md](infra/aws/README.md) for setup.
+
+## Docs
+
+- [Local setup](docs/setup.md)
+- [AWS deployment](infra/aws/README.md)
+- [Firecracker releases](services/firecracker/ami/README.md)
+- [Sandbox providers](packages/sandbox/README.md)
+- [Worker](apps/worker/README.md)
+- [Web app](apps/web/README.md)
+- [Database](packages/db/README.md)
+- [Agent loop](packages/agent-core/README.md)

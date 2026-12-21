@@ -9,6 +9,14 @@ import unittest
 
 
 AWS = Path(__file__).resolve().parents[1]
+GUEST_PARAMS = {
+    "GuestBucketName": ("FORGE_GUEST_BUCKET_NAME", "forge-guest-bucket"),
+    "GuestBucketOwner": ("FORGE_GUEST_BUCKET_OWNER", "123456789012"),
+    "GuestKmsKeyArn": (
+        "FORGE_GUEST_KMS_KEY_ARN",
+        "arn:aws:kms:ap-southeast-2:123456789012:key/00000000-0000-0000-0000-000000000000",
+    ),
+}
 MOCK_AWS = r'''#!/usr/bin/env python3
 import json
 import os
@@ -85,7 +93,7 @@ fi
 
 
 class DeployRunnersTests(unittest.TestCase):
-    def deploy(self, scenario="existing", old=1, current=0, desired=1, success=True):
+    def deploy(self, scenario="existing", old=1, current=0, desired=1, success=True, env=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for tool, contents in (("aws", MOCK_AWS), ("docker", MOCK_DOCKER)):
@@ -107,13 +115,17 @@ class DeployRunnersTests(unittest.TestCase):
                     "FORGE_RUNNER_ENROLLMENT_TIMEOUT_SECONDS": "2",
                     "FORGE_RUNNER_DRAIN_TIMEOUT_SECONDS": "0",
                     "EXPECTED_RELEASE": release["ApprovedRunnerRelease"],
+                    **{name: value for name, value in GUEST_PARAMS.values()},
+                    **(env or {}),
                 }, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode == 0, success, result.stderr)
             if success:
                 self.assertIn("approved release enrolled", result.stdout)
                 self.assertEqual(list(json.loads(state.read_text())["hosts"].values()), ["2"] * desired)
-            self.calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+            calls = root / "calls"
+            self.calls = ([json.loads(line) for line in calls.read_text().splitlines()]
+                          if calls.exists() else [])
             return [call[1] for call in self.calls]
 
     def test_replacements_enroll_before_each_drain(self):
@@ -170,9 +182,15 @@ class DeployRunnersTests(unittest.TestCase):
         for key, value in release.items():
             if key != "ApprovedRunnerRelease":
                 self.assertIn(f"{key}={value}", deploy)
+        for key, (_, value) in GUEST_PARAMS.items():
+            self.assertIn(f"{key}={value}", deploy)
         self.assertLess(ops.index("deploy"), ops.index("cp"))
         self.assertLess(ops.index("cp"), ops.index("set-desired-capacity"))
         self.assertNotIn("drain", ops)
+
+    def test_guest_settings_are_required(self):
+        ops = self.deploy(env={"FORGE_GUEST_KMS_KEY_ARN": ""}, success=False)
+        self.assertEqual(ops, [])
 
     def test_existing_empty_fleet(self):
         ops = self.deploy(old=0)

@@ -1,15 +1,11 @@
 # agent-core
 
-To install dependencies:
+The agent loop the worker runs. It handles prompts, model calls, tool execution, retries, guards and context compaction.
 
-```bash
-bun install
-```
+## Models
 
-To run:
+Routes come from `FORGE_MODELS` in `provider:model` form. Set the API key for each provider you configure.
 
-```bash
-bun run index.ts
-```
+## Tools
 
-This project was created using `bun init` in bun v1.3.14. [Bun](https://bun.com) is a fast all-in-one JavaScript runtime.
+`readFile`, `editFile`, `writeFile`, `grep`, `find`, `listDir`, `runCommand`, `commitAndOpenPR` and `finishSession`. Ask mode runs read-only. Agent mode can write inside the sandbox.

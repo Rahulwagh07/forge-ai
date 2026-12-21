@@ -1,31 +1,59 @@
-# Forge AWS Infrastructure
+# AWS deployment
 
-Forge runs the web app, worker and publisher on ECS Fargate. EC2 instances run Firecracker sandboxes.
+Forge runs web, worker and publisher on ECS Fargate. Session sandboxes run on EC2 hosts in an Auto Scaling group using Firecracker. CloudFormation creates the network, IAM roles, secrets, storage, services and monitoring.
 
-## One-time setup
+## First setup
 
-1. Sign in to AWS and export these variables in your shell. Replace the placeholders with your staging values.
+Sign in to AWS and export:
 
-   ```bash
-   export AWS_REGION=ap-southeast-2
-   export FORGE_AVAILABILITY_ZONES=ap-southeast-2a,ap-southeast-2b
-   export FORGE_TEMPLATE_BUCKET="<existing S3 bucket name>"
-   export FORGE_GITHUB_REPOSITORY="<owner/repo>"
-   export FORGE_RUNNER_DEPLOY_ROLE_ARN="<CloudFormation service role ARN for runners>"
-   ```
+```bash
+export AWS_REGION=ap-southeast-2
+export FORGE_AVAILABILITY_ZONES=ap-southeast-2a,ap-southeast-2b
+export FORGE_TEMPLATE_BUCKET="<existing S3 bucket>"
+export FORGE_GITHUB_REPOSITORY="<owner/repo>"
+export FORGE_RUNNER_DEPLOY_ROLE_ARN="<CloudFormation role ARN for runners>"
+```
 
-2. From the repository root, create the network, IAM roles and secrets, then the storage and image repository.
+From the repo root:
 
-   ```bash
-   bash infra/aws/deploy-staging.sh foundation
-   bash infra/aws/deploy-staging.sh artifacts
-   ```
+```bash
+bash infra/aws/deploy-staging.sh foundation
+bash infra/aws/deploy-staging.sh artifacts
+```
 
-3. In AWS Secrets Manager, fill in the [required secrets](templates/secrets.yaml) under `forge/staging/`.
-4. In GitHub, open **Settings > Environments > staging**. Set `FORGE_DEPLOY_ROLE_ARN` to the foundation stack's `GithubDeployRoleArn` output. Add `FORGE_DOMAIN_NAME`, `FORGE_CERTIFICATE_ARN` and `FORGE_PUBLICATION_TARGET` (`repoId:owner/repo:branch`).
+Fill in the secrets in Secrets Manager under `forge/<env>/`. `templates/secrets.yaml` lists them.
+
+## GitHub variables
+
+Set these as repository variables under Settings > Secrets and variables > Actions > Variables:
+
+| Variable                   | Value                                                  |
+| -------------------------- | ------------------------------------------------------ |
+| `FORGE_DEPLOY_ROLE_ARN`    | `GithubDeployRoleArn` output from the foundation stack |
+| `FORGE_AWS_REGION`         | `ap-southeast-2`                                       |
+| `FORGE_DOMAIN_NAME`        | public hostname for the web app                        |
+| `FORGE_CERTIFICATE_ARN`    | ACM certificate ARN for that domain                    |
+| `FORGE_PUBLICATION_TARGET` | `repoId:owner/repo:branch`                             |
+| `FORGE_GUEST_BUCKET_NAME`  | bucket holding the guest images                        |
+| `FORGE_GUEST_BUCKET_OWNER` | AWS account id that owns the bucket                    |
+| `FORGE_GUEST_KMS_KEY_ARN`  | KMS key ARN for the guest images                       |
+| `FORGE_APPROVED_RELEASES`  | your `ApprovedRunnerRelease` digest                    |
+| `FORGE_ALARM_EMAIL`        | email for CloudWatch alarms                            |
+
+## Runner release
+
+`infra/aws/staging-runner-release.json` pins the guest release and runner AMI for this deployment. On a new AWS account those values belong to the original builder. Build your own guest release and AMI with [services/firecracker/ami](../../services/firecracker/ami/README.md), replace every field in the file, and set `FORGE_APPROVED_RELEASES` to your new `ApprovedRunnerRelease` digest.
 
 ## Deploy
 
-Push to `main`. [GitHub Actions](../../.github/workflows/deploy.yml) builds or reuses the web and worker images, runs database migrations, updates ECS and CloudWatch, then deploys the [pinned runner release](staging-runner-release.json).
+Push to `main` starts `.github/workflows/deploy.yml`. It builds new web and worker container images, pushes them to ECR, runs database migrations, and updates the ECS services (web, worker and publisher) and their CloudWatch alarms.
 
-If the runner archive is missing on the first deployment, run `FORGE_RUNNER_ARCHIVE=/path/to/forge-runner-bin.tar.gz bash infra/aws/deploy-runners.sh` with the matching archive, then retry the failed job.
+Then it rolls the runner fleet. The runner job reads the AMI, instance type and guest release details from `staging-runner-release.json`, updates the runners stack, and replaces EC2 instances one at a time. Each new instance has to boot and enroll that exact release before the old one is drained and removed.
+
+If the runner archive is missing on the first deploy, export `FORGE_GUEST_BUCKET_NAME`, `FORGE_GUEST_BUCKET_OWNER` and `FORGE_GUEST_KMS_KEY_ARN` and run:
+
+```bash
+FORGE_RUNNER_ARCHIVE=/path/to/forge-runner-bin.tar.gz bash infra/aws/deploy-runners.sh
+```
+
+Then retry the failed job.

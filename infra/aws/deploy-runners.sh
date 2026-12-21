@@ -56,9 +56,6 @@ load_release() {
       AmiId: (.AmiId | identifier),
       InstanceType: (.InstanceType | identifier),
       RunnerBinSha256: (.RunnerBinSha256 // "" | checked("^$|^[0-9a-f]{64}$")),
-      GuestBucketName: (.GuestBucketName | identifier),
-      GuestBucketOwner: (.GuestBucketOwner | checked("^[0-9]{12}$")),
-      GuestKmsKeyArn: (.GuestKmsKeyArn | identifier),
       GuestManifestVersion: (.GuestManifestVersion | identifier),
       GuestSignatureVersion: (.GuestSignatureVersion | identifier),
       GuestDigest: (.GuestDigest | digest),
@@ -69,6 +66,15 @@ load_release() {
   ' "$release") || die "Invalid runner release: $release"
 
   mapfile -t params <<<"$fields"
+
+  local bucket=${FORGE_GUEST_BUCKET_NAME:-}
+  local owner=${FORGE_GUEST_BUCKET_OWNER:-}
+  local kms=${FORGE_GUEST_KMS_KEY_ARN:-}
+  [[ $bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]] || die "Invalid FORGE_GUEST_BUCKET_NAME"
+  [[ $owner =~ ^[0-9]{12}$ ]] || die "Invalid FORGE_GUEST_BUCKET_OWNER"
+  [[ $kms =~ ^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$ ]] || die "Invalid FORGE_GUEST_KMS_KEY_ARN"
+  params+=("GuestBucketName=$bucket" "GuestBucketOwner=$owner" "GuestKmsKeyArn=$kms")
+
   env_name=$(jq -r .EnvironmentName "$release")
   binary=$(jq -r '.RunnerBinSha256 // ""' "$release")
   expected=$(jq -er '.ApprovedRunnerRelease | select(test("^[0-9a-f]{64}$"))' "$release") ||

@@ -93,4 +93,7 @@ jobs:
         env:
           FORGE_RUNNER_DEPLOY_ROLE_ARN: ${{ needs.deploy.outputs.runner_cfn_role }}
           FORGE_RUNNER_COUNT: ${{ needs.deploy.outputs.runner_count }}
+          FORGE_GUEST_BUCKET_NAME: ${{ vars.FORGE_GUEST_BUCKET_NAME }}
+          FORGE_GUEST_BUCKET_OWNER: ${{ vars.FORGE_GUEST_BUCKET_OWNER }}
+          FORGE_GUEST_KMS_KEY_ARN: ${{ vars.FORGE_GUEST_KMS_KEY_ARN }}
         run: bash infra/aws/deploy-runners.sh
