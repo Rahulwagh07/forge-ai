@@ -2,6 +2,8 @@
 
 Forge is a coding agent that works in your repository. It reads the code, plans the change, edits files, runs the tests and hands you a pull request. Every run gets its own Firecracker VM.
 
+![Forge workspace showing an agent session, its diff and a draft pull request review](docs/hero-dark.png)
+
 ## What it does
 
 - Ask mode answers questions without changing files.
