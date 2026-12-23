@@ -251,12 +251,18 @@ export function WorkspaceLayout({
               : status === 'PAUSED'
                 ? 'Paused'
                 : null))
+  const sessionMeta = (
+    <span
+      className="flex min-w-0 items-center gap-2 px-1.5 py-0.5 text-xs text-muted-foreground"
+      role="status"
+      title={modelLabel}
+    >
+      <span className="min-w-0 truncate font-medium">{modelLabel}</span>
+      {label ? <span className="shrink-0">{label}</span> : null}
+    </span>
+  )
   const progress = (
-    <div className="flex items-center gap-3 px-4 text-xs text-muted-foreground" role="status">
-      <span className="min-w-0 truncate font-medium" title={modelLabel}>
-        {modelLabel}
-      </span>
-      {label ? <span>{label}</span> : null}
+    <div className="flex items-center gap-3 px-4 text-xs text-muted-foreground">
       {workspace.savedAt ? (
         <time dateTime={workspace.savedAt}>
           Checkpoint saved {new Date(workspace.savedAt).toLocaleTimeString()}
@@ -357,6 +363,7 @@ export function WorkspaceLayout({
               status={status}
               onSend={handleSend}
               onStop={handleStop}
+              controls={sessionMeta}
               allowCompleted
               autoFocus
               placeholder="Ask a question"
@@ -414,6 +421,7 @@ export function WorkspaceLayout({
                 status={status}
                 onSend={handleSend}
                 onStop={handleStop}
+                controls={sessionMeta}
                 allowCompleted
                 autoFocus
               />

@@ -12,6 +12,7 @@ import type {
   ToolCallData,
 } from '@/lib/types'
 import { cleanPrTitle } from '@/lib/session-chat'
+import { stripChannelMarkers } from '@/lib/model-text'
 import { parsePullRequestUrl } from '@/lib/pull-request'
 import { sessionStreamUrl } from '@/lib/api'
 import { ERROR_PREVIEW_LENGTH } from '@/lib/constants'
@@ -138,26 +139,29 @@ export function useSessionStream(
             if (stream && stream.n === data.stepNumber) {
               const provisional = stream.id
               stream = null
-              const finalText = step.text ?? ''
+              const finalText = stripChannelMarkers(step.text ?? '')
               const toolCalls = step.toolCalls ?? []
               handlers.setItems((previous) => [
-                ...previous.map((item) =>
-                  item.id === provisional
-                    ? {
-                        ...item,
-                        text: finalText || item.text,
-                        isThinking: false,
-                        durationMs: step.durationMs,
-                      }
-                    : item,
-                ),
+                ...previous
+                  .map((item) =>
+                    item.id === provisional
+                      ? {
+                          ...item,
+                          ...(typeof step.text === 'string' ? { text: finalText } : {}),
+                          isThinking: false,
+                          durationMs: step.durationMs,
+                        }
+                      : item,
+                  )
+                  .filter((item) => item.id !== provisional || Boolean(item.text?.trim())),
                 ...toolCalls.map(toToolItem),
               ])
               return
             }
+            const text = stripChannelMarkers(step.text ?? '')
             handlers.setItems((previous) => [
               ...previous,
-              ...(step.text
+              ...(text.trim()
                 ? [
                     {
                       id: `sse-${handlers.genId()}-thought`,
@@ -166,7 +170,7 @@ export function useSessionStream(
                       isThinking: false,
                       durationMs: step.durationMs,
                       createdAt: new Date().toISOString(),
-                      text: step.text,
+                      text,
                     },
                   ]
                 : []),

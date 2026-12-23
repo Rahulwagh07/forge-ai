@@ -1,6 +1,7 @@
 'use client'
 
 import ReactMarkdown, { type Components } from 'react-markdown'
+import { stripChannelMarkers } from '@/lib/model-text'
 
 const components: Components = {
   a: ({ node: _node, children, ...props }) => (
@@ -38,9 +39,11 @@ const components: Components = {
 }
 
 export function MessageContent({ text }: { text: string }) {
+  const content = stripChannelMarkers(text)
+  if (!content.trim()) return null
   return (
     <div className="space-y-3 break-words">
-      <ReactMarkdown components={components}>{text}</ReactMarkdown>
+      <ReactMarkdown components={components}>{content}</ReactMarkdown>
     </div>
   )
 }

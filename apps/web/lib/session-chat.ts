@@ -5,6 +5,7 @@ import type {
   TerminalChunk,
   TerminalEntry,
 } from '@/lib/types'
+import { stripChannelMarkers } from '@/lib/model-text'
 
 export function cleanPrTitle(title: string): string {
   return title.replace(/^Agent session:\s*/i, '').trim()
@@ -72,19 +73,22 @@ export function initialChatItems(
         createdAt: step.createdAt,
       })
     } else if (step.type === 'THOUGHT') {
+      const text = stripChannelMarkers('text' in content ? (content.text ?? '') : '')
+      if (!text.trim()) continue
       items.push({
         id,
         role: 'assistant',
         kind: 'thought',
-        text: 'text' in content ? (content.text ?? '') : '',
+        text,
         durationMs: 'durationMs' in content ? content.durationMs : undefined,
         createdAt: step.createdAt,
       })
     } else if (step.type === 'TOOL_CALL') {
       const calls = 'toolCalls' in content ? content.toolCalls : undefined
       const call = calls?.[0]
-      const text = 'text' in content ? content.text : undefined
-      if (typeof text === 'string' && text.trim()) {
+      const rawText = 'text' in content ? content.text : undefined
+      const text = typeof rawText === 'string' ? stripChannelMarkers(rawText) : undefined
+      if (text?.trim()) {
         items.push({
           id: `${id}-thought`,
           role: 'assistant',

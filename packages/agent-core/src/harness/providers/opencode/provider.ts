@@ -9,6 +9,7 @@ import {
 } from '../../../constants.ts'
 import type { AgentMessage, LLMProvider, ProviderResponse, ToolDefinition } from '../../provider.ts'
 import { ProviderError } from '../../provider.ts'
+import { ChannelMarkerFilter } from './channels.ts'
 import { toProviderError } from './errors.ts'
 import {
   convertAgentMessage,
@@ -78,6 +79,16 @@ export class ChatCompletionsProvider implements LLMProvider {
           let finishReason: string | null = null
           let usage: ProviderResponse['usage']
           const toolAcc = new Map<number, { id: string; name: string; args: string }>()
+          const channelFilter = new ChannelMarkerFilter()
+          const emitText = (chunk: string) => {
+            const filtered = channelFilter.push(chunk)
+            if (!filtered) return
+            text += filtered
+            if (onToken) {
+              emittedText = true
+              onToken(filtered)
+            }
+          }
 
           for await (const chunk of stream) {
             if (chunk.usage) {
@@ -91,13 +102,7 @@ export class ChatCompletionsProvider implements LLMProvider {
             if (!choice) continue
             if (choice.finish_reason) finishReason = choice.finish_reason
             const delta = choice.delta
-            if (delta?.content) {
-              text += delta.content
-              if (onToken) {
-                emittedText = true
-                onToken(delta.content)
-              }
-            }
+            if (delta?.content) emitText(delta.content)
             for (const tc of delta?.tool_calls ?? []) {
               const prev = toolAcc.get(tc.index) ?? { id: '', name: '', args: '' }
               if (tc.id) prev.id = tc.id
@@ -107,6 +112,14 @@ export class ChatCompletionsProvider implements LLMProvider {
             }
           }
 
+          const trailing = channelFilter.flush()
+          if (trailing) {
+            text += trailing
+            if (onToken) {
+              emittedText = true
+              onToken(trailing)
+            }
+          }
           if (finishReason === null) {
             throw new ProviderError('server', 'Model response closed before completion')
           }
