@@ -17,3 +17,7 @@ export const createSessionSchema = z.object({
 export const sessionListQuerySchema = z.object({
   q: z.string().trim().max(200).optional(),
 })
+
+export const updateSessionSchema = z.object({
+  pinned: z.boolean(),
+})

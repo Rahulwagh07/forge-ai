@@ -18,10 +18,9 @@ test('deleting a session from its sidebar menu removes it from the list and stay
     await expect(row).toBeVisible()
   })
 
-  await test.step('the user opens the row menu and chooses Delete', async () => {
+  await test.step('the user deletes the session from its row actions', async () => {
     await row.hover()
-    await row.getByTitle('More options').click()
-    await page.getByRole('menuitem', { name: 'Delete' }).click()
+    await row.getByTitle('Delete session').click()
   })
 
   await test.step('the app returns to the home page without the session', async () => {

@@ -47,6 +47,7 @@ export default async function RootLayout({
               prompt: true,
               createdAt: true,
               status: true,
+              pinnedAt: true,
               repo: { select: { fullName: true } },
             },
           })
@@ -56,6 +57,8 @@ export default async function RootLayout({
         prompt: s.prompt,
         createdAt: s.createdAt.toISOString(),
         status: s.status,
+        pinned: s.pinnedAt !== null,
+        pinnedAt: s.pinnedAt?.toISOString() ?? null,
         repoFullName: s.repo?.fullName,
       }))
     : []

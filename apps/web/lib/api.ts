@@ -7,6 +7,8 @@ export type SessionSummary = {
   createdAt: string
   status: string
   repoFullName?: string
+  pinned: boolean
+  pinnedAt?: string | null
 }
 
 type RequeueResult = { sessionId: string; status: string; queued: boolean }
@@ -85,6 +87,17 @@ export function stopSession(sessionId: string): Promise<{ status: string }> {
 
 export function deleteSession(sessionId: string): Promise<void> {
   return request(`${API.sessions}/${sessionId}`, { method: 'DELETE' })
+}
+
+export function pinSession(
+  sessionId: string,
+  pinned: boolean,
+): Promise<{ sessionId: string; pinned: boolean; pinnedAt: string | null }> {
+  return request(`${API.sessions}/${sessionId}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    data: { pinned },
+  })
 }
 
 export function wakeSession(sessionId: string): Promise<RequeueResult> {

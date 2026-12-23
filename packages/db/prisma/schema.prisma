@@ -142,6 +142,7 @@ model Session {
   repoId         String
   repo           Repo          @relation(fields: [repoId], references: [id])
   createdAt      DateTime      @default(now())
+  pinnedAt       DateTime?
   lastActiveAt   DateTime      @default(now())
   completedAt    DateTime?
   generation     Int           @default(0)

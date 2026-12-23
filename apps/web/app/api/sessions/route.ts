@@ -38,6 +38,7 @@ export async function GET(request: NextRequest) {
       prompt: true,
       createdAt: true,
       status: true,
+      pinnedAt: true,
       repo: { select: { fullName: true } },
     },
   })
@@ -46,6 +47,8 @@ export async function GET(request: NextRequest) {
     sessions: sessions.map(({ repo, ...s }) => ({
       ...s,
       createdAt: s.createdAt.toISOString(),
+      pinned: s.pinnedAt !== null,
+      pinnedAt: s.pinnedAt?.toISOString() ?? null,
       repoFullName: repo.fullName,
     })),
   })

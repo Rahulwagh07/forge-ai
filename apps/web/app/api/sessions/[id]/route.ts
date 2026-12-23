@@ -1,9 +1,45 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { prisma } from '@repo/db'
-import { lockOwnedSession, requireUser } from '@/lib/auth-guards'
+import { lockOwnedSession, requireOwnedSession, requireUser } from '@/lib/auth-guards'
 import { log } from '@/lib/log'
-import { parseParams } from '@/lib/validation'
+import { parseBody, parseParams } from '@/lib/validation'
 import { idParamSchema } from '@/lib/schemas/common'
+import { updateSessionSchema } from '@/lib/schemas/sessions'
+
+export async function PATCH(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
+  const { id: sessionId } = await params
+
+  const parsedParams = parseParams({ id: sessionId }, idParamSchema)
+  if ('error' in parsedParams) return parsedParams.error
+
+  const user = await requireUser('session-write')
+  if ('error' in user) return user.error
+
+  const parsed = await parseBody(request, updateSessionSchema)
+  if ('error' in parsed) return parsed.error
+
+  const owned = await requireOwnedSession(sessionId, user.data.userId, { id: true })
+  if ('error' in owned) return owned.error
+
+  try {
+    const updated = await prisma.session.update({
+      where: { id: sessionId },
+      data: { pinnedAt: parsed.data.pinned ? new Date() : null },
+      select: { pinnedAt: true },
+    })
+    return NextResponse.json({
+      sessionId,
+      pinned: updated.pinnedAt !== null,
+      pinnedAt: updated.pinnedAt?.toISOString() ?? null,
+    })
+  } catch (error) {
+    log.error('failed to update session', {
+      sessionId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return NextResponse.json({ error: 'Failed to update session' }, { status: 500 })
+  }
+}
 
 export async function DELETE(
   _request: NextRequest,
