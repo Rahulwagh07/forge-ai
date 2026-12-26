@@ -4,8 +4,14 @@ configDotenv()
 import { PrismaClient } from './generated/prisma/client'
 import { PrismaPg } from '@prisma/adapter-pg'
 
+const poolMax = Number(process.env.FORGE_DB_POOL_MAX ?? 10)
+if (!Number.isInteger(poolMax) || poolMax < 1 || poolMax > 64)
+  throw new Error('FORGE_DB_POOL_MAX must be an integer from 1 to 64')
+
 const adapter = new PrismaPg({
   connectionString: process.env.DATABASE_URL!,
+  max: poolMax,
+  connectionTimeoutMillis: 10_000,
 })
 
 const measureQueries = process.env.NODE_ENV !== 'production' && process.env.FORGE_MEASURE_DB === '1'
