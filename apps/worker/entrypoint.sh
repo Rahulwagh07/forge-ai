@@ -34,6 +34,7 @@ if [ -n "${FORGE_FIRECRACKER_CONFIG:-}" ]; then
     --arg region "$FORGE_FLEET_REGION" \
     --arg cli "$FORGE_AWS_CLI" \
     --argjson port "$FORGE_FLEET_PORT" \
+    --argjson slots "${FORGE_MAX_SANDBOXES_PER_RUNNER:-1}" \
     --arg filter "Name=${FORGE_FLEET_TAG_KEY},Values=${FORGE_FLEET_TAG_VALUE}" \
     --arg ca "$RUN/ca.pem" \
     --arg cert "$RUN/cert.pem" \
@@ -42,7 +43,7 @@ if [ -n "${FORGE_FIRECRACKER_CONFIG:-}" ]; then
     --arg releases "$FORGE_APPROVED_RELEASES" \
     --argjson checkpoints "$(s3_store)" \
     '{
-      fleet: {account:$account, region:$region, awsCli:$cli, port:$port,
+      fleet: {account:$account, region:$region, awsCli:$cli, port:$port, maxSandboxesPerRunner:$slots,
               instanceFilters:[$filter]},
       tls: {caFile:$ca, certFile:$cert, keyFile:$key},
       workerKeyFile: $workerKey,

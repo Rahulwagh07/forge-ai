@@ -386,6 +386,7 @@ impl Helper {
         paths: &Paths,
         deadline: Deadline,
     ) -> io::Result<()> {
+        let started = Instant::now();
         let limits = Limits::new(paths.cgroup.clone(), intent.resources, &self.io_device);
         limits.prepare()?;
         let root = paths.jail.join("root");
@@ -406,6 +407,7 @@ impl Helper {
                 artifact.stage(&destination, limit, 0o444, deadline.local()?)?;
             }
         }
+        let filesystem_ready = Instant::now();
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -420,6 +422,7 @@ impl Helper {
             ]),
             deadline,
         )?;
+        let network_ready = Instant::now();
 
         fs::create_dir(&paths.guard_cgroup)?;
         fs::write(paths.guard_cgroup.join("pids.max"), "2")?;
@@ -539,10 +542,24 @@ impl Helper {
             &json!({ "action_type": "InstanceStart" }),
             deadline.local()?,
         )?;
+        let guest_started = Instant::now();
         loop {
             ensure_live(&process)?;
             match wire::probe(&root.join(VSOCK_SOCKET), deadline.local()?) {
-                Ok(()) => return verify_seccomp(pid),
+                Ok(()) => {
+                    verify_seccomp(pid)?;
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "firecracker_boot",
+                            "filesystem_ms": (filesystem_ready - started).as_secs_f64() * 1000.0,
+                            "network_ms": (network_ready - filesystem_ready).as_secs_f64() * 1000.0,
+                            "vmm_ms": (guest_started - network_ready).as_secs_f64() * 1000.0,
+                            "guest_ready_ms": guest_started.elapsed().as_secs_f64() * 1000.0,
+                        })
+                    );
+                    return Ok(());
+                }
                 Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
                 Err(_) => pause(deadline.local()?)?,
             }

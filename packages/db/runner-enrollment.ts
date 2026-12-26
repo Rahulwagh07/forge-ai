@@ -143,7 +143,15 @@ export async function runnerSlotAvailable(
 
 export async function readRunnerDemand() {
   const [sample] = await prisma.$queryRaw<
-    { eligibleOwners: number; oldestWaitSeconds: number; freeSlots: number; slotDeficit: number }[]
+    {
+      queueDepth: number
+      eligibleOwners: number
+      oldestWaitSeconds: number
+      activeSandboxes: number
+      reservedSlots: number
+      freeSlots: number
+      slotDeficit: number
+    }[]
   >`
     WITH eligible AS (
       SELECT count(DISTINCT s."userId")::int AS owners,
@@ -170,7 +178,13 @@ export async function readRunnerDemand() {
       WHERE e."state"='READY' AND e."ec2InstanceId" IS NOT NULL
         AND e."lastReadyAt">timezone('UTC', now()) - ${READY_TTL_MS} * interval '1 millisecond'
     )
-    SELECT eligible.owners AS "eligibleOwners", eligible.age AS "oldestWaitSeconds",
+    SELECT (SELECT count(*)::int FROM "Session" WHERE "status"='QUEUED'
+        AND "publicationId" IS NULL) AS "queueDepth",
+      (SELECT count(*)::int FROM "SessionAttempt" WHERE "sandboxRunnerId" IS NOT NULL
+        AND "status"='EXECUTING') AS "activeSandboxes",
+      (SELECT count(*)::int FROM "SessionAttempt" WHERE "sandboxRunnerId" IS NOT NULL
+        AND "status"<>'ENDED') AS "reservedSlots",
+      eligible.owners AS "eligibleOwners", eligible.age AS "oldestWaitSeconds",
       capacity.free AS "freeSlots",
       CASE WHEN eligible.age >= 30 THEN greatest(0, eligible.owners - capacity.free)
         ELSE 0 END AS "slotDeficit"

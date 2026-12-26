@@ -152,6 +152,10 @@ prepare_compute() {
     "OpenCodeApiKeySecretArn=$opencode"
   )
 
+  [[ -z ${FORGE_WORKER_CONCURRENCY:-} ]] || compute_params+=("WorkerConcurrency=$FORGE_WORKER_CONCURRENCY")
+  [[ -z ${FORGE_MAX_SANDBOXES_PER_RUNNER:-} ]] || compute_params+=("MaxSandboxesPerRunner=$FORGE_MAX_SANDBOXES_PER_RUNNER")
+  [[ -z ${FORGE_REDIS_TRANSIT_MODE:-} ]] || compute_params+=("RedisTransitMode=$FORGE_REDIS_TRANSIT_MODE")
+
   append_outputs compute_params "$artifacts" \
     CheckpointBucketName CheckpointKmsKeyArn=CheckpointKeyArn
 

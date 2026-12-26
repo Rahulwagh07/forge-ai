@@ -111,6 +111,20 @@ Parameters:
     Default: 1
     MinValue: 0
     MaxValue: 4
+  WorkerConcurrency:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 32
+  MaxSandboxesPerRunner:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 128
+  RedisTransitMode:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, preferred, required]
   PublisherDesiredCount:
     Type: Number
     Default: 1
@@ -120,6 +134,7 @@ Conditions:
   ServicesEnabled: !Equals [!Ref StartServices, 'true']
   HasHoonify: !Not [!Equals [!Ref HoonifyApiKeySecretArn, '']]
   HasOpenCode: !Not [!Equals [!Ref OpenCodeApiKeySecretArn, '']]
+  RedisTls: !Not [!Equals [!Ref RedisTransitMode, disabled]]
 
 Resources:
   Cluster:
@@ -144,6 +159,16 @@ Resources:
     Properties:
       LogGroupName: !Sub '/forge/${EnvironmentName}/worker'
       RetentionInDays: 30
+
+  RunnerDemandMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: '{ $.msg = "runner demand" && $.slotDeficit = * }'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'Forge/${EnvironmentName}'
+          MetricName: RunnerSlotDeficit
+          MetricValue: '$.slotDeficit'
 
   PublisherLogGroup:
     Type: AWS::Logs::LogGroup
@@ -245,7 +270,8 @@ Resources:
       SecurityGroupIds: [!GetAtt RedisSecurityGroup.GroupId]
       CacheParameterGroupName: !Ref RedisParameterGroup
       AtRestEncryptionEnabled: true
-      TransitEncryptionEnabled: false
+      TransitEncryptionEnabled: !If [RedisTls, true, false]
+      TransitEncryptionMode: !If [RedisTls, !Ref RedisTransitMode, !Ref 'AWS::NoValue']
       SnapshotRetentionLimit: 0
       Tags:
         - Key: Application
@@ -279,7 +305,10 @@ Resources:
             - Name: NEXTAUTH_URL
               Value: !Sub 'https://${DomainName}'
             - Name: REDIS_URL
-              Value: !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
+              Value: !If
+                - RedisTls
+                - !Sub 'rediss://${Redis.PrimaryEndPoint.Address}:6379'
+                - !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
             - Name: GITHUB_APP_SLUG
               Value: !Ref GithubAppSlug
             - Name: FORGE_PUBLICATION_TARGET
@@ -330,13 +359,21 @@ Resources:
         - Name: worker
           Image: !Ref WorkerImageUri
           Essential: true
+          StopTimeout: 120
           Environment:
             - Name: NODE_ENV
               Value: production
             - Name: SANDBOX_PROVIDER
               Value: firecracker
+            - Name: WORKER_CONCURRENCY
+              Value: !Ref WorkerConcurrency
+            - Name: FORGE_MAX_SANDBOXES_PER_RUNNER
+              Value: !Ref MaxSandboxesPerRunner
             - Name: REDIS_URL
-              Value: !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
+              Value: !If
+                - RedisTls
+                - !Sub 'rediss://${Redis.PrimaryEndPoint.Address}:6379'
+                - !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
             - Name: FORGE_FIRECRACKER_CONFIG
               Value: /run/forge/fleet.json
             - Name: FORGE_AWS_CLI
@@ -502,6 +539,9 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
       EnableExecuteCommand: false
 
   WorkerService:
@@ -521,6 +561,9 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
       EnableExecuteCommand: false
 
   PublisherService:
@@ -540,6 +583,9 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
       EnableExecuteCommand: false
 
 Outputs:

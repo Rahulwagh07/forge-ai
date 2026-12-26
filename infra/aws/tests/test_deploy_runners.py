@@ -48,7 +48,7 @@ elif operation == "get-secret-value":
 elif operation == "deploy":
     state["exists"] = True
 elif operation == "describe-auto-scaling-groups":
-    print(json.dumps({"DesiredCapacity":len(state["hosts"]), "Instances":[
+    print(json.dumps({"DesiredCapacity":len(state["hosts"]), "MaxSize":5, "Instances":[
         {"InstanceId":i, "LifecycleState":"InService", "HealthStatus":"Healthy",
          "LaunchTemplate":{"LaunchTemplateId":"lt-new","Version":v}}
         for i,v in state["hosts"].items()]}))
@@ -61,7 +61,7 @@ elif operation == "terminate-instance-in-auto-scaling-group":
     del state["hosts"][option("--instance-id")]
 elif operation == "head-object":
     if os.environ["SCENARIO"] == "missing": sys.exit(1)
-elif operation not in ("cp","wait"):
+elif operation not in ("cp","wait","suspend-processes","resume-processes"):
     sys.exit("Unexpected call: " + str(args))
 Path("state").write_text(json.dumps(state))
 '''

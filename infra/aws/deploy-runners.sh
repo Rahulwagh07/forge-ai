@@ -19,6 +19,10 @@ main() {
   prepare_release
   deploy_release
   roll_fleet
+  if [[ $resume_alarm_notifications == true ]]; then
+    aws autoscaling resume-processes --auto-scaling-group-name "$name" \
+      --scaling-processes AlarmNotification
+  fi
   echo "Runner fleet deployed: $name; approved release enrolled on $desired runners"
 }
 
@@ -88,6 +92,10 @@ prepare_release() {
   digest=$(sha256sum "$archive" | cut -d' ' -f1)
   bootstrap_key="bootstrap/$digest.tar"
   params+=("BootstrapArchiveSha256=$digest")
+  [[ -z ${FORGE_RUNNER_MIN_SIZE:-} ]] || params+=("RunnerMinSize=$FORGE_RUNNER_MIN_SIZE")
+  [[ -z ${FORGE_RUNNER_MAX_SIZE:-} ]] || params+=("RunnerMaxSize=$FORGE_RUNNER_MAX_SIZE")
+  [[ -z ${FORGE_RUNNER_SCALE_OUT:-} ]] || params+=("DemandScaleOut=$FORGE_RUNNER_SCALE_OUT")
+  [[ -z ${FORGE_RUNNER_SCALE_OUT_COOLDOWN:-} ]] || params+=("ScaleOutCooldownSeconds=$FORGE_RUNNER_SCALE_OUT_COOLDOWN")
 
   append_outputs params "$foundation" \
     RunnerSubnets RunnerSecurityGroupId RunnerApiPort RunnerInstanceProfileName \
@@ -117,12 +125,21 @@ ensure_runner_binary() {
 deploy_release() {
   local deployed bucket first_deploy=false
   deployed=$(stack "$name" optional)
+  resume_alarm_notifications=false
 
   # The first deployment creates the release bucket with no instances.
   if [[ $deployed == null ]]; then
     first_deploy=true
+    [[ ${FORGE_RUNNER_MIN_SIZE:-0} == 0 ]] || die "Set the runner capacity floor after uploading the first release"
     apply_release
     deployed=$(stack "$name")
+  fi
+  local group
+  group=$(describe_group)
+  if jq -e 'all(.SuspendedProcesses[]?; .ProcessName != "AlarmNotification")' <<<"$group" >/dev/null; then
+    aws autoscaling suspend-processes --auto-scaling-group-name "$name" \
+      --scaling-processes AlarmNotification
+    resume_alarm_notifications=true
   fi
 
   bucket=$(output "$deployed" ReleaseBucketName)
@@ -166,9 +183,9 @@ wait_for_capacity() {
   local deadline=$((SECONDS + ${FORGE_RUNNER_REFRESH_TIMEOUT_SECONDS:-1800}))
 
   while (( SECONDS < deadline )); do
-    group=$(aws autoscaling describe-auto-scaling-groups \
-      --auto-scaling-group-names "$name" --query 'AutoScalingGroups[0]' --output json)
+    group=$(describe_group)
     capacity=$(jq -er '.DesiredCapacity' <<<"$group")
+    max_capacity=$(jq -er '.MaxSize' <<<"$group")
 
     if [[ $target == any || $capacity == "$target" ]] && fleet_is_ready <<<"$group"; then
       fleet=$(list_runners <<<"$group")
@@ -177,6 +194,11 @@ wait_for_capacity() {
     sleep "${FORGE_RUNNER_REFRESH_POLL_SECONDS:-15}"
   done
   die "Timed out waiting for $name capacity"
+}
+
+describe_group() {
+  aws autoscaling describe-auto-scaling-groups \
+    --auto-scaling-group-names "$name" --query 'AutoScalingGroups[0]' --output json
 }
 
 wait_for_enrollment() {
@@ -202,7 +224,7 @@ drain_runner() {
 }
 
 launch_runner() {
-  (( capacity < 5 )) || die "No surge slot available. Resolve the interrupted rollout first."
+  (( capacity < max_capacity )) || die "No surge slot available. Resolve the interrupted rollout first."
   aws autoscaling set-desired-capacity --auto-scaling-group-name "$name" \
     --desired-capacity "$((capacity + 1))"
   wait_for_capacity "$((capacity + 1))"
@@ -220,6 +242,7 @@ retire_runner() {
 roll_fleet() {
   local retained count ids draining retiring
   wait_for_capacity any
+  (( desired < max_capacity )) || die "FORGE_RUNNER_COUNT must leave one ASG surge slot."
 
   while true; do
     ids=$(jq -r 'map(.id) | join(" ")' <<<"$fleet")

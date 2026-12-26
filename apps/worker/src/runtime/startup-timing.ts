@@ -39,7 +39,13 @@ export function startFirecrackerTiming(sessionId: string, claimStarted: number) 
       sizes?: { archiveBytes: number; transferBytes: number },
     ) {
       if (complete) return
-      marks[stage] ??= startupNow()
+      const timestamp = (marks[stage] ??= startupNow())
+      if (stage === 'guestReady' && marks.bootStarted !== undefined) {
+        log.info('firecracker guest ready', {
+          sessionId,
+          durationMs: timestamp - marks.bootStarted,
+        })
+      }
       if (sizes) {
         archiveBytes = sizes.archiveBytes
         transferBytes = sizes.transferBytes

@@ -162,6 +162,9 @@ Resources:
                   - logs:CreateLogGroup
                   - logs:DeleteLogGroup
                   - logs:PutRetentionPolicy
+                  - logs:DescribeMetricFilters
+                  - logs:PutMetricFilter
+                  - logs:DeleteMetricFilter
                   - logs:TagResource
                   - logs:UntagResource
                 Resource:
@@ -358,7 +361,7 @@ Resources:
                 Action: [autoscaling:DescribeAutoScalingGroups, ec2:DescribeInstances]
                 Resource: '*'
               - Effect: Allow
-                Action: [autoscaling:SetDesiredCapacity, autoscaling:TerminateInstanceInAutoScalingGroup]
+                Action: [autoscaling:SetDesiredCapacity, autoscaling:TerminateInstanceInAutoScalingGroup, autoscaling:SuspendProcesses, autoscaling:ResumeProcesses]
                 Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/forge-${EnvironmentName}-runners'
 
 Outputs:

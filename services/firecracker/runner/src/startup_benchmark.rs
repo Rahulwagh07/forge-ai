@@ -248,6 +248,7 @@ fn report(name: &str, measurements: &[[Duration; 3]]) {
         values.sort_unstable();
         let p50 = values[(values.len() * 50).div_ceil(100) - 1].as_secs_f64() * 1000.0;
         let p95 = values[(values.len() * 95).div_ceil(100) - 1].as_secs_f64() * 1000.0;
-        println!("{name} {metric} p50_ms={p50:.1} p95_ms={p95:.1}");
+        let p99 = values[(values.len() * 99).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+        println!("{name} {metric} p50_ms={p50:.1} p95_ms={p95:.1} p99_ms={p99:.1}");
     }
 }

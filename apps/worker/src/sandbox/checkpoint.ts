@@ -4,6 +4,7 @@ import { appendSessionEvent, prisma, type Prisma } from '@repo/db'
 import type { FirecrackerSandbox } from '@repo/sandbox'
 import { z } from 'zod'
 import { requireAttempt, writeAttempt, assertActiveAttempt } from '../runtime/attempt.ts'
+import { log } from '../runtime/log.ts'
 import {
   CheckpointStore,
   checksum,
@@ -49,8 +50,15 @@ export class WorkspaceCheckpoints {
   }
 
   async restore(signal: AbortSignal) {
+    const started = performance.now()
     try {
-      return await this.restoreVerified(signal)
+      const restored = await this.restoreVerified(signal)
+      if (restored)
+        log.info('checkpoint restored', {
+          sessionId: this.sessionId,
+          durationMs: performance.now() - started,
+        })
+      return restored
     } catch (error) {
       if (signal.aborted) throw error
       throw new WorkspaceCheckpointError('restore', error)
@@ -144,7 +152,13 @@ export class WorkspaceCheckpoints {
           data: { status: 'UPLOADING' },
         }),
       )
+      const uploadStarted = performance.now()
       const object = await this.store.put(this.key(id), body)
+      log.info('checkpoint uploaded', {
+        sessionId: this.sessionId,
+        bytes: body.length,
+        durationMs: performance.now() - uploadStarted,
+      })
       return {
         commit: (tx: Prisma.TransactionClient) => this.commit(tx, id, attemptId, object, review),
         acknowledge: () => {

@@ -39,6 +39,27 @@ Parameters:
   Slots:
     Type: Number
     Default: 2
+    MinValue: 1
+    MaxValue: 128
+  DemandScaleOut:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  RunnerMaxSize:
+    Type: Number
+    Default: 5
+    MinValue: 2
+    MaxValue: 5
+  RunnerMinSize:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 1
+    Description: Warm capacity floor after the first successful runner release
+  ScaleOutCooldownSeconds:
+    Type: Number
+    Default: 600
+    MinValue: 300
   GuestBucketName:
     Type: String
     Description: Existing bucket holding signed guest release artifacts
@@ -84,6 +105,9 @@ Parameters:
     Default: ''
     AllowedPattern: '^$|^[0-9a-f]{64}$'
     Description: Optional SHA-256 of a forge-runner-bin tarball that replaces the AMI-baked runner binaries
+
+Conditions:
+  DemandScaleOutEnabled: !Equals [!Ref DemandScaleOut, 'true']
 
 Resources:
   RunnerReleaseBucket:
@@ -263,9 +287,9 @@ Resources:
       LaunchTemplate:
         LaunchTemplateId: !Ref RunnerLaunchTemplate
         Version: !GetAtt RunnerLaunchTemplate.LatestVersionNumber
-      # The rollout controller owns desired capacity and reserves one surge slot.
-      MinSize: '0'
-      MaxSize: '5'
+      MinSize: !Ref RunnerMinSize
+      MaxSize: !Ref RunnerMaxSize
+      NewInstancesProtectedFromScaleIn: true
       MetricsCollection:
         - Granularity: 1Minute
       HealthCheckType: EC2
@@ -280,6 +304,51 @@ Resources:
         - Key: ForgeFleet
           Value: !Ref EnvironmentName
           PropagateAtLaunch: true
+
+  RunnerScaleOut:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Condition: DemandScaleOutEnabled
+    Properties:
+      AutoScalingGroupName: !Ref RunnerFleet
+      PolicyType: SimpleScaling
+      AdjustmentType: ChangeInCapacity
+      ScalingAdjustment: 1
+      Cooldown: !Ref ScaleOutCooldownSeconds
+
+  RunnerDemandAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: DemandScaleOutEnabled
+    Properties:
+      AlarmName: !Sub 'forge-${EnvironmentName}-runner-demand'
+      AlarmDescription: Eligible Forge sessions have outnumbered available VM slots for two minutes
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref RunnerScaleOut]
+      Metrics:
+        - Id: deficit
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: !Sub 'Forge/${EnvironmentName}'
+              MetricName: RunnerSlotDeficit
+            Period: 60
+            Stat: Minimum
+        - Id: desired
+          ReturnData: false
+          MetricStat:
+            Metric:
+              Namespace: AWS/AutoScaling
+              MetricName: GroupDesiredCapacity
+              Dimensions:
+                - Name: AutoScalingGroupName
+                  Value: !Ref RunnerFleet
+            Period: 60
+            Stat: Maximum
+        - Id: should_scale
+          Expression: !Sub 'IF(desired < ${RunnerMaxSize} - 1, deficit, 0)'
+          ReturnData: true
 
 Outputs:
   AsgName:
