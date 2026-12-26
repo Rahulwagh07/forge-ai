@@ -172,6 +172,8 @@ Resources:
       EncryptionConfiguration:
         EncryptionType: AES256
       ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
       EmptyOnDelete: false
 
 Outputs:

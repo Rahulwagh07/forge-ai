@@ -1,0 +1,59 @@
+name: Deploy Forge to EC2
+
+on:
+  workflow_dispatch:
+    inputs:
+      web_image:
+        description: Immutable ECR web image URI
+        type: string
+        required: true
+      worker_image:
+        description: Immutable ECR worker image URI
+        type: string
+        required: true
+
+permissions:
+  id-token: write
+
+concurrency:
+  group: forge-ec2-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: forge-ec2
+    timeout-minutes: 20
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        with:
+          role-to-assume: ${{ vars.FORGE_EC2_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.FORGE_EC2_REGION }}
+      - name: Deploy immutable images via Systems Manager
+        env:
+          INSTANCE: ${{ vars.FORGE_EC2_INSTANCE_ID }}
+          WEB_IMAGE: ${{ inputs.web_image }}
+          WORKER_IMAGE: ${{ inputs.worker_image }}
+        run: |
+          set -euo pipefail
+          [[ $INSTANCE =~ ^i-[0-9a-f]{17}$ ]]
+          pattern='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+@sha256:[0-9a-f]{64}$'
+          [[ $WEB_IMAGE =~ $pattern && $WORKER_IMAGE =~ $pattern ]]
+          parameters=$(jq -nc --arg command "bash /opt/forge/deploy.sh '$WEB_IMAGE' '$WORKER_IMAGE'" \
+            '{commands:[$command],executionTimeout:["900"]}')
+          command_id=$(aws ssm send-command --document-name AWS-RunShellScript \
+            --instance-ids "$INSTANCE" --parameters "$parameters" \
+            --query Command.CommandId --output text)
+          for attempt in {1..90}; do
+            if status=$(aws ssm get-command-invocation --instance-id "$INSTANCE" \
+              --command-id "$command_id" --query Status --output text 2>/dev/null); then
+              case "$status" in
+                Success) exit 0 ;;
+                Pending|InProgress|Delayed|Cancelling) ;;
+                *) echo "EC2 deployment ended with status $status" >&2; exit 1 ;;
+              esac
+            fi
+            sleep 10
+          done
+          echo "Timed out waiting for EC2 deployment $command_id" >&2
+          exit 1

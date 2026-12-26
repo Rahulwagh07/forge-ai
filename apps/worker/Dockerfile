@@ -73,6 +73,8 @@ COPY apps/worker/entrypoint.sh apps/worker/entrypoint.sh
 COPY --from=build /app/packages ./packages
 
 ENV NODE_ENV=production
+RUN install -d -m 0700 -o node -g node /run/forge
 WORKDIR /app/apps/worker
+USER node
 ENTRYPOINT ["/bin/bash", "/app/apps/worker/entrypoint.sh"]
 CMD ["bun", "run", "start"]

@@ -36,11 +36,11 @@ jobs:
       runner_count: ${{ vars.FORGE_RUNNER_COUNT || '1' }}
       region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Test deployment scripts
         run: python3 -B -m unittest discover -s infra/aws/tests
       - name: Authenticate to AWS with GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
@@ -82,9 +82,9 @@ jobs:
     runs-on: ubuntu-latest
     # Keep the branch in the OIDC subject for the runner role.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Authenticate to AWS with GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ needs.deploy.outputs.runner_role }}
           aws-region: ${{ needs.deploy.outputs.region }}
