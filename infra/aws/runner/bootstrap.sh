@@ -41,6 +41,22 @@ mkdir -p "$TLS_DIR" "$DATA/state" "$CACHE"
 chmod 750 "$TLS_DIR"
 chown root:forge-runner "$TLS_DIR"
 
+# The EC2 guest uses one vCPU per VM. Reserve one vCPU and 512 MiB for
+# host services, plus the per-VM jailer cgroup allowance above guest RAM.
+max_vcpus=$(( $(nproc) - 1 ))
+(( max_vcpus > SLOTS )) && max_vcpus=$SLOTS
+(( CAPACITY_VCPUS > max_vcpus )) && CAPACITY_VCPUS=$max_vcpus
+memory_kib=$(awk '$1 == "MemTotal:" {print $2}' /proc/meminfo)
+max_guest_memory_mib=$(( memory_kib / 1024 - 512 - CAPACITY_VCPUS * 192 ))
+(( CAPACITY_MEMORY_MIB > max_guest_memory_mib )) && CAPACITY_MEMORY_MIB=$max_guest_memory_mib
+free_bytes=$(df --output=avail -B1 "$DATA/state" | tail -1)
+max_workspace_bytes=$(( free_bytes - 2 * 1024 * 1024 * 1024 ))
+(( CAPACITY_WORKSPACE_BYTES > max_workspace_bytes )) && CAPACITY_WORKSPACE_BYTES=$max_workspace_bytes
+if (( CAPACITY_VCPUS < 1 || CAPACITY_MEMORY_MIB < 256 || CAPACITY_WORKSPACE_BYTES < 134217728 )); then
+  echo "Runner lacks allocatable capacity for the Forge guest profile" >&2
+  exit 1
+fi
+
 secret() {
   aws secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text
 }

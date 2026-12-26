@@ -299,6 +299,54 @@ async fn create_and_destroy_are_idempotent_and_hold_capacity_until_cleanup() {
 }
 
 #[tokio::test]
+async fn concurrent_creates_never_exceed_two_vm_capacity() {
+    let dir = private_dir();
+    let signer = SigningKey::from_bytes(&[1; 32]);
+    let host = Arc::new(HostFixture::default());
+    let boot = boot(2);
+    let mut limits = config(boot, &signer);
+    limits.capacity = Resources {
+        vcpus: NonZeroU16::new(2).unwrap(),
+        memory_mib: NonZeroU32::new(256).unwrap(),
+        workspace_bytes: NonZeroU64::new(32_768).unwrap(),
+    };
+    let runner = Arc::new(Runner::open(dir.path(), limits, host.clone()).unwrap());
+    let router = attempt_router(runner);
+    let attempts = [10, 20, 30].map(|id| AttemptBinding {
+        attempt_id: Uuid::from_u128(id),
+        reservation_id: Uuid::from_u128(id + 1),
+        ..binding(boot)
+    });
+
+    let (first, second, third) = tokio::join!(
+        call(&router, CREATE.path, create(attempts[0]), &signer),
+        call(&router, CREATE.path, create(attempts[1]), &signer),
+        call(&router, CREATE.path, create(attempts[2]), &signer),
+    );
+    let outcomes = [first.status(), second.status(), third.status()];
+    assert_eq!(host.creates.load(Ordering::Relaxed), 2);
+    let mut rejected = None;
+    for (attempt, status) in attempts.into_iter().zip(outcomes) {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert!(rejected.replace(attempt).is_none());
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK);
+        let destroy = operation(attempt, 6, AttemptAction::Destroy);
+        assert_eq!(
+            call(&router, DESTROY.path, destroy, &signer).await.status(),
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        call(&router, CREATE.path, create(rejected.unwrap()), &signer)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn stale_and_replayed_operations_cannot_start_a_vm_after_restart() {
     let dir = private_dir();
     let signer = SigningKey::from_bytes(&[2; 32]);

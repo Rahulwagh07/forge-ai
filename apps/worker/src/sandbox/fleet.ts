@@ -7,6 +7,7 @@ import {
   FirecrackerClient,
   FirecrackerSandbox,
   RunnerConnection,
+  guestResources,
   type RunnerTlsEndpoint,
 } from '@repo/sandbox'
 import { z } from 'zod'
@@ -23,6 +24,7 @@ export const fleetConfigSchema = z.strictObject({
     region: z.string().regex(/^[a-z0-9-]{3,24}$/),
     awsCli: z.string().refine(isAbsolute),
     port: z.number().int().min(1).max(65535),
+    maxSandboxesPerRunner: z.number().int().min(1).max(128).default(1),
     instanceFilters: z
       .array(z.string().regex(/^Name=[A-Za-z0-9:_-]+,Values=[A-Za-z0-9:_,.*-]+$/))
       .min(1),
@@ -62,6 +64,7 @@ interface FleetMember {
   runner: EnrolledRunnerBoot
   release: number[]
   ready: boolean
+  occupiedSlots: number
   releaseTagged: boolean
   nextProbeAt: number
 }
@@ -115,7 +118,7 @@ export class RunnerFleet {
       this.config.fleet.region,
       '--filters',
       'Name=instance-state-name,Values=running',
-      ...this.config.fleet.instanceFilters.flatMap((filter) => ['--filters', filter]),
+      ...this.config.fleet.instanceFilters,
       '--output',
       'json',
       '--no-cli-pager',
@@ -140,7 +143,15 @@ export class RunnerFleet {
   /** Returns claim descriptors for runners that just reported readiness. */
   async claimable(): Promise<EnrolledRunnerBoot[]> {
     await this.refresh()
-    return [...this.members.values()].filter((m) => m.ready).map((m) => m.runner)
+    return [...this.members.values()]
+      .filter((member) => member.ready)
+      .sort(
+        (left, right) =>
+          (left.runner.sandboxSlots ?? 1) -
+          left.occupiedSlots -
+          ((right.runner.sandboxSlots ?? 1) - right.occupiedSlots),
+      )
+      .map((member) => member.runner)
   }
 
   async refresh() {
@@ -212,9 +223,11 @@ export class RunnerFleet {
     // A runner that refuses admission (draining or holding unfinished attempts)
     // stays enrolled so reconcile can still reach it for cleanup.
     let admissible = false
+    let occupiedSlots = 0
     try {
       const admission = await connection.admission(host, release)
-      admissible = admission.active_attempts === 0 && admission.cleaning_attempts === 0
+      occupiedSlots = admission.active_attempts + admission.cleaning_attempts
+      admissible = true
     } catch (error) {
       log.warn('runner admission unavailable; retaining for cleanup', {
         instance: instanceId,
@@ -226,13 +239,22 @@ export class RunnerFleet {
       bootId: host.boot_id,
       releaseSha256,
       endpoint,
+      sandboxSlots: Math.max(
+        1,
+        Math.min(
+          this.config.fleet.maxSandboxesPerRunner,
+          Math.floor(status.capacity.vcpus / guestResources.vcpus),
+          Math.floor(status.capacity.memory_mib / guestResources.memory_mib),
+          Math.floor(status.capacity.workspace_bytes / guestResources.workspace_bytes),
+        ),
+      ),
       instance: {
         account: this.config.fleet.account,
         region: this.config.fleet.region,
         id: instanceId,
       },
     }
-    const recorded = await recordRunnerReady(runner)
+    const recorded = admissible && (await recordRunnerReady(runner))
     if (!recorded) {
       log.warn('runner boot rejected by enrollment records', { instance: instanceId })
     } else {
@@ -246,6 +268,7 @@ export class RunnerFleet {
       runner,
       release,
       ready: admissible && recorded,
+      occupiedSlots,
       releaseTagged: recorded,
       nextProbeAt: 0,
     }
@@ -265,8 +288,8 @@ export class RunnerFleet {
         await this.tagEnrolled(member.instanceId, member.runner.bootId, member.runner.releaseSha256)
         member.releaseTagged = true
       }
-      member.ready =
-        recorded && admission.active_attempts === 0 && admission.cleaning_attempts === 0
+      member.occupiedSlots = admission.active_attempts + admission.cleaning_attempts
+      member.ready = recorded
       return true
     } catch {
       member.ready = false
@@ -371,7 +394,13 @@ export class RunnerFleet {
   concurrency() {
     // Total enrolled capacity, including runners busy with attempts; claimable()
     // separately filters to runners that can accept new work.
-    return Math.max(1, this.members.size)
+    return Math.max(
+      1,
+      [...this.members.values()].reduce(
+        (slots, member) => slots + (member.runner.sandboxSlots ?? 1),
+        0,
+      ),
+    )
   }
 }
 

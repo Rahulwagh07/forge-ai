@@ -4,7 +4,9 @@ import {
   beginRunnerDrain,
   claimSessionAttempt,
   endSessionAttempt,
+  expireQueuedSessions,
   prisma,
+  readRunnerDemand,
   recordRunnerReady,
   retireDrainedRunner,
 } from './index.ts'
@@ -100,7 +102,7 @@ async function check() {
     assert.ok(await beginRunnerDrain(hosts[0]!))
     assert.equal(await retireDrainedRunner(hosts[0]!), false)
     assert.equal(await recordRunnerReady(replacement), false)
-    await Promise.all(claims.map(endSessionAttempt))
+    await Promise.all(claims.map((lease) => endSessionAttempt(lease)))
     assert.equal(await claimSessionAttempt('draining', 30000, hosts[0]!), null)
     assert.ok(await retireDrainedRunner(hosts[0]!))
     assert.equal(await recordRunnerReady(hosts[0]!), false)
@@ -122,6 +124,79 @@ async function check() {
       data: { status: 'CLEANING' },
     })
     await endSessionAttempt(first.lease)
+
+    const multi = {
+      ...replacement,
+      runnerId: randomUUID(),
+      sandboxSlots: 2,
+      instance: { account: '123456789012', region: 'us-east-1', id: 'i-00000000000000001' },
+    }
+    hosts.push(multi)
+    assert.ok(await recordRunnerReady(multi))
+    assert.equal((await readRunnerDemand())?.freeSlots, 2)
+    const raceForMulti = async () =>
+      (
+        await Promise.all(
+          Array.from({ length: 16 }, (_, index) =>
+            claimSessionAttempt('multi-' + index, 30000, multi),
+          ),
+        )
+      ).flatMap((row) => (row ? [row.lease] : []))
+    const start = performance.now()
+    const starting = await raceForMulti()
+    assert.equal(starting.length, 1)
+    assert.deepEqual(await raceForMulti(), [])
+    await prisma.sessionAttempt.update({
+      where: { id: starting[0]!.attemptId },
+      data: { status: 'EXECUTING' },
+    })
+    const second = await raceForMulti()
+    assert.equal(second.length, 1)
+    assert.notEqual(starting[0]!.sessionId, second[0]!.sessionId)
+    assert.equal((await readRunnerDemand())?.freeSlots, 0)
+    await prisma.sessionAttempt.updateMany({
+      where: { id: { in: [...starting, ...second].map((lease) => lease.attemptId) } },
+      data: { status: 'CLEANING' },
+    })
+    assert.deepEqual(await raceForMulti(), [])
+    await endSessionAttempt(starting[0]!)
+    const reused = await raceForMulti()
+    assert.equal(reused.length, 1)
+    assert.ok(await beginRunnerDrain(multi))
+    assert.deepEqual(await raceForMulti(), [])
+    assert.equal(await retireDrainedRunner(multi), false)
+    await prisma.sessionAttempt.update({
+      where: { id: reused[0]!.attemptId },
+      data: { status: 'CLEANING' },
+    })
+    await Promise.all([...second, ...reused].map((lease) => endSessionAttempt(lease)))
+    assert.ok(await retireDrainedRunner(multi))
+    console.log(
+      `Sixteen concurrent claimers, two slots, one start, confirmed cleanup and drain: ${Math.round(performance.now() - start)} ms`,
+    )
+
+    const rejected = await claimSessionAttempt('rejected', 30000, replacement)
+    assert(rejected)
+    await prisma.sessionAttempt.update({
+      where: { id: rejected.lease.attemptId },
+      data: { status: 'CLEANING' },
+    })
+    await endSessionAttempt(rejected.lease, 'runner_capacity')
+    const queued = await prisma.session.findUniqueOrThrow({
+      where: { id: rejected.lease.sessionId },
+    })
+    assert.equal(queued.status, 'QUEUED')
+    assert(queued.nextEligibleAt.getTime() > Date.now())
+
+    await prisma.session.update({
+      where: { id: queued.id },
+      data: { lastActiveAt: new Date(Date.now() - 25 * 60 * 60 * 1000) },
+    })
+    assert.equal(await expireQueuedSessions(), 1)
+    const paused = await prisma.session.findUniqueOrThrow({ where: { id: queued.id } })
+    assert.equal(paused.status, 'PAUSED')
+    assert.match(paused.failureMessage ?? '', /expired/)
+
     await prisma.githubInstallation.updateMany({
       where: { id: { in: users } },
       data: { revokedAt: new Date() },

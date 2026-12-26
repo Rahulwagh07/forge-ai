@@ -20,10 +20,15 @@ export async function reconcileRunner(host: RunnerHost) {
   >`
    UPDATE "SessionAttempt" SET "status"='CLEANING',
      "cleanupRetryAt"=timezone('UTC',clock_timestamp()) + interval '30 seconds'
-   WHERE "sandboxRunnerId"=${runnerId}::uuid AND "sandboxBootId"=${bootId}::uuid
-     AND "status"<>'ENDED'
-     AND ("status"='CLEANING' OR "leaseExpiresAt"<=timezone('UTC',clock_timestamp()))
-     AND ("cleanupRetryAt" IS NULL OR "cleanupRetryAt"<=timezone('UTC',clock_timestamp()))
+   WHERE "id" = (
+     SELECT "id" FROM "SessionAttempt"
+     WHERE "sandboxRunnerId"=${runnerId}::uuid AND "sandboxBootId"=${bootId}::uuid
+       AND "status"<>'ENDED'
+       AND ("status"='CLEANING' OR "leaseExpiresAt"<=timezone('UTC',clock_timestamp()))
+       AND ("cleanupRetryAt" IS NULL OR "cleanupRetryAt"<=timezone('UTC',clock_timestamp()))
+     ORDER BY "cleanupRetryAt" NULLS FIRST, "leaseExpiresAt", "id"
+     LIMIT 1 FOR UPDATE SKIP LOCKED
+   )
    RETURNING "id","sessionId","generation","sandboxReservationId"
  `
   if (!row) return false

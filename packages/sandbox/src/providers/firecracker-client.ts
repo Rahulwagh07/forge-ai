@@ -78,6 +78,12 @@ interface CallOptions {
   key?: KeyObject
 }
 
+export class RunnerCapacityError extends Error {
+  constructor() {
+    super('Runner has no remaining sandbox capacity')
+  }
+}
+
 type CommandExit = Extract<z.infer<typeof streamFrame>['body'], { type: 'exit' }>
 
 export interface FirecrackerCommandOptions {
@@ -254,13 +260,22 @@ export class FirecrackerClient extends RunnerConnection {
         operationId,
         { release_sha256: releaseSha256, resources },
         leaseExpiresMs,
-      )
+      ).catch((error) => {
+        if (error instanceof RunnerResponseError && error.status === 429)
+          throw new RunnerCapacityError()
+        throw error
+      })
     try {
       await send()
     } catch (error) {
       // A dropped socket may hide a committed create. Replay the exact intent
       // once, only on the original boot and within its original database lease.
-      if (error instanceof RunnerResponseError || !leaseExpiresMs || leaseExpiresMs <= Date.now())
+      if (
+        error instanceof RunnerCapacityError ||
+        error instanceof RunnerResponseError ||
+        !leaseExpiresMs ||
+        leaseExpiresMs <= Date.now()
+      )
         throw error
       const status = await this.inspect().catch((e) => {
         if (e instanceof RunnerResponseError && e.status === 404) return null

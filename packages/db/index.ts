@@ -5,12 +5,14 @@ export {
   AttemptLeaseLostError,
   claimSessionAttempt,
   endSessionAttempt,
+  expireQueuedSessions,
   withAttemptLease,
 } from './session-attempts'
 export type { AttemptLease } from './session-attempts'
 export { publicationReview } from './publication'
 export {
   beginRunnerDrain,
+  readRunnerDemand,
   recordRunnerReady,
   retireDrainedRunner,
   retireTerminatedRunner,

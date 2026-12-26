@@ -314,6 +314,7 @@ model RunnerEnrollment {
   ec2InstanceId String?
   endpoint String?
   lastReadyAt DateTime
+  sandboxSlots Int @default(1)
 
   @@id([runnerId,bootId])
 }

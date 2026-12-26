@@ -3,7 +3,9 @@ import { setTimeout } from 'node:timers/promises'
 import {
   claimSessionAttempt,
   endSessionAttempt,
+  expireQueuedSessions,
   prisma,
+  readRunnerDemand,
   withAttemptLease,
   type AttemptLease,
 } from '@repo/db'
@@ -15,7 +17,7 @@ import {
   startLocalAttemptRecovery,
 } from '../sandbox/manager.ts'
 import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
-import type { FirecrackerSandbox } from '@repo/sandbox'
+import { RunnerCapacityError, type FirecrackerSandbox } from '@repo/sandbox'
 import { loadSandboxBackend, type RunnerBackend } from '../sandbox/firecracker.ts'
 import { startCheckpointCleanup } from '../sandbox/checkpoint-cleanup.ts'
 import { log } from './log.ts'
@@ -87,21 +89,35 @@ export class Consumer {
     let waiting: AbortController | undefined
     const hasRoom = () =>
       this.activeProcesses.size <
-      (this.backend ? this.backend.concurrency() : env.WORKER_CONCURRENCY)
+      Math.min(this.backend?.concurrency() ?? env.WORKER_CONCURRENCY, env.WORKER_CONCURRENCY)
     const wake = () => {
       hinted = true
       if (hasRoom()) waiting?.abort()
     }
     const recoveryTimer = this.backend ? setInterval(reconcile, 10000) : undefined
+    let samplingDemand = false
+    const demandTimer = setInterval(async () => {
+      if (samplingDemand) return
+      samplingDemand = true
+      try {
+        const expired = await expireQueuedSessions()
+        if (expired) log.info('queued sessions expired', { expired })
+        if (this.backend) log.info('runner demand', await readRunnerDemand())
+      } catch {
+        log.warn('queue maintenance unavailable')
+      } finally {
+        samplingDemand = false
+      }
+    }, 30_000)
     reconcile()
     const unsubscribe = this.backend && onSessionQueued(wake)
     log.info('consumer started', { name: this.name })
     try {
       while (this.running) {
         hinted = false
-        if (hasRoom()) {
-          try {
-            const runners = this.backend ? await this.backend.claimable() : [undefined]
+        try {
+          const runners = this.backend ? await this.backend.claimable() : [undefined]
+          if (hasRoom()) {
             for (const runner of runners) {
               if (!this.running) break
               const claimStarted = startupNow()
@@ -118,13 +134,13 @@ export class Consumer {
                 this.activeProcesses.delete(process)
                 if (this.backend) wake()
               })
-              break
+              if (!hasRoom()) break
             }
-          } catch {
-            if (Date.now() >= nextWarning) {
-              log.warn('runner admission or session claim unavailable', { name: this.name })
-              nextWarning = Date.now() + 30000
-            }
+          }
+        } catch {
+          if (Date.now() >= nextWarning) {
+            log.warn('runner admission or session claim unavailable', { name: this.name })
+            nextWarning = Date.now() + 30000
           }
         }
         // Redis only shortens this wait; every claim still goes through PostgreSQL.
@@ -140,6 +156,7 @@ export class Consumer {
       }
     } finally {
       clearInterval(recoveryTimer)
+      clearInterval(demandTimer)
       await sweep
       unsubscribe?.()
       await Promise.all(this.activeProcesses)
@@ -152,11 +169,14 @@ export class Consumer {
 
   private async process(lease: AttemptLease, claimStarted: number): Promise<void> {
     const controller = new AbortController()
-    const sandbox = this.backend?.createSandbox(lease)
-    const timing = sandbox && startFirecrackerTiming(lease.sessionId, claimStarted)
-    const control: AttemptControl = { controller, valid: true, sandbox }
+    const control: AttemptControl = { controller, valid: true }
+    let retryPlacement = false
     this.controls.set(lease.attemptId, control)
     try {
+      const sandbox = this.backend?.createSandbox(lease)
+      if (lease.firecracker && !sandbox) throw new Error('Reserved runner sandbox is unavailable')
+      control.sandbox = sandbox
+      const timing = sandbox && startFirecrackerTiming(lease.sessionId, claimStarted)
       await runWithAttempt(
         lease,
         () => control.valid,
@@ -175,13 +195,16 @@ export class Consumer {
               : undefined,
           ),
       )
-    } catch {
-      log.error('session attempt failed', {
+    } catch (error) {
+      retryPlacement = error instanceof RunnerCapacityError
+      const report = retryPlacement ? log.warn : log.error
+      report(retryPlacement ? 'runner capacity rejected' : 'session attempt failed', {
         sessionId: lease.sessionId,
         attemptId: lease.attemptId,
       })
     } finally {
       this.controls.delete(lease.attemptId)
+      const sandbox = control.sandbox
       if (sandbox && control.valid) {
         await withAttemptLease(
           lease,
@@ -199,9 +222,9 @@ export class Consumer {
         () => false,
       )
       const settled =
-        cleaned !== false &&
+        (lease.firecracker ? cleaned === true : cleaned !== false) &&
         control.valid &&
-        (await endSessionAttempt(lease).then(
+        (await endSessionAttempt(lease, retryPlacement ? 'runner_capacity' : undefined).then(
           () => true,
           () => false,
         ))
@@ -271,6 +294,7 @@ export class Consumer {
 
   stop(): void {
     this.running = false
+    for (const control of this.controls.values()) control.controller.abort()
   }
 
   async close(): Promise<void> {

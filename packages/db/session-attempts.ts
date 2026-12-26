@@ -40,6 +40,7 @@ export async function claimSessionAttempt(
         SELECT DISTINCT ON (s."userId") s."userId",s."createdAt",s."id" FROM "Session" s
         WHERE s."status"='QUEUED'
           AND s."publicationId" IS NULL AND ${authorized} AND s."nextEligibleAt"<=timezone('UTC',now())
+          AND s."lastActiveAt">=timezone('UTC',now()) - interval '24 hours'
         ORDER BY s."userId",s."createdAt",s."id"
       ) q ON q."userId"=u."id"
       WHERE NOT EXISTS (
@@ -59,6 +60,7 @@ export async function claimSessionAttempt(
       SELECT s."id" FROM "Session" s
       WHERE s."status" = 'QUEUED' AND s."publicationId" IS NULL AND ${scope} AND ${authorized}
         AND s."nextEligibleAt" <= timezone('UTC', clock_timestamp())
+        AND s."lastActiveAt">=timezone('UTC',now()) - interval '24 hours'
         AND NOT EXISTS (
           SELECT FROM "SessionAttempt" a JOIN "Session" active ON active."id"=a."sessionId"
           WHERE ${activeScope} AND a."status" <> 'ENDED'
@@ -112,11 +114,11 @@ export async function claimSessionAttempt(
   })
 }
 
-export async function endSessionAttempt(lease: AttemptLease) {
+export async function endSessionAttempt(lease: AttemptLease, reason?: 'runner_capacity') {
   return lockedAttempt(lease, true, async (tx) => {
     const completed = await tx.sessionAttempt.updateMany({
       where: { id: lease.attemptId, status: lease.firecracker ? 'CLEANING' : 'EXECUTING' },
-      data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null },
+      data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null, terminalReason: reason },
     })
     if (completed.count !== 1) throw new AttemptLeaseLostError()
     if (lease.firecracker) {
@@ -129,15 +131,79 @@ export async function endSessionAttempt(lease: AttemptLease) {
       where: { id: lease.sessionId },
       select: { status: true },
     })
-    if (session.status === 'RUNNING') {
+    let status = session.status
+    if (reason === 'runner_capacity' && status === 'RUNNING') {
+      const attempt = await tx.sessionAttempt.findUniqueOrThrow({
+        where: { id: lease.attemptId },
+        select: { stopRequestedAt: true },
+      })
+      const rejections = await tx.sessionAttempt.count({
+        where: { sessionId: lease.sessionId, terminalReason: reason },
+      })
+      if (attempt.stopRequestedAt) {
+        status = 'AWAITING_INPUT'
+        await tx.session.update({ where: { id: lease.sessionId }, data: { status } })
+        await appendSessionEvent(tx, lease.sessionId, lease.generation, 'stream', {
+          type: 'status',
+          status,
+        })
+      } else if (rejections <= 3) {
+        const backoffMs = 1000 * 2 ** (rejections - 1)
+        status = 'QUEUED'
+        await tx.session.update({
+          where: { id: lease.sessionId },
+          data: {
+            status,
+            nextEligibleAt: new Date(Date.now() + backoffMs + Math.random() * backoffMs),
+          },
+        })
+        await appendSessionEvent(tx, lease.sessionId, lease.generation, 'queued', {})
+      }
+    }
+    if (status === 'RUNNING') {
+      status = 'FAILED'
       await tx.session.update({
         where: { id: lease.sessionId },
-        data: { status: 'FAILED', completedAt: new Date() },
+        data: {
+          status,
+          completedAt: new Date(),
+          ...(reason && {
+            failureMessage: 'Runner capacity remained unavailable. Retry the session.',
+          }),
+        },
       })
     }
     await appendSessionEvent(tx, lease.sessionId, lease.generation, 'attempt_ended', {
-      status: session.status === 'RUNNING' ? 'FAILED' : session.status,
+      status,
     })
+  })
+}
+
+export async function expireQueuedSessions() {
+  const message = 'The session expired in the queue. Resume to try again.'
+  return prisma.$transaction(async (tx) => {
+    const expired = await tx.$queryRaw<{ id: string; generation: number }[]>`
+      UPDATE "Session" SET "status"='PAUSED', "failureMessage"=${message}, "completedAt"=NULL
+      WHERE "id" IN (
+        SELECT s."id" FROM "Session" s
+        WHERE s."status"='QUEUED' AND s."publicationId" IS NULL
+          AND s."lastActiveAt"<timezone('UTC', now()) - interval '24 hours'
+          AND NOT EXISTS (
+            SELECT FROM "SessionAttempt" a WHERE a."sessionId"=s."id" AND a."status"<>'ENDED'
+          )
+        ORDER BY s."lastActiveAt", s."id"
+        LIMIT 50 FOR UPDATE OF s SKIP LOCKED
+      )
+      RETURNING "id", "generation"
+    `
+    for (const session of expired) {
+      await appendSessionEvent(tx, session.id, session.generation, 'stream', {
+        type: 'status',
+        status: 'PAUSED',
+        error: message,
+      })
+    }
+    return expired.length
   })
 }
 
