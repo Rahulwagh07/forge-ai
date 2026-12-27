@@ -129,11 +129,10 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn active_attempts(records: &BTreeMap<Uuid, Record>) -> usize {
+fn active_attempts(records: &BTreeMap<Uuid, Record>) -> impl Iterator<Item = &Record> {
     records
         .values()
         .filter(|record| record.status.state != State::Ended)
-        .count()
 }
 
 fn prune_ended(records: &mut BTreeMap<Uuid, Record>, now_ms: u64) {
@@ -559,7 +558,7 @@ impl Runner {
             let records = &mut stored.current().attempts;
             prune_ended(records, unix_ms());
             if !records.contains_key(&binding.attempt_id) {
-                if active_attempts(records) >= MAX_ATTEMPTS_PER_BOOT {
+                if active_attempts(records).count() >= MAX_ATTEMPTS_PER_BOOT {
                     return Err(ControlError::InsufficientCapacity.into());
                 }
                 if records
@@ -643,30 +642,26 @@ impl Runner {
         records: &BTreeMap<Uuid, Record>,
         requested: Resources,
     ) -> Result<(), Failure> {
-        if active_attempts(records) >= MAX_ATTEMPTS_PER_BOOT {
+        if active_attempts(records).count() >= MAX_ATTEMPTS_PER_BOOT {
             return Err(ControlError::InsufficientCapacity.into());
         }
-        let mut vcpus = self.config.capacity.vcpus.get();
-        let mut memory = self.config.capacity.memory_mib.get();
-        let mut disk = self.config.capacity.workspace_bytes.get();
-        for resources in records
-            .values()
-            .filter_map(|record| {
-                record
-                    .intent
-                    .as_ref()
-                    .filter(|_| record.status.state != State::Ended)
-                    .map(|intent| intent.resources)
-            })
-            .chain(std::iter::once(requested))
-        {
+        let capacity = self.config.capacity;
+        let mut vcpus = capacity.vcpus.get();
+        let mut memory_mib = capacity.memory_mib.get();
+        let mut workspace_bytes = capacity.workspace_bytes.get();
+
+        // Cleanup records without a create intent hold no VM resources.
+        let allocations = active_attempts(records)
+            .filter_map(|record| record.intent.as_ref())
+            .map(|intent| intent.resources);
+        for resources in allocations.chain(std::iter::once(requested)) {
             vcpus = vcpus
                 .checked_sub(resources.vcpus.get())
                 .ok_or(ControlError::InsufficientCapacity)?;
-            memory = memory
+            memory_mib = memory_mib
                 .checked_sub(resources.memory_mib.get())
                 .ok_or(ControlError::InsufficientCapacity)?;
-            disk = disk
+            workspace_bytes = workspace_bytes
                 .checked_sub(resources.workspace_bytes.get())
                 .ok_or(ControlError::InsufficientCapacity)?;
         }

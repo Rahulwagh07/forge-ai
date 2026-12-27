@@ -69,6 +69,10 @@ interface FleetMember {
   nextProbeAt: number
 }
 
+function remainingSlots(member: FleetMember) {
+  return (member.runner.sandboxSlots ?? 1) - member.occupiedSlots
+}
+
 /** Discovers runner hosts through EC2 and keeps a verified connection per boot. */
 export class RunnerFleet {
   private readonly members = new Map<string, FleetMember>()
@@ -145,12 +149,7 @@ export class RunnerFleet {
     await this.refresh()
     return [...this.members.values()]
       .filter((member) => member.ready)
-      .sort(
-        (left, right) =>
-          (left.runner.sandboxSlots ?? 1) -
-          left.occupiedSlots -
-          ((right.runner.sandboxSlots ?? 1) - right.occupiedSlots),
-      )
+      .sort((left, right) => remainingSlots(left) - remainingSlots(right))
       .map((member) => member.runner)
   }
 
@@ -170,43 +169,33 @@ export class RunnerFleet {
         const host = instance.PrivateDnsName!
         seen.add(instance.InstanceId)
         const endpoint = `https://${host}:${this.config.fleet.port}`
-        const existing = this.members.get(instance.InstanceId)
-        if (existing && existing.endpoint === endpoint) {
-          if (await this.probe(existing)) continue
-          // A reboot keeps the private DNS name but changes the boot id, so the
-          // stored member's signed admission is rejected forever. Re-enroll to
-          // pick up the new boot; recordRunnerReady retires the old boot's
-          // attempts. Transient probe failures keep the existing member so
-          // reconcile can still attempt cleanup on the recorded boot.
-          const rebooted = await existing.connection
-            .enrollment()
-            .then((status) => status.host.boot_id !== existing.runner.bootId)
-            .catch(() => false)
-          if (!rebooted) continue
-          const member = await this.connect(instance.InstanceId, endpoint).catch((error) => {
-            log.warn('runner re-enrollment after reboot failed', {
-              instance: instance.InstanceId,
-              error: error instanceof Error ? error.message : String(error),
-            })
-            return undefined
-          })
-          if (member) this.members.set(instance.InstanceId, member)
-          continue
-        }
-        const member = await this.connect(instance.InstanceId, endpoint).catch((error) => {
-          log.warn('runner enrollment probe failed', {
-            instance: instance.InstanceId,
-            error: error instanceof Error ? error.message : String(error),
-          })
-          return undefined
-        })
-        if (member) this.members.set(instance.InstanceId, member)
-        else this.members.delete(instance.InstanceId)
+        await this.refreshInstance(instance.InstanceId, endpoint)
       }
       for (const id of this.members.keys()) if (!seen.has(id)) this.members.delete(id)
       return
     }
     await Promise.all([...this.members.values()].map((m) => this.probe(m)))
+  }
+
+  private async refreshInstance(instanceId: string, endpoint: string) {
+    const existing = this.members.get(instanceId)
+    const sameEndpoint = existing?.endpoint === endpoint
+    if (sameEndpoint) {
+      if (await this.probe(existing)) return
+      // Keep the old cleanup connection until a new boot is confirmed.
+      const status = await existing.connection.enrollment().catch(() => undefined)
+      if (!status || status.host.boot_id === existing.runner.bootId) return
+    }
+
+    const member = await this.connect(instanceId, endpoint).catch((error) => {
+      log.warn('runner enrollment probe failed', {
+        instance: instanceId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return undefined
+    })
+    if (member) this.members.set(instanceId, member)
+    else if (!sameEndpoint) this.members.delete(instanceId)
   }
 
   private async connect(instanceId: string, endpoint: string): Promise<FleetMember | undefined> {
@@ -267,7 +256,7 @@ export class RunnerFleet {
       connection,
       runner,
       release,
-      ready: admissible && recorded,
+      ready: recorded,
       occupiedSlots,
       releaseTagged: recorded,
       nextProbeAt: 0,
