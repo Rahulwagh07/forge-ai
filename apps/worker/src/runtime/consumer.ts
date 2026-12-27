@@ -6,7 +6,6 @@ import {
   expireQueuedSessions,
   prisma,
   readRunnerDemand,
-  withAttemptLease,
   type AttemptLease,
 } from '@repo/db'
 import { env } from '../env.ts'
@@ -16,7 +15,12 @@ import {
   startSandboxCleanup,
   startLocalAttemptRecovery,
 } from '../sandbox/manager.ts'
-import { readAttemptControls, renewAttemptLeases, runWithAttempt } from './attempt.ts'
+import {
+  beginAttemptCleanup,
+  readAttemptControls,
+  renewAttemptLeases,
+  runWithAttempt,
+} from './attempt.ts'
 import { RunnerCapacityError, type FirecrackerSandbox } from '@repo/sandbox'
 import { loadSandboxBackend, type RunnerBackend } from '../sandbox/firecracker.ts'
 import { startCheckpointCleanup } from '../sandbox/checkpoint-cleanup.ts'
@@ -204,30 +208,7 @@ export class Consumer {
       })
     } finally {
       this.controls.delete(lease.attemptId)
-      const sandbox = control.sandbox
-      if (sandbox && control.valid) {
-        await withAttemptLease(
-          lease,
-          (tx) => tx.$executeRaw`
-          UPDATE "SessionAttempt" SET "status"='CLEANING',
-            "cleanupRetryAt"=timezone('UTC',clock_timestamp())+interval '30 seconds'
-          WHERE "id"=${lease.attemptId}::uuid
-        `,
-        ).catch(() => {
-          control.valid = false
-        })
-      }
-      const cleaned = await sandbox?.destroy().then(
-        () => true,
-        () => false,
-      )
-      const settled =
-        (lease.firecracker ? cleaned === true : cleaned !== false) &&
-        control.valid &&
-        (await endSessionAttempt(lease, retryPlacement ? 'runner_capacity' : undefined).then(
-          () => true,
-          () => false,
-        ))
+      const settled = await settleAttempt(lease, control, retryPlacement)
       if (!settled) {
         log.error('session attempt requires reconciliation', {
           sessionId: lease.sessionId,
@@ -301,5 +282,31 @@ export class Consumer {
     this.stop()
     await this.consumeLoop?.catch(() => {})
     await Promise.all(this.activeProcesses)
+  }
+}
+
+async function settleAttempt(
+  lease: AttemptLease,
+  control: AttemptControl,
+  retryPlacement: boolean,
+) {
+  const { sandbox } = control
+  if (sandbox && control.valid) {
+    try {
+      await beginAttemptCleanup(lease)
+    } catch {
+      // Still destroy the sandbox, but leave settlement to the reconciler.
+      control.valid = false
+    }
+  }
+
+  if (lease.firecracker && !sandbox) return false
+  try {
+    await sandbox?.destroy()
+    if (!control.valid) return false
+    await endSessionAttempt(lease, retryPlacement ? 'runner_capacity' : undefined)
+    return true
+  } catch {
+    return false
   }
 }
