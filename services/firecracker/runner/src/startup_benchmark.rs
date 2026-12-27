@@ -44,6 +44,14 @@ fn compare_cached_cold_boot_and_golden_restore() -> io::Result<()> {
     let golden = Vm::start(dir.path(), &firecracker, Instant::now() + TIMEOUT)?;
     golden.cold(&image)?;
     golden.ready()?;
+    // Early snapshots on WSL KVM answered vsock probes but stalled the first
+    // command. Cross the first guest uptime second once, before capture.
+    let preparation = Instant::now();
+    wait_for_snapshot(&golden)?;
+    println!(
+        "template_wait_ms={:.1}",
+        preparation.elapsed().as_secs_f64() * 1000.0
+    );
     golden.api("PATCH", "/vm", json!({"state": "Paused"}))?;
     golden.api(
         "PUT",
@@ -95,7 +103,12 @@ fn compare_cached_cold_boot_and_golden_restore() -> io::Result<()> {
             if client.download(MARKER.into(), vm.deadline)? != output {
                 return Err(io::Error::other("attempt workspace marker changed"));
             }
-            if restore { &mut restored } else { &mut cold }.push([ready, first_tool, upload]);
+            if restore { &mut restored } else { &mut cold }.push([
+                ready,
+                first_tool,
+                upload,
+                first_tool - ready,
+            ]);
         }
     }
     if hash(&state)? != state_digest || hash(&memory)? != memory_digest {
@@ -108,6 +121,37 @@ fn compare_cached_cold_boot_and_golden_restore() -> io::Result<()> {
     report("cold", &cold);
     report("restore", &restored);
     Ok(())
+}
+
+fn wait_for_snapshot(vm: &Vm) -> io::Result<()> {
+    let client = GuestClient::new(vm.guest.clone());
+    let mut command = client.execute(
+        Uuid::new_v4(),
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"while read -r uptime idle < /proc/uptime; do
+                 case "$uptime" in
+                   0.*) /bin/busybox sleep 0.05 || exit 1 ;;
+                   [1-9]*) exit 0 ;;
+                   *) exit 1 ;;
+                 esac
+               done
+               exit 1"#
+                .into(),
+        ],
+        2000,
+        vm.deadline,
+    )?;
+    match command.next(vm.deadline)? {
+        Some(Frame::Exit {
+            code: Some(0),
+            outcome: Outcome::Exited,
+            truncated: false,
+            ..
+        }) => Ok(()),
+        _ => Err(io::Error::other("guest did not reach snapshot uptime")),
+    }
 }
 
 fn run_first_tool(client: &GuestClient, attempt: Uuid, deadline: Instant) -> io::Result<Vec<u8>> {
@@ -239,10 +283,15 @@ fn hash(path: &Path) -> io::Result<[u8; 32]> {
     Ok(sha.finalize().into())
 }
 
-fn report(name: &str, measurements: &[[Duration; 3]]) {
-    for (index, metric) in ["guest_ready", "first_tool", "fixture_upload"]
-        .into_iter()
-        .enumerate()
+fn report(name: &str, measurements: &[[Duration; 4]]) {
+    for (index, metric) in [
+        "guest_ready",
+        "first_tool",
+        "fixture_upload",
+        "tool_after_ready",
+    ]
+    .into_iter()
+    .enumerate()
     {
         let mut values: Vec<_> = measurements.iter().map(|sample| sample[index]).collect();
         values.sort_unstable();
