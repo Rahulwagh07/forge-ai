@@ -193,6 +193,25 @@ async function check() {
       `Sixteen concurrent claimers, two slots, one start, confirmed cleanup and drain: ${Math.round(performance.now() - start)} ms`,
     )
 
+    const rebooted = { ...multi, bootId: randomUUID() }
+    assert.ok(await recordRunnerReady(rebooted))
+    const live = await claimSessionAttempt('reboot', 30000, rebooted)
+    assert(live)
+    assert.equal(await recordRunnerReady(multi), false)
+    assert.ok(await recordRunnerReady(rebooted))
+    const afterReplay = await readRunnerDemand()
+    assert.equal(afterReplay.reservedSlots, 1)
+    assert.equal(afterReplay.freeSlots, 1)
+    const replacementBoot = { ...multi, bootId: randomUUID() }
+    assert.ok(await recordRunnerReady(replacementBoot))
+    const interrupted = await prisma.session.findUniqueOrThrow({
+      where: { id: live.lease.sessionId },
+    })
+    assert.equal(interrupted.status, 'PAUSED')
+    assert.equal((await readRunnerDemand()).reservedSlots, 0)
+    assert.ok(await beginRunnerDrain(replacementBoot))
+    assert.ok(await retireDrainedRunner(replacementBoot))
+
     const rejected = await claimSessionAttempt('rejected', 30000, replacement)
     assert(rejected)
     await prisma.sessionAttempt.update({

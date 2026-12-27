@@ -1,6 +1,6 @@
 import { appendSessionEvent } from './session-attempts'
 import { prisma } from './db'
-import type { Prisma } from './generated/prisma/client'
+import { Prisma } from './generated/prisma/client'
 
 export interface EnrolledRunnerBoot {
   runnerId: string
@@ -60,59 +60,93 @@ async function endBootAttempts(
 }
 
 /** The caller reports readiness only after the configured runner accepts signed admission. */
+function readyBoot(runner: EnrolledRunnerBoot) {
+  return Prisma.sql`
+    "runnerId" = ${runner.runnerId}::uuid AND "bootId" = ${runner.bootId}::uuid
+      AND "releaseSha256" = ${runner.releaseSha256} AND "state" = 'READY'
+      AND "ec2Account" IS NOT DISTINCT FROM ${runner.instance?.account ?? null}::text
+      AND "ec2Region" IS NOT DISTINCT FROM ${runner.instance?.region ?? null}::text
+      AND "ec2InstanceId" IS NOT DISTINCT FROM ${runner.instance?.id ?? null}::text
+  `
+}
+
 export function recordRunnerReady(runner: EnrolledRunnerBoot) {
-  const { runnerId, bootId, releaseSha256, endpoint, instance, sandboxSlots = 1 } = runner
+  const { runnerId, endpoint, sandboxSlots = 1 } = runner
   return prisma.$transaction(async (tx) => {
     if (!(await tryLockRunner(tx, runnerId))) return false
-    if (instance) {
-      const stale = await tx.runnerEnrollment.findMany({
-        where: {
-          ec2Account: instance.account,
-          ec2Region: instance.region,
-          ec2InstanceId: instance.id,
-          state: { not: 'RETIRED' },
-          NOT: { runnerId, bootId },
-        },
-        select: { runnerId: true, bootId: true },
-      })
-      for (const old of stale) {
-        await tx.runnerEnrollment.updateMany({
-          where: {
-            runnerId: old.runnerId,
-            bootId: old.bootId,
-            state: { not: 'RETIRED' },
-          },
-          data: { state: 'RETIRED' },
-        })
-        await endBootAttempts(
-          tx,
-          old.runnerId,
-          old.bootId,
-          'Runner host rebooted; previous boot superseded',
-        )
-      }
-    }
-    const updated = await tx.$executeRaw`
-      INSERT INTO "RunnerEnrollment" ("runnerId", "bootId", "releaseSha256", "state", "lastReadyAt", "endpoint", "ec2Account", "ec2Region", "ec2InstanceId", "sandboxSlots")
-      SELECT ${runnerId}::uuid, ${bootId}::uuid, ${releaseSha256}, 'READY', timezone('UTC', clock_timestamp()),
-        ${endpoint ?? null}, ${instance?.account ?? null}, ${instance?.region ?? null}, ${instance?.id ?? null}, ${sandboxSlots}::integer
-      WHERE NOT EXISTS (
-        SELECT FROM "RunnerEnrollment" WHERE "runnerId" = ${runnerId}::uuid
-          AND "bootId" <> ${bootId}::uuid AND "state" <> 'RETIRED'
-      ) AND NOT EXISTS (
-        SELECT FROM "SessionAttempt" WHERE "sandboxRunnerId" = ${runnerId}::uuid
-          AND "sandboxBootId" <> ${bootId}::uuid AND "status" <> 'ENDED'
-      )
-      ON CONFLICT ("runnerId", "bootId") DO UPDATE SET "lastReadyAt" = EXCLUDED."lastReadyAt",
-        "endpoint" = EXCLUDED."endpoint", "sandboxSlots" = EXCLUDED."sandboxSlots"
-      WHERE "RunnerEnrollment"."state" = 'READY'
-        AND "RunnerEnrollment"."releaseSha256" = EXCLUDED."releaseSha256"
-        AND "RunnerEnrollment"."ec2Account" IS NOT DISTINCT FROM EXCLUDED."ec2Account"
-        AND "RunnerEnrollment"."ec2Region" IS NOT DISTINCT FROM EXCLUDED."ec2Region"
-        AND "RunnerEnrollment"."ec2InstanceId" IS NOT DISTINCT FROM EXCLUDED."ec2InstanceId"
+    const refreshed = await tx.$executeRaw`
+      UPDATE "RunnerEnrollment"
+      SET "lastReadyAt" = timezone('UTC', clock_timestamp()),
+          "endpoint" = ${endpoint ?? null}, "sandboxSlots" = ${sandboxSlots}::integer
+      WHERE ${readyBoot(runner)}
     `
-    return updated === 1
+    if (refreshed) return true
+
+    return enrollNewBoot(tx, runner)
   })
+}
+
+async function enrollNewBoot(tx: Prisma.TransactionClient, runner: EnrolledRunnerBoot) {
+  const { runnerId, bootId, releaseSha256, endpoint, instance, sandboxSlots = 1 } = runner
+  const location = instance && {
+    ec2Account: instance.account,
+    ec2Region: instance.region,
+    ec2InstanceId: instance.id,
+  }
+  const previous =
+    location &&
+    (await tx.runnerEnrollment.findFirst({
+      where: { ...location, state: { not: 'RETIRED' } },
+      select: { runnerId: true, bootId: true },
+    }))
+  if (previous && !(await tryLockRunner(tx, previous.runnerId))) return false
+
+  // Reject stale heartbeats before retiring any boot or ending its attempts.
+  const conflict = await tx.runnerEnrollment.findFirst({
+    where: {
+      runnerId,
+      OR: [{ bootId }, { state: { not: 'RETIRED' }, NOT: previous ?? undefined }],
+    },
+    select: { bootId: true },
+  })
+  if (conflict) return false
+
+  const active = await tx.sessionAttempt.findFirst({
+    where: {
+      sandboxRunnerId: runnerId,
+      sandboxBootId: { not: bootId },
+      status: { not: 'ENDED' },
+      NOT: previous
+        ? { sandboxRunnerId: previous.runnerId, sandboxBootId: previous.bootId }
+        : undefined,
+    },
+    select: { id: true },
+  })
+  if (active) return false
+
+  if (previous) {
+    await tx.runnerEnrollment.update({
+      where: { runnerId_bootId: previous },
+      data: { state: 'RETIRED' },
+    })
+    await endBootAttempts(
+      tx,
+      previous.runnerId,
+      previous.bootId,
+      'Runner host rebooted; previous boot superseded',
+    )
+  }
+  await tx.$executeRaw`
+      INSERT INTO "RunnerEnrollment" (
+        "runnerId", "bootId", "releaseSha256", "state", "lastReadyAt",
+        "endpoint", "ec2Account", "ec2Region", "ec2InstanceId", "sandboxSlots"
+      ) VALUES (
+        ${runnerId}::uuid, ${bootId}::uuid, ${releaseSha256}, 'READY', timezone('UTC', clock_timestamp()),
+        ${endpoint ?? null}, ${instance?.account ?? null}, ${instance?.region ?? null},
+        ${instance?.id ?? null}, ${sandboxSlots}::integer
+      )
+    `
+  return true
 }
 
 export async function runnerSlotAvailable(
@@ -122,11 +156,7 @@ export async function runnerSlotAvailable(
   if (!(await tryLockRunner(tx, runner.runnerId))) return false
   const [boot] = await tx.$queryRaw<{ sandboxSlots: number }[]>`
     SELECT "sandboxSlots" FROM "RunnerEnrollment"
-    WHERE "runnerId" = ${runner.runnerId}::uuid AND "bootId" = ${runner.bootId}::uuid
-      AND "releaseSha256" = ${runner.releaseSha256} AND "state" = 'READY'
-      AND "ec2Account" IS NOT DISTINCT FROM ${runner.instance?.account ?? null}::text
-      AND "ec2Region" IS NOT DISTINCT FROM ${runner.instance?.region ?? null}::text
-      AND "ec2InstanceId" IS NOT DISTINCT FROM ${runner.instance?.id ?? null}::text
+    WHERE ${readyBoot(runner)}
       AND "endpoint" IS NOT DISTINCT FROM ${runner.endpoint ?? null}::text
       AND "lastReadyAt" > timezone('UTC', clock_timestamp()) - ${READY_TTL_MS} * interval '1 millisecond'
   `
