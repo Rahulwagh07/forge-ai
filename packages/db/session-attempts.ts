@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { prisma } from './db'
+import { eligibleSession, ownerHasNoAttempt } from './queue-eligibility'
 import { runnerSlotAvailable, type EnrolledRunnerBoot } from './runner-enrollment'
 import { Prisma } from './generated/prisma/client'
 
@@ -26,11 +27,6 @@ export async function claimSessionAttempt(
 ) {
   return prisma.$transaction(async (tx) => {
     if (runner && !(await runnerSlotAvailable(tx, runner))) return null
-    const authorized = Prisma.sql`EXISTS (
-      SELECT FROM "Repo" r JOIN "GithubInstallation" i ON i."id"=r."installationId"
-      WHERE r."id"=s."repoId" AND r."removedAt" IS NULL
-        AND i."userId"=s."userId" AND i."revokedAt" IS NULL
-    )`
     // Hold the owner lock through reservation and recheck the active cap
     // in a separate statement after acquiring the lock.
     const [owner] = runner
@@ -38,33 +34,24 @@ export async function claimSessionAttempt(
       SELECT u."id" FROM "User" u
       JOIN (
         SELECT DISTINCT ON (s."userId") s."userId",s."createdAt",s."id" FROM "Session" s
-        WHERE s."status"='QUEUED'
-          AND s."publicationId" IS NULL AND ${authorized} AND s."nextEligibleAt"<=timezone('UTC',now())
-          AND s."lastActiveAt">=timezone('UTC',now()) - interval '24 hours'
+        WHERE ${eligibleSession}
         ORDER BY s."userId",s."createdAt",s."id"
       ) q ON q."userId"=u."id"
-      WHERE NOT EXISTS (
-        SELECT FROM "SessionAttempt" a JOIN "Session" active ON active."id"=a."sessionId"
-        WHERE active."userId"=u."id" AND a."status"<>'ENDED'
-      )
+      WHERE ${ownerHasNoAttempt(Prisma.sql`u."id"`)}
       ORDER BY u."lastDispatchAt" NULLS FIRST,q."createdAt",q."id"
       LIMIT 1 FOR UPDATE OF u SKIP LOCKED
     `
       : []
     if (runner && !owner) return null
     const scope = owner ? Prisma.sql`s."userId"=${owner.id}` : Prisma.sql`TRUE`
-    const activeScope = owner
-      ? Prisma.sql`active."userId"=${owner.id}`
-      : Prisma.sql`active."id"=s."id"`
+    const available = owner
+      ? ownerHasNoAttempt(Prisma.sql`${owner.id}`)
+      : Prisma.sql`NOT EXISTS (
+          SELECT FROM "SessionAttempt" WHERE "sessionId" = s."id" AND "status" <> 'ENDED'
+        )`
     const [session] = await tx.$queryRaw<{ id: string }[]>`
       SELECT s."id" FROM "Session" s
-      WHERE s."status" = 'QUEUED' AND s."publicationId" IS NULL AND ${scope} AND ${authorized}
-        AND s."nextEligibleAt" <= timezone('UTC', clock_timestamp())
-        AND s."lastActiveAt">=timezone('UTC',now()) - interval '24 hours'
-        AND NOT EXISTS (
-          SELECT FROM "SessionAttempt" a JOIN "Session" active ON active."id"=a."sessionId"
-          WHERE ${activeScope} AND a."status" <> 'ENDED'
-        )
+      WHERE ${eligibleSession} AND ${scope} AND ${available}
       ORDER BY s."createdAt", s."id"
       LIMIT 1 FOR UPDATE OF s SKIP LOCKED
     `

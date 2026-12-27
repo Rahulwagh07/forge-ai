@@ -11,7 +11,7 @@ export interface EnrolledRunnerBoot {
   sandboxSlots?: number
 }
 
-const READY_TTL_MS = 12_000
+export const READY_TTL_MS = 12_000
 
 export async function tryLockRunner(tx: Prisma.TransactionClient, runnerId: string) {
   const [row] = await tx.$queryRaw<{ acquired: boolean }[]>`
@@ -120,77 +120,26 @@ export async function runnerSlotAvailable(
   runner: EnrolledRunnerBoot,
 ) {
   if (!(await tryLockRunner(tx, runner.runnerId))) return false
-  const [row] = await tx.$queryRaw<{ available: boolean }[]>`
-    SELECT EXISTS (
-      SELECT FROM "RunnerEnrollment" e WHERE "runnerId" = ${runner.runnerId}::uuid
-        AND "bootId" = ${runner.bootId}::uuid AND "releaseSha256" = ${runner.releaseSha256}
-        AND "state" = 'READY'
-        AND "ec2Account" IS NOT DISTINCT FROM ${runner.instance?.account ?? null}::text
-        AND "ec2Region" IS NOT DISTINCT FROM ${runner.instance?.region ?? null}::text
-        AND "ec2InstanceId" IS NOT DISTINCT FROM ${runner.instance?.id ?? null}::text
-        AND "endpoint" IS NOT DISTINCT FROM ${runner.endpoint ?? null}::text
-        AND "lastReadyAt" > timezone('UTC', clock_timestamp()) - ${READY_TTL_MS} * interval '1 millisecond'
-        AND EXISTS (
-          SELECT FROM "SessionAttempt" a
-          WHERE a."sandboxRunnerId" = e."runnerId" AND a."status" <> 'ENDED'
-          HAVING count(*) < least(e."sandboxSlots", ${runner.sandboxSlots ?? 1}::integer)
-            AND count(*) FILTER (WHERE a."status" IN ('RESERVED', 'BOOTING')) = 0
-        )
-    ) AS available
+  const [boot] = await tx.$queryRaw<{ sandboxSlots: number }[]>`
+    SELECT "sandboxSlots" FROM "RunnerEnrollment"
+    WHERE "runnerId" = ${runner.runnerId}::uuid AND "bootId" = ${runner.bootId}::uuid
+      AND "releaseSha256" = ${runner.releaseSha256} AND "state" = 'READY'
+      AND "ec2Account" IS NOT DISTINCT FROM ${runner.instance?.account ?? null}::text
+      AND "ec2Region" IS NOT DISTINCT FROM ${runner.instance?.region ?? null}::text
+      AND "ec2InstanceId" IS NOT DISTINCT FROM ${runner.instance?.id ?? null}::text
+      AND "endpoint" IS NOT DISTINCT FROM ${runner.endpoint ?? null}::text
+      AND "lastReadyAt" > timezone('UTC', clock_timestamp()) - ${READY_TTL_MS} * interval '1 millisecond'
   `
-  return row?.available === true
-}
+  if (!boot) return false
 
-export async function readRunnerDemand() {
-  const [sample] = await prisma.$queryRaw<
-    {
-      queueDepth: number
-      eligibleOwners: number
-      oldestWaitSeconds: number
-      activeSandboxes: number
-      reservedSlots: number
-      freeSlots: number
-      slotDeficit: number
-    }[]
-  >`
-    WITH eligible AS (
-      SELECT count(DISTINCT s."userId")::int AS owners,
-        coalesce(greatest(0, extract(epoch FROM timezone('UTC', now()) -
-          min(s."lastActiveAt")))::int, 0) AS age
-      FROM "Session" s
-      JOIN "Repo" r ON r."id"=s."repoId"
-      JOIN "GithubInstallation" i ON i."id"=r."installationId"
-      WHERE s."status"='QUEUED' AND s."publicationId" IS NULL
-        AND s."nextEligibleAt"<=timezone('UTC', now())
-        AND s."lastActiveAt">=timezone('UTC', now()) - interval '24 hours'
-        AND i."userId"=s."userId" AND i."revokedAt" IS NULL AND r."removedAt" IS NULL
-        AND NOT EXISTS (
-          SELECT FROM "SessionAttempt" a JOIN "Session" active ON active."id"=a."sessionId"
-          WHERE active."userId"=s."userId" AND a."status"<>'ENDED'
-        )
-    ), capacity AS (
-      SELECT coalesce(sum(greatest(0, e."sandboxSlots" - occupied.slots)), 0)::int AS free
-      FROM "RunnerEnrollment" e
-      CROSS JOIN LATERAL (
-        SELECT count(*) AS slots FROM "SessionAttempt" a
-        WHERE a."sandboxRunnerId"=e."runnerId" AND a."status"<>'ENDED'
-      ) occupied
-      WHERE e."state"='READY' AND e."ec2InstanceId" IS NOT NULL
-        AND e."lastReadyAt">timezone('UTC', now()) - ${READY_TTL_MS} * interval '1 millisecond'
-    )
-    SELECT (SELECT count(*)::int FROM "Session" WHERE "status"='QUEUED'
-        AND "publicationId" IS NULL) AS "queueDepth",
-      (SELECT count(*)::int FROM "SessionAttempt" WHERE "sandboxRunnerId" IS NOT NULL
-        AND "status"='EXECUTING') AS "activeSandboxes",
-      (SELECT count(*)::int FROM "SessionAttempt" WHERE "sandboxRunnerId" IS NOT NULL
-        AND "status"<>'ENDED') AS "reservedSlots",
-      eligible.owners AS "eligibleOwners", eligible.age AS "oldestWaitSeconds",
-      capacity.free AS "freeSlots",
-      CASE WHEN eligible.age >= 30 THEN greatest(0, eligible.owners - capacity.free)
-        ELSE 0 END AS "slotDeficit"
-    FROM eligible CROSS JOIN capacity
+  const [usage] = await tx.$queryRaw<{ occupied: number; starting: number }[]>`
+    SELECT count(*)::int AS occupied,
+           count(*) FILTER (WHERE "status" IN ('RESERVED', 'BOOTING'))::int AS starting
+    FROM "SessionAttempt"
+    WHERE "sandboxRunnerId" = ${runner.runnerId}::uuid AND "status" <> 'ENDED'
   `
-  return sample
+  const limit = Math.min(boot.sandboxSlots, runner.sandboxSlots ?? 1)
+  return !!usage && usage.starting === 0 && usage.occupied < limit
 }
 
 export function beginRunnerDrain(runner: EnrolledRunnerBoot) {
