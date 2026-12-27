@@ -1,6 +1,5 @@
 import { prisma } from './db'
-import { Prisma } from './generated/prisma/client'
-import { eligibleSession, ownerHasNoAttempt } from './queue-eligibility'
+import { dispatchableSession } from './queue-eligibility'
 import { READY_TTL_MS } from './runner-enrollment'
 
 const SCALE_OUT_WAIT_SECONDS = 30
@@ -16,7 +15,7 @@ export async function readRunnerDemand() {
         SELECT count(DISTINCT s."userId")::int AS "eligibleOwners",
                greatest(0, extract(epoch FROM timezone('UTC', now()) - min(s."lastActiveAt")))::int AS "oldestWaitSeconds"
         FROM "Session" s
-        WHERE ${eligibleSession} AND ${ownerHasNoAttempt(Prisma.sql`s."userId"`)}
+        WHERE ${dispatchableSession}
       `
 
       const [usage] = await tx.$queryRaw<{ activeSandboxes: number; reservedSlots: number }[]>`

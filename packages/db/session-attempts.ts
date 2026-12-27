@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { prisma } from './db'
-import { eligibleSession, ownerHasNoAttempt } from './queue-eligibility'
+import { lockNextOwner, lockNextSession } from './queue-eligibility'
 import { runnerSlotAvailable, type EnrolledRunnerBoot } from './runner-enrollment'
 import { Prisma } from './generated/prisma/client'
 
@@ -27,37 +27,17 @@ export async function claimSessionAttempt(
 ) {
   return prisma.$transaction(async (tx) => {
     if (runner && !(await runnerSlotAvailable(tx, runner))) return null
-    // Hold the owner lock through reservation and recheck the active cap
-    // in a separate statement after acquiring the lock.
-    const [owner] = runner
-      ? await tx.$queryRaw<{ id: string }[]>`
-      SELECT u."id" FROM "User" u
-      JOIN (
-        SELECT DISTINCT ON (s."userId") s."userId",s."createdAt",s."id" FROM "Session" s
-        WHERE ${eligibleSession}
-        ORDER BY s."userId",s."createdAt",s."id"
-      ) q ON q."userId"=u."id"
-      WHERE ${ownerHasNoAttempt(Prisma.sql`u."id"`)}
-      ORDER BY u."lastDispatchAt" NULLS FIRST,q."createdAt",q."id"
-      LIMIT 1 FOR UPDATE OF u SKIP LOCKED
-    `
-      : []
+    const owner = runner ? await lockNextOwner(tx) : undefined
     if (runner && !owner) return null
-    const scope = owner ? Prisma.sql`s."userId"=${owner.id}` : Prisma.sql`TRUE`
-    const available = owner
-      ? ownerHasNoAttempt(Prisma.sql`${owner.id}`)
-      : Prisma.sql`NOT EXISTS (
-          SELECT FROM "SessionAttempt" WHERE "sessionId" = s."id" AND "status" <> 'ENDED'
-        )`
-    const [session] = await tx.$queryRaw<{ id: string }[]>`
-      SELECT s."id" FROM "Session" s
-      WHERE ${eligibleSession} AND ${scope} AND ${available}
-      ORDER BY s."createdAt", s."id"
-      LIMIT 1 FOR UPDATE OF s SKIP LOCKED
-    `
+
+    const session = await lockNextSession(tx, owner?.id)
     if (!session) return null
-    if (owner)
-      await tx.$executeRaw`UPDATE "User" SET "lastDispatchAt"=timezone('UTC',clock_timestamp()) WHERE "id"=${owner.id}`
+    if (owner) {
+      await tx.$executeRaw`
+        UPDATE "User" SET "lastDispatchAt" = timezone('UTC', clock_timestamp())
+        WHERE "id" = ${owner.id}
+      `
+    }
     const { generation } = await tx.session.update({
       where: { id: session.id },
       data: {

@@ -133,7 +133,16 @@ async function check() {
     }
     hosts.push(multi)
     assert.ok(await recordRunnerReady(multi))
-    assert.equal((await readRunnerDemand())?.freeSlots, 2)
+    const fresh = await readRunnerDemand()
+    assert.equal(fresh.freeSlots, 2)
+    assert.equal(fresh.eligibleOwners, 7)
+    assert.equal(fresh.slotDeficit, 0)
+
+    await prisma.session.updateMany({
+      where: { status: 'QUEUED', userId: { in: users } },
+      data: { lastActiveAt: new Date(Date.now() - 60_000) },
+    })
+    assert.equal((await readRunnerDemand()).slotDeficit, 5)
     const raceForMulti = async () =>
       (
         await Promise.all(
@@ -153,12 +162,21 @@ async function check() {
     const second = await raceForMulti()
     assert.equal(second.length, 1)
     assert.notEqual(starting[0]!.sessionId, second[0]!.sessionId)
-    assert.equal((await readRunnerDemand())?.freeSlots, 0)
+    const occupied = await readRunnerDemand()
+    assert.equal(occupied.freeSlots, 0)
+    assert.equal(occupied.reservedSlots, 2)
+    assert.equal(occupied.activeSandboxes, 1)
+    assert.equal(occupied.eligibleOwners, 5)
+    assert.equal(occupied.slotDeficit, 5)
     await prisma.sessionAttempt.updateMany({
       where: { id: { in: [...starting, ...second].map((lease) => lease.attemptId) } },
       data: { status: 'CLEANING' },
     })
     assert.deepEqual(await raceForMulti(), [])
+    const cleaning = await readRunnerDemand()
+    assert.equal(cleaning.freeSlots, 0)
+    assert.equal(cleaning.activeSandboxes, 0)
+    assert.equal(cleaning.reservedSlots, 2)
     await endSessionAttempt(starting[0]!)
     const reused = await raceForMulti()
     assert.equal(reused.length, 1)
@@ -197,11 +215,18 @@ async function check() {
     assert.equal(paused.status, 'PAUSED')
     assert.match(paused.failureMessage ?? '', /expired/)
 
+    const local = await claimSessionAttempt('local', 30000, undefined, 'docker-test')
+    assert(local)
+    assert.equal(local.lease.firecracker, undefined)
+    assert.equal((await readRunnerDemand()).reservedSlots, 0)
+    await endSessionAttempt(local.lease)
+
     await prisma.githubInstallation.updateMany({
       where: { id: { in: users } },
       data: { revokedAt: new Date() },
     })
     assert.equal(await claimSessionAttempt('revoked', 30000, replacement), null)
+    assert.equal((await readRunnerDemand()).slotDeficit, 0)
     console.log('Revoked installations cannot reserve queued work')
     console.log('Eight owners, eight runner bindings, sixteen claimers and one spare passed')
   } finally {
