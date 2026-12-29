@@ -128,6 +128,11 @@ class DeployRunnersTests(unittest.TestCase):
                           if calls.exists() else [])
             return [call[1] for call in self.calls]
 
+    def test_snapshot_restore_is_opt_in(self):
+        self.deploy(env={"FORGE_RUNNER_SNAPSHOT_RESTORE": "true"})
+        deploy = next(call for call in self.calls if call[1] == "deploy")
+        self.assertIn("SnapshotRestore=true", deploy)
+
     def test_replacements_enroll_before_each_drain(self):
         ops = self.deploy(old=4, desired=4)
         self.assertLess(ops.index("cp"), ops.index("deploy"))

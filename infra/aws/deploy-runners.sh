@@ -94,6 +94,7 @@ prepare_release() {
   params+=("BootstrapArchiveSha256=$digest")
   [[ -z ${FORGE_RUNNER_MIN_SIZE:-} ]] || params+=("RunnerMinSize=$FORGE_RUNNER_MIN_SIZE")
   [[ -z ${FORGE_RUNNER_MAX_SIZE:-} ]] || params+=("RunnerMaxSize=$FORGE_RUNNER_MAX_SIZE")
+  [[ -z ${FORGE_RUNNER_SNAPSHOT_RESTORE:-} ]] || params+=("SnapshotRestore=$FORGE_RUNNER_SNAPSHOT_RESTORE")
   [[ -z ${FORGE_RUNNER_SCALE_OUT:-} ]] || params+=("DemandScaleOut=$FORGE_RUNNER_SCALE_OUT")
   [[ -z ${FORGE_RUNNER_SCALE_OUT_COOLDOWN:-} ]] || params+=("ScaleOutCooldownSeconds=$FORGE_RUNNER_SCALE_OUT_COOLDOWN")
 

@@ -51,6 +51,9 @@ max_guest_memory_mib=$(( memory_kib / 1024 - 512 - CAPACITY_VCPUS * 192 ))
 (( CAPACITY_MEMORY_MIB > max_guest_memory_mib )) && CAPACITY_MEMORY_MIB=$max_guest_memory_mib
 free_bytes=$(df --output=avail -B1 "$DATA/state" | tail -1)
 max_workspace_bytes=$(( free_bytes - 2 * 1024 * 1024 * 1024 ))
+if [[ ${SNAPSHOT_RESTORE:-false} == true ]]; then
+  max_workspace_bytes=$(( max_workspace_bytes - 260 * 1024 * 1024 ))
+fi
 (( CAPACITY_WORKSPACE_BYTES > max_workspace_bytes )) && CAPACITY_WORKSPACE_BYTES=$max_workspace_bytes
 if (( CAPACITY_VCPUS < 1 || CAPACITY_MEMORY_MIB < 256 || CAPACITY_WORKSPACE_BYTES < 134217728 )); then
   echo "Runner lacks allocatable capacity for the Forge guest profile" >&2
@@ -126,6 +129,7 @@ jq -n \
   --arg cgroup_parent "$CGROUP" \
   --argjson sandbox_uid_start 60000 \
   --argjson slots "$SLOTS" \
+  --argjson snapshot_restore "${SNAPSHOT_RESTORE:-false}" \
   --arg guest_image "agent" \
   --argjson jailer "$JAILER_ARR" \
   --argjson firecracker "$FIRECRACKER_ARR" \
@@ -155,7 +159,7 @@ jq -n \
       manifest_sha256: $manifest_sha256,
       verification_key: $verification_key
     }
-  }' > "$ETC/helper.json"
+  } | if $snapshot_restore then .snapshot_restore = true else . end' > "$ETC/helper.json"
 chmod 640 "$ETC/helper.json"
 chown root:forge-runner "$ETC/helper.json"
 

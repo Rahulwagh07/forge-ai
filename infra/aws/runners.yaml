@@ -41,6 +41,11 @@ Parameters:
     Default: 2
     MinValue: 1
     MaxValue: 128
+  SnapshotRestore:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Prepare a host-local template for verified VMGenID-capable guest releases
   DemandScaleOut:
     Type: String
     Default: 'false'
@@ -260,6 +265,7 @@ Resources:
             GUEST_ROOTFS_SHA256=${GuestRootfsSha256}
             GUEST_VERIFICATION_KEY=${GuestVerificationKey}
             SLOTS=${Slots}
+            SNAPSHOT_RESTORE=${SnapshotRestore}
             CAPACITY_VCPUS=${CapacityVcpus}
             CAPACITY_MEMORY_MIB=${CapacityMemoryMiB}
             CAPACITY_WORKSPACE_BYTES=${CapacityWorkspaceBytes}
