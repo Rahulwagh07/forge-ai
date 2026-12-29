@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createPrivateKey, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { FirecrackerClient, type FirecrackerBinding } from '@repo/sandbox'
+import { FirecrackerClient, guestResources, type FirecrackerBinding } from '@repo/sandbox'
 
 const socket = process.env.FORGE_WORKER_API_SOCKET!
 const binding: FirecrackerBinding = JSON.parse(process.env.FORGE_WORKER_API_BINDING!)
@@ -21,7 +21,10 @@ const stale = new FirecrackerClient(socket, key(7), {
   generation: binding.generation + 1,
 })
 const unauthorized = new FirecrackerClient(socket, key(9), binding)
-const resources = { vcpus: 1, memory_mib: 128, workspace_bytes: 16 * 1024 * 1024 }
+const resources =
+  process.env.FORGE_TEST_SNAPSHOT === 'true'
+    ? guestResources
+    : { vcpus: 1, memory_mib: 128, workspace_bytes: 16 * 1024 * 1024 }
 
 const initialExpiry = Date.now() + 6500
 await client.create(randomUUID(), digest, resources, initialExpiry)

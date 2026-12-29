@@ -47,7 +47,7 @@ fn compare_cached_cold_boot_and_golden_restore() -> io::Result<()> {
     // Early snapshots on WSL KVM answered vsock probes but stalled the first
     // command. Cross the first guest uptime second once, before capture.
     let preparation = Instant::now();
-    wait_for_snapshot(&golden)?;
+    super::wait_for_snapshot(&golden.guest, golden.deadline)?;
     println!(
         "template_wait_ms={:.1}",
         preparation.elapsed().as_secs_f64() * 1000.0
@@ -121,37 +121,6 @@ fn compare_cached_cold_boot_and_golden_restore() -> io::Result<()> {
     report("cold", &cold);
     report("restore", &restored);
     Ok(())
-}
-
-fn wait_for_snapshot(vm: &Vm) -> io::Result<()> {
-    let client = GuestClient::new(vm.guest.clone());
-    let mut command = client.execute(
-        Uuid::new_v4(),
-        vec![
-            "/bin/sh".into(),
-            "-c".into(),
-            r#"while read -r uptime idle < /proc/uptime; do
-                 case "$uptime" in
-                   0.*) /bin/busybox sleep 0.05 || exit 1 ;;
-                   [1-9]*) exit 0 ;;
-                   *) exit 1 ;;
-                 esac
-               done
-               exit 1"#
-                .into(),
-        ],
-        2000,
-        vm.deadline,
-    )?;
-    match command.next(vm.deadline)? {
-        Some(Frame::Exit {
-            code: Some(0),
-            outcome: Outcome::Exited,
-            truncated: false,
-            ..
-        }) => Ok(()),
-        _ => Err(io::Error::other("guest did not reach snapshot uptime")),
-    }
 }
 
 fn run_first_tool(client: &GuestClient, attempt: Uuid, deadline: Instant) -> io::Result<Vec<u8>> {

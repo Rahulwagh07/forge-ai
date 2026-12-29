@@ -5,10 +5,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use forge_firecracker_protocol::guest::{Frame, Outcome};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::release::remaining;
+use crate::{guest::GuestClient, release::remaining};
 
 const MAX_API_HEADERS: usize = 4096;
 const MAX_API_ERROR: usize = 1024;
@@ -23,7 +24,7 @@ pub(crate) fn put(socket: &Path, route: &str, body: &Value, deadline: Instant) -
 #[path = "startup_benchmark.rs"]
 mod startup_benchmark;
 
-fn request(
+pub(crate) fn request(
     socket: &Path,
     method: &str,
     route: &str,
@@ -66,6 +67,37 @@ fn request(
         "Firecracker rejected {route}: {status} {}",
         String::from_utf8_lossy(&detail)
     )))
+}
+
+pub(crate) fn wait_for_snapshot(guest: &Path, deadline: Instant) -> io::Result<()> {
+    let client = GuestClient::new(guest.to_owned());
+    let mut command = client.execute(
+        Uuid::new_v4(),
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"while read -r uptime idle < /proc/uptime; do
+                 case "$uptime" in
+                   0.*) /bin/busybox sleep 0.05 || exit 1 ;;
+                   [1-9]*) exit 0 ;;
+                   *) exit 1 ;;
+                 esac
+               done
+               exit 1"#
+                .into(),
+        ],
+        2000,
+        deadline,
+    )?;
+    match command.next(deadline)? {
+        Some(Frame::Exit {
+            code: Some(0),
+            outcome: Outcome::Exited,
+            truncated: false,
+            ..
+        }) => Ok(()),
+        _ => Err(io::Error::other("guest did not reach snapshot uptime")),
+    }
 }
 
 pub(crate) fn probe(socket: &Path, deadline: Instant) -> io::Result<()> {

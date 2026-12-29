@@ -94,6 +94,7 @@ impl Fixture {
             guest_image: GuestImage::BootProbe,
             release,
             guest_cache: None,
+            snapshot_restore: false,
         };
         Self {
             root,
@@ -124,7 +125,8 @@ impl Fixture {
 
     fn start(&mut self) {
         let mut helper = self.helper_command().spawn().unwrap();
-        wait(Duration::from_secs(4), || {
+        let timeout = if self.config.snapshot_restore { 35 } else { 4 };
+        wait(Duration::from_secs(timeout), || {
             assert!(
                 helper.try_wait().unwrap().is_none(),
                 "jailer helper failed to start"
@@ -654,14 +656,29 @@ fn guest_agent_streams_transfers_cancels_and_shuts_down() {
 #[test]
 #[ignore = "requires the WSL worker runtime, root fixture, and real KVM"]
 fn worker_client_controls_guest_through_signed_api() {
+    signed_worker_session(false);
+}
+
+#[test]
+#[ignore = "requires the WSL worker runtime, root fixture, and real KVM"]
+fn worker_client_controls_restored_guest_through_signed_api() {
+    signed_worker_session(true);
+}
+
+fn signed_worker_session(restore: bool) {
     use ed25519_dalek::SigningKey;
     use nix::unistd::{Gid, Uid, chown};
 
     let mut fixture = Fixture::new();
     fixture.install_agent();
     fixture.enable_controllers();
+    fixture.config.snapshot_restore = restore;
     fixture.start();
-    let intent = fixture.intent();
+    let intent = if restore {
+        agent_intent(&fixture)
+    } else {
+        fixture.intent()
+    };
     let api_dir = fixture.root.path().join("api");
     let journal = api_dir.join("journal");
     let socket = api_dir.join("worker.sock");
@@ -712,6 +729,7 @@ fn worker_client_controls_guest_through_signed_api() {
             .arg(env::var_os("FORGE_WORKER_NODE").unwrap())
             .args(["--import", "tsx/esm", "tests/firecracker-guest-smoke.ts"])
             .current_dir(worker)
+            .env("FORGE_TEST_SNAPSHOT", restore.to_string())
             .env("FORGE_WORKER_API_SOCKET", socket)
             .env(
                 "FORGE_WORKER_API_BINDING",
@@ -739,5 +757,133 @@ impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[ignore = "requires a privileged KVM jailer and the signed agent fixture"]
+fn snapshot_restore_isolated_and_cold_fallback() {
+    let mut fixture = Fixture::new();
+    fixture.install_agent();
+    fixture.enable_controllers();
+    fixture.config.snapshot_restore = true;
+    fixture.start();
+    let memory = fixture.config.state_dir.join("base.mem");
+    assert!(memory.is_file());
+    let mismatch = fixture.intent();
+    boot_agent(&fixture, &mismatch, 0, false);
+    fixture.client("destroy", &mismatch, 10000, true);
+    fixture.assert_clean(mismatch.binding);
+    let first = agent_intent(&fixture);
+    let second = agent_intent(&fixture);
+    let (id, ..) = boot_agent(&fixture, &first, 0, true);
+    let (other_id, ..) = boot_agent(&fixture, &second, 1, true);
+    assert_ne!(id, other_id);
+    for intent in [&first, &second] {
+        fixture.client("destroy", intent, 10000, true);
+        fixture.assert_clean(intent.binding);
+    }
+
+    // Simulate a state-file checksum failure after the metadata checks pass.
+    let state = fixture.config.state_dir.join("base.state");
+    let modified = state.metadata().unwrap().modified().unwrap();
+    let mut bytes = fs::read(&state).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&state, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&state)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let fallback = agent_intent(&fixture);
+    boot_agent(&fixture, &fallback, 0, false);
+    fixture.client("destroy", &fallback, 10000, true);
+    fixture.assert_clean(fallback.binding);
+}
+
+fn agent_intent(fixture: &Fixture) -> CreateIntent {
+    let mut intent = fixture.intent();
+    intent.resources.memory_mib = NonZeroU32::new(256).unwrap();
+    intent.resources.workspace_bytes = NonZeroU64::new(128 * MIB).unwrap();
+    intent
+}
+
+fn boot_agent(
+    fixture: &Fixture,
+    intent: &CreateIntent,
+    slot: u32,
+    restored: bool,
+) -> (Uuid, Duration, Duration) {
+    let started = Instant::now();
+    fixture.client("create", intent, 25_000, true);
+    let ready = started.elapsed();
+    let (root, _, _) = fixture.paths(intent.binding);
+    let client = GuestClient::new(root.join("run/guest.sock"));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut command = client.execute(Uuid::new_v4(), vec!["/bin/sh".into(), "-c".into(),
+            "test -z \"$(/bin/busybox ls -A)\" && /bin/busybox cat /proc/sys/kernel/random/boot_id && echo private > marker".into()], 2000, deadline).unwrap();
+    let mut bytes = vec![];
+    loop {
+        let frame = command.next(deadline).unwrap().expect("missing exit frame");
+        match frame {
+            Frame::Output {
+                channel: Channel::Stdout,
+                data,
+            } => bytes.extend(data),
+            Frame::Exit {
+                code: Some(0),
+                outcome: Outcome::Exited,
+                ..
+            } => break,
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+
+    let first_tool = started.elapsed();
+    fixture.assert_isolated(intent.binding, slot);
+    let pid = fs::read_to_string(root.join("firecracker.pid")).unwrap();
+    let maps = fs::read_to_string(format!("/proc/{}/maps", pid.trim())).unwrap();
+    assert_eq!(maps.contains("base.mem"), restored);
+    let id = Uuid::parse_str(std::str::from_utf8(&bytes).unwrap().trim()).unwrap();
+    (id, ready, first_tool)
+}
+
+#[test]
+#[ignore = "requires the privileged KVM fixture and performs 80 sequential launches"]
+fn benchmark_jailed_agent_startup() {
+    let mut fixture = Fixture::new();
+    fixture.install_agent();
+    fixture.enable_controllers();
+    let mut ids = std::collections::HashSet::new();
+    for restore in [false, true] {
+        fixture.config.snapshot_restore = restore;
+        let started = Instant::now();
+        fixture.start();
+        eprintln!("restore={restore} helper_start={:?}", started.elapsed());
+        let mut readiness = Vec::new();
+        let mut tools = Vec::new();
+        for _ in 0..40 {
+            let intent = agent_intent(&fixture);
+            let (id, ready, tool) = boot_agent(&fixture, &intent, 0, restore);
+            assert!(ids.insert(id), "guest boot ID was reused");
+            readiness.push(ready);
+            tools.push(tool);
+            fixture.client("destroy", &intent, 10000, true);
+            fixture.assert_clean(intent.binding);
+        }
+        for (name, mut samples) in [("guest_ready", readiness), ("first_tool", tools)] {
+            samples.sort_unstable();
+            let ms = |percent: usize| {
+                samples[(samples.len() * percent).div_ceil(100) - 1].as_secs_f64() * 1000.
+            };
+            eprintln!(
+                "restore={restore} {name} p50_ms={:.1} p95_ms={:.1} p99_ms={:.1}",
+                ms(50),
+                ms(95),
+                ms(99)
+            );
+        }
+        fixture.stop();
     }
 }
