@@ -29,6 +29,11 @@ main() {
 validate_settings() {
   [[ $desired =~ ^[1-4]$ ]] || die "FORGE_RUNNER_COUNT must be 1-4"
 
+  if [[ -n ${FORGE_RUNNER_MAX_SIZE:-} ]]; then
+    [[ $FORGE_RUNNER_MAX_SIZE =~ ^[2-5]$ ]] || die "FORGE_RUNNER_MAX_SIZE must be 2-5"
+    (( desired < FORGE_RUNNER_MAX_SIZE )) || die "FORGE_RUNNER_COUNT must leave one ASG surge slot."
+  fi
+
   local timeout
   for timeout in FORGE_RUNNER_REFRESH_TIMEOUT_SECONDS FORGE_RUNNER_DRAIN_TIMEOUT_SECONDS \
       FORGE_RUNNER_ENROLLMENT_TIMEOUT_SECONDS; do

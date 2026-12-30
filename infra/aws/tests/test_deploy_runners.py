@@ -128,6 +128,11 @@ class DeployRunnersTests(unittest.TestCase):
                           if calls.exists() else [])
             return [call[1] for call in self.calls]
 
+    def test_invalid_surge_capacity_fails_before_aws_calls(self):
+        for maximum in ("2", "6", "bad"):
+            self.assertEqual(self.deploy(desired=2, env={"FORGE_RUNNER_MAX_SIZE": maximum},
+                                         success=False), [])
+
     def test_snapshot_restore_is_opt_in(self):
         self.deploy(env={"FORGE_RUNNER_SNAPSHOT_RESTORE": "true"})
         deploy = next(call for call in self.calls if call[1] == "deploy")

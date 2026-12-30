@@ -73,6 +73,9 @@ jobs:
           FORGE_GITHUB_APP_SLUG: ${{ vars.FORGE_GITHUB_APP_SLUG }}
           FORGE_WEB_COUNT: ${{ vars.FORGE_WEB_COUNT }}
           FORGE_WORKER_COUNT: ${{ vars.FORGE_WORKER_COUNT }}
+          FORGE_WORKER_CONCURRENCY: ${{ vars.FORGE_WORKER_CONCURRENCY }}
+          FORGE_MAX_SANDBOXES_PER_RUNNER: ${{ vars.FORGE_MAX_SANDBOXES_PER_RUNNER }}
+          FORGE_REDIS_TRANSIT_MODE: ${{ vars.FORGE_REDIS_TRANSIT_MODE }}
           FORGE_PUBLISHER_COUNT: ${{ vars.FORGE_PUBLISHER_COUNT }}
         run: bash infra/aws/deploy-staging.sh all
 
@@ -93,6 +96,11 @@ jobs:
         env:
           FORGE_RUNNER_DEPLOY_ROLE_ARN: ${{ needs.deploy.outputs.runner_cfn_role }}
           FORGE_RUNNER_COUNT: ${{ needs.deploy.outputs.runner_count }}
+          FORGE_RUNNER_MIN_SIZE: ${{ vars.FORGE_RUNNER_MIN_SIZE }}
+          FORGE_RUNNER_MAX_SIZE: ${{ vars.FORGE_RUNNER_MAX_SIZE }}
+          FORGE_RUNNER_SCALE_OUT: ${{ vars.FORGE_RUNNER_SCALE_OUT }}
+          FORGE_RUNNER_SCALE_OUT_COOLDOWN: ${{ vars.FORGE_RUNNER_SCALE_OUT_COOLDOWN }}
+          FORGE_RUNNER_SNAPSHOT_RESTORE: ${{ vars.FORGE_RUNNER_SNAPSHOT_RESTORE }}
           FORGE_GUEST_BUCKET_NAME: ${{ vars.FORGE_GUEST_BUCKET_NAME }}
           FORGE_GUEST_BUCKET_OWNER: ${{ vars.FORGE_GUEST_BUCKET_OWNER }}
           FORGE_GUEST_KMS_KEY_ARN: ${{ vars.FORGE_GUEST_KMS_KEY_ARN }}
