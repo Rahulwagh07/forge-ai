@@ -1,16 +1,12 @@
+import { isDeepStrictEqual } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { buildReview } from './review.ts'
-import { appendSessionEvent, prisma, type Prisma } from '@repo/db'
+import { appendSessionEvent, prisma, type Prisma, type WorkspaceCheckpoint } from '@repo/db'
 import type { FirecrackerSandbox } from '@repo/sandbox'
 import { z } from 'zod'
 import { requireAttempt, writeAttempt, assertActiveAttempt } from '../runtime/attempt.ts'
 import { log } from '../runtime/log.ts'
-import {
-  CheckpointStore,
-  checksum,
-  MAX_CHECKPOINT_BYTES,
-  type CheckpointObject,
-} from './checkpoint-store.ts'
+import { CheckpointStore, checksum, type CheckpointObject } from './checkpoint-store.ts'
 
 const FORMAT = 1
 const manifest = z.strictObject({
@@ -20,6 +16,49 @@ const manifest = z.strictObject({
   base: z.string().regex(/^[a-f0-9]{40}$/),
   files: z.array(z.strictObject({ path: z.string(), base64: z.string() })).max(128),
 })
+
+type Ownership = { userId: string; repoId: string; installationId: string }
+
+export function checkpointScope({ userId, installationId, repoId }: Ownership, sessionId: string) {
+  return checksum(Buffer.from(JSON.stringify([userId, installationId, repoId, sessionId])))
+}
+
+function checkpointKey(scope: string, id: string) {
+  return `workspace/v1/${scope}/${id}`
+}
+
+export async function readCheckpointFiles(
+  store: CheckpointStore,
+  row: WorkspaceCheckpoint,
+  scope: string,
+  base: string,
+) {
+  if (
+    row.manifestVersion !== FORMAT ||
+    row.baseCommit !== base ||
+    row.objectKey !== checkpointKey(scope, row.id) ||
+    !row.objectVersion ||
+    !row.sha256 ||
+    row.sizeBytes === null
+  ) {
+    throw new Error('Workspace checkpoint does not match the pinned repository')
+  }
+  const body = await store.get({
+    key: row.objectKey,
+    version: row.objectVersion,
+    bytes: Number(row.sizeBytes),
+    sha256: row.sha256,
+  })
+  const parsed = manifest.parse(JSON.parse(body.toString('utf8')))
+  if (parsed.checkpoint !== row.id || parsed.scope !== scope || parsed.base !== base) {
+    throw new Error('Workspace checkpoint manifest binding mismatch')
+  }
+  return parsed.files.map(({ path, base64 }) => {
+    const data = Buffer.from(base64, 'base64')
+    if (data.toString('base64') !== base64) throw new Error('Invalid workspace checkpoint bytes')
+    return { path, data }
+  })
+}
 
 export class WorkspaceCheckpointError extends Error {
   constructor(
@@ -39,14 +78,10 @@ export class WorkspaceCheckpoints {
     private readonly store: CheckpointStore,
     private readonly sandbox: FirecrackerSandbox,
     private readonly sessionId: string,
-    ownership: { userId: string; repoId: string; installationId: string },
+    ownership: Ownership,
     private readonly base: string,
   ) {
-    this.scope = checksum(
-      Buffer.from(
-        JSON.stringify([ownership.userId, ownership.installationId, ownership.repoId, sessionId]),
-      ),
-    )
+    this.scope = checkpointScope(ownership, sessionId)
   }
 
   async restore(signal: AbortSignal) {
@@ -87,33 +122,7 @@ export class WorkspaceCheckpoints {
         throw new Error('No verified workspace checkpoint is available to restore')
       return false
     }
-    if (
-      row.manifestVersion !== FORMAT ||
-      row.baseCommit !== this.base ||
-      row.objectKey !== this.key(row.id) ||
-      !row.objectVersion ||
-      !row.sha256 ||
-      row.sizeBytes === null ||
-      row.sizeBytes < 1n ||
-      row.sizeBytes > BigInt(MAX_CHECKPOINT_BYTES)
-    ) {
-      throw new Error('Workspace checkpoint does not match the pinned repository')
-    }
-    const body = await this.store.get({
-      key: row.objectKey,
-      version: row.objectVersion,
-      bytes: Number(row.sizeBytes),
-      sha256: row.sha256,
-    })
-    const parsed = manifest.parse(JSON.parse(body.toString('utf8')))
-    if (parsed.checkpoint !== row.id || parsed.scope !== this.scope || parsed.base !== this.base) {
-      throw new Error('Workspace checkpoint manifest binding mismatch')
-    }
-    const files = parsed.files.map(({ path, base64 }) => {
-      const data = Buffer.from(base64, 'base64')
-      if (data.toString('base64') !== base64) throw new Error('Invalid workspace checkpoint bytes')
-      return { path, data }
-    })
+    const files = await readCheckpointFiles(this.store, row, this.scope, this.base)
     await this.sandbox.restoreFiles(files, signal)
     this.savedRevision = this.sandbox.workspaceRevision
     return true
@@ -153,7 +162,7 @@ export class WorkspaceCheckpoints {
         }),
       )
       const uploadStarted = performance.now()
-      const object = await this.store.put(this.key(id), body)
+      const object = await this.store.put(checkpointKey(this.scope, id), body)
       log.info('checkpoint uploaded', {
         sessionId: this.sessionId,
         bytes: body.length,
@@ -172,13 +181,9 @@ export class WorkspaceCheckpoints {
           where: { id, attemptId, status: { in: ['CAPTURING', 'UPLOADING'] } },
           data: { status: 'FAILED' },
         }),
-      ).catch(() => {})
+      ).catch(() => log.warn('checkpoint failure could not be recorded', { attemptId, id }))
       throw new WorkspaceCheckpointError('save', error)
     }
-  }
-
-  private key(id: string) {
-    return `workspace/v1/${this.scope}/${id}`
   }
 
   private async commit(
@@ -189,22 +194,18 @@ export class WorkspaceCheckpoints {
     review: ReturnType<typeof buildReview>,
   ) {
     const sessionId = this.sessionId
-    const priorFiles = new Map(this.previousReview?.map((f) => [f.path, f]))
-    const changed = review.filter(
-      (row) => JSON.stringify(priorFiles.get(row.path)) !== JSON.stringify(row),
-    )
-    const retained = new Set(review.map((f) => f.path))
-    const obsolete = [...priorFiles.keys()].filter((path) => !retained.has(path))
-    const replaced = [
-      ...obsolete,
-      ...changed.filter((f) => priorFiles.has(f.path)).map((f) => f.path),
-    ]
+    const priorFiles = new Map(this.previousReview?.map((file) => [file.path, file]))
+    const changed = []
+    for (const file of review) {
+      if (isDeepStrictEqual(priorFiles.get(file.path), file)) priorFiles.delete(file.path)
+      else changed.push({ ...file, sessionId })
+    }
+    const replaced = [...priorFiles.keys()]
     if (!this.previousReview || replaced.length)
       await tx.sessionDiffFile.deleteMany({
         where: { sessionId, ...(this.previousReview ? { path: { in: replaced } } : {}) },
       })
-    if (changed.length)
-      await tx.sessionDiffFile.createMany({ data: changed.map((row) => ({ ...row, sessionId })) })
+    if (changed.length) await tx.sessionDiffFile.createMany({ data: changed })
     await appendSessionEvent(tx, sessionId, requireAttempt(sessionId).generation, 'stream', {
       type: 'diff',
       files: review.map(({ path, status, additions, deletions, binary, contentTooLarge }) => ({
