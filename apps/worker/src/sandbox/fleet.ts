@@ -2,14 +2,8 @@ import { execFile } from 'node:child_process'
 import { createPrivateKey, type KeyObject } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { promisify } from 'node:util'
-import { recordRunnerReady, type EnrolledRunnerBoot } from '@repo/db'
-import {
-  FirecrackerClient,
-  FirecrackerSandbox,
-  RunnerConnection,
-  guestResources,
-  type RunnerTlsEndpoint,
-} from '@repo/sandbox'
+import { recordRunnerReady, type AttemptLease, type EnrolledRunnerBoot } from '@repo/db'
+import { RunnerConnection, guestResources, type RunnerTlsEndpoint } from '@repo/sandbox'
 import { z } from 'zod'
 import { log } from '../runtime/log.ts'
 import { reconcileRunner } from '../runtime/reconcile.ts'
@@ -59,7 +53,6 @@ const instancesSchema = z.object({
 interface FleetMember {
   instanceId: string
   endpoint: string
-  tls: RunnerTlsEndpoint
   connection: RunnerConnection
   runner: EnrolledRunnerBoot
   release: number[]
@@ -82,21 +75,7 @@ export class RunnerFleet {
   readonly checkpointStore?: CheckpointStore
 
   constructor(private readonly config: FleetConfig) {
-    const storage = config.checkpoints
-    this.checkpointStore =
-      storage &&
-      new CheckpointStore(
-        storage,
-        storage.type === 'local'
-          ? Buffer.from(
-              z
-                .string()
-                .regex(/^[0-9a-f]{64}$/)
-                .parse(readProtected(storage.keyFile).trim()),
-              'hex',
-            )
-          : undefined,
-      )
+    if (config.checkpoints) this.checkpointStore = new CheckpointStore(config.checkpoints)
   }
 
   private key() {
@@ -148,7 +127,7 @@ export class RunnerFleet {
   async claimable(): Promise<EnrolledRunnerBoot[]> {
     await this.refresh()
     return [...this.members.values()]
-      .filter((member) => member.ready)
+      .filter((member) => member.ready && remainingSlots(member) > 0)
       .sort((left, right) => remainingSlots(left) - remainingSlots(right))
       .map((member) => member.runner)
   }
@@ -207,35 +186,17 @@ export class RunnerFleet {
       log.warn('runner release is not approved', { instance: instanceId, releaseSha256 })
       return undefined
     }
-    const host = { runner_id: status.host.runner_id, boot_id: status.host.boot_id }
-    const release = [...status.release_sha256]
-    // A runner that refuses admission (draining or holding unfinished attempts)
-    // stays enrolled so reconcile can still reach it for cleanup.
-    let admissible = false
-    let occupiedSlots = 0
-    try {
-      const admission = await connection.admission(host, release)
-      occupiedSlots = admission.active_attempts + admission.cleaning_attempts
-      admissible = true
-    } catch (error) {
-      log.warn('runner admission unavailable; retaining for cleanup', {
-        instance: instanceId,
-        error: error instanceof Error ? error.message : String(error),
-      })
-    }
+    const { host, capacity } = status
     const runner: EnrolledRunnerBoot = {
       runnerId: host.runner_id,
       bootId: host.boot_id,
       releaseSha256,
       endpoint,
-      sandboxSlots: Math.max(
-        1,
-        Math.min(
-          this.config.fleet.maxSandboxesPerRunner,
-          Math.floor(status.capacity.vcpus / guestResources.vcpus),
-          Math.floor(status.capacity.memory_mib / guestResources.memory_mib),
-          Math.floor(status.capacity.workspace_bytes / guestResources.workspace_bytes),
-        ),
+      sandboxSlots: Math.min(
+        this.config.fleet.maxSandboxesPerRunner,
+        Math.floor(capacity.vcpus / guestResources.vcpus),
+        Math.floor(capacity.memory_mib / guestResources.memory_mib),
+        Math.floor(capacity.workspace_bytes / guestResources.workspace_bytes),
       ),
       instance: {
         account: this.config.fleet.account,
@@ -243,29 +204,26 @@ export class RunnerFleet {
         id: instanceId,
       },
     }
-    const recorded = admissible && (await recordRunnerReady(runner))
-    if (!recorded) {
-      log.warn('runner boot rejected by enrollment records', { instance: instanceId })
-    } else {
-      await this.tagEnrolled(instanceId, host.boot_id, releaseSha256)
-    }
-    return {
+    const member = {
       instanceId,
       endpoint,
-      tls,
       connection,
       runner,
-      release,
-      ready: recorded,
-      occupiedSlots,
-      releaseTagged: recorded,
+      release: [...status.release_sha256],
+      ready: false,
+      occupiedSlots: 0,
+      releaseTagged: false,
       nextProbeAt: 0,
     }
+    // Retain the connection for cleanup even when admission is unavailable.
+    await this.probe(member)
+    return member
   }
 
   /** Returns false only when the runner could not be reached or rejected the probe. */
   private async probe(member: FleetMember): Promise<boolean> {
-    if (member.nextProbeAt > Date.now()) return true
+    if (member.runner.sandboxSlots === 0) return false
+    if (member.nextProbeAt > Date.now()) return member.ready
     member.nextProbeAt = Date.now() + 5_000
     try {
       const admission = await member.connection.admission(
@@ -281,6 +239,7 @@ export class RunnerFleet {
       member.ready = recorded
       return true
     } catch {
+      if (member.ready) log.warn('runner admission unavailable', { instance: member.instanceId })
       member.ready = false
       return false
     }
@@ -305,74 +264,23 @@ export class RunnerFleet {
     )
   }
 
-  createSandbox(lease: {
-    attemptId: string
-    generation: number
-    firecracker?: {
-      runnerId: string
-      bootId: string
-      reservationId: string
-      expiresAtMs: number
-      releaseSha256: string
-      endpoint?: string
-    }
-  }) {
-    const scope = lease.firecracker
-    if (!scope) return undefined
+  connectionFor(scope: NonNullable<AttemptLease['firecracker']>) {
     const member = [...this.members.values()].find(
-      (m) => m.runner.runnerId === scope.runnerId && m.runner.bootId === scope.bootId,
+      ({ runner }) =>
+        runner.runnerId === scope.runnerId &&
+        runner.bootId === scope.bootId &&
+        runner.releaseSha256 === scope.releaseSha256 &&
+        runner.endpoint === scope.endpoint,
     )
-    if (!member || member.endpoint !== scope.endpoint) {
-      throw new Error('Firecracker attempt does not match a discovered runner')
-    }
-    const client = new FirecrackerClient(member.tls, this.key(), {
-      host: { runner_id: member.runner.runnerId, boot_id: member.runner.bootId },
-      attempt_id: lease.attemptId,
-      reservation_id: scope.reservationId,
-      generation: lease.generation,
-    })
-    return new FirecrackerSandbox(lease.attemptId, client)
-  }
-
-  releaseFor(lease: { firecracker?: { releaseSha256: string } }) {
-    return lease.firecracker ? [...Buffer.from(lease.firecracker.releaseSha256, 'hex')] : undefined
-  }
-
-  async cleanup(
-    attemptId: string,
-    reservationId: string,
-    generation: number,
-    runnerId: string,
-    bootId: string,
-  ) {
-    const member = [...this.members.values()].find(
-      (m) => m.runner.runnerId === runnerId && m.runner.bootId === bootId,
-    )
-    if (!member) throw new Error('Runner is no longer reachable for cleanup')
-    const client = new FirecrackerClient(member.tls, this.key(), {
-      host: { runner_id: runnerId, boot_id: bootId },
-      attempt_id: attemptId,
-      reservation_id: reservationId,
-      generation,
-    })
-    await client.destroy(attemptId)
+    if (!member) throw new Error('Firecracker attempt does not match a discovered runner')
+    return member.connection
   }
 
   async reconcile() {
     let recovered = false
     for (const member of this.members.values()) {
-      const host = {
-        runner: { runnerId: member.runner.runnerId, bootId: member.runner.bootId },
-        cleanup: (
-          attemptId: string,
-          reservationId: string,
-          generation: number,
-          runnerId: string,
-          bootId: string,
-        ) => this.cleanup(attemptId, reservationId, generation, runnerId, bootId),
-      }
       try {
-        if (await reconcileRunner(host)) recovered = true
+        if (await reconcileRunner(member)) recovered = true
       } catch {
         log.warn('runner cleanup awaiting confirmation', { instance: member.instanceId })
       }
@@ -391,10 +299,4 @@ export class RunnerFleet {
       ),
     )
   }
-}
-
-export function parseFleetConfig(file: string): FleetConfig | undefined {
-  const raw: unknown = JSON.parse(readProtected(file))
-  if (!(raw as { fleet?: unknown })?.fleet) return undefined
-  return fleetConfigSchema.parse(raw)
 }

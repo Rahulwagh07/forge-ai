@@ -213,12 +213,19 @@ try {
   const recover = () =>
     reconcileRunner({
       runner,
-      async cleanup(target, reservation, version, runnerId, bootId) {
-        assert.equal(reservation, firecracker.reservationId)
-        assert.equal(version, generation)
-        assert.equal(runnerId, runner.runnerId)
-        assert.equal(bootId, runner.bootId)
-        cleaned.push(target)
+      connection: {
+        forAttempt(binding) {
+          assert.equal(binding.attempt_id, attemptId)
+          assert.equal(binding.reservation_id, firecracker.reservationId)
+          assert.equal(binding.generation, generation)
+          assert.equal(binding.host.runner_id, runner.runnerId)
+          assert.equal(binding.host.boot_id, runner.bootId)
+          return {
+            async destroy(target) {
+              cleaned.push(target)
+            },
+          }
+        },
       },
     })
   assert.equal(await recover(), false)

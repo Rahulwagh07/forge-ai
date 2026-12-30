@@ -123,6 +123,10 @@ export class RunnerConnection {
       throw new Error('Runner TLS endpoint must be an HTTPS origin')
     }
   }
+  forAttempt(binding: FirecrackerBinding) {
+    return new FirecrackerClient(this.endpoint, this.privateKey, binding)
+  }
+
   async admission(host: FirecrackerBinding['host'], release: readonly number[]) {
     const response = await this.call(
       '/v1/runners/admission',

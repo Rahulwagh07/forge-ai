@@ -21,7 +21,7 @@ import {
   renewAttemptLeases,
   runWithAttempt,
 } from './attempt.ts'
-import { RunnerCapacityError, type FirecrackerSandbox } from '@repo/sandbox'
+import { RunnerCapacityError, FirecrackerSandbox } from '@repo/sandbox'
 import { loadSandboxBackend, type RunnerBackend } from '../sandbox/firecracker.ts'
 import { startCheckpointCleanup } from '../sandbox/checkpoint-cleanup.ts'
 import { log } from './log.ts'
@@ -177,10 +177,18 @@ export class Consumer {
     let retryPlacement = false
     this.controls.set(lease.attemptId, control)
     try {
-      const sandbox = this.backend?.createSandbox(lease)
-      if (lease.firecracker && !sandbox) throw new Error('Reserved runner sandbox is unavailable')
-      control.sandbox = sandbox
-      const timing = sandbox && startFirecrackerTiming(lease.sessionId, claimStarted)
+      const scope = lease.firecracker
+      if (scope) {
+        if (!this.backend) throw new Error('Reserved runner sandbox is unavailable')
+        const client = this.backend.connectionFor(scope).forAttempt({
+          host: { runner_id: scope.runnerId, boot_id: scope.bootId },
+          attempt_id: lease.attemptId,
+          reservation_id: scope.reservationId,
+          generation: lease.generation,
+        })
+        control.sandbox = new FirecrackerSandbox(lease.attemptId, client)
+      }
+      const { sandbox } = control
       await runWithAttempt(
         lease,
         () => control.valid,
@@ -188,13 +196,13 @@ export class Consumer {
           runSession(
             lease.sessionId,
             controller,
-            this.backend && lease.firecracker && sandbox
+            scope && sandbox
               ? {
                   sandbox,
-                  release: this.backend.releaseFor(lease)!,
-                  expiresAtMs: lease.firecracker.expiresAtMs,
-                  checkpointStore: this.backend.checkpointStore,
-                  timing,
+                  release: [...Buffer.from(scope.releaseSha256, 'hex')],
+                  expiresAtMs: scope.expiresAtMs,
+                  checkpointStore: this.backend?.checkpointStore,
+                  timing: startFirecrackerTiming(lease.sessionId, claimStarted),
                 }
               : undefined,
           ),

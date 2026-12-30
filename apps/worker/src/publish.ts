@@ -10,7 +10,7 @@ import {
 } from '@repo/db'
 import { loadAppConfigFromEnv, mintRepositoryInstallationToken, parseRepoRef } from '@repo/github'
 import { CheckpointStore, checkpointStoreConfig, checksum } from './sandbox/checkpoint-store.ts'
-import { readProtected } from './sandbox/firecracker.ts'
+import { readProtected } from './sandbox/protected-file.ts'
 import { buildReview } from './sandbox/review.ts'
 
 function check(ok: unknown): asserts ok {
@@ -37,10 +37,7 @@ async function verifiedChanges(p: Publication) {
   const config = checkpointStoreConfig.parse(
     JSON.parse(readProtected(process.env.FORGE_PUBLISHER_CHECKPOINTS!)),
   )
-  const store = new CheckpointStore(
-    config,
-    config.type === 'local' ? Buffer.from(readProtected(config.keyFile).trim(), 'hex') : undefined,
-  )
+  const store = new CheckpointStore(config)
   const scope = checksum(
     Buffer.from(JSON.stringify([p.userId, p.installationId, p.repoId, p.sessionId])),
   )

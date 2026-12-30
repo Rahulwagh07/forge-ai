@@ -1,16 +1,10 @@
-import type { SandboxProvider } from '@repo/sandbox'
+import type { FirecrackerBinding, FirecrackerClient, SandboxProvider } from '@repo/sandbox'
 import { Prisma, prisma, appendSessionEvent } from '@repo/db'
 import { cleanupRetryAt } from './attempt.ts'
 
-export interface RunnerHost {
+interface RunnerHost {
   runner: { runnerId: string; bootId: string }
-  cleanup: (
-    attemptId: string,
-    reservationId: string,
-    generation: number,
-    runnerId: string,
-    bootId: string,
-  ) => Promise<void>
+  connection: { forAttempt(binding: FirecrackerBinding): Pick<FirecrackerClient, 'destroy'> }
 }
 
 const expiredLocalAttempt = Prisma.sql`
@@ -41,7 +35,13 @@ export async function reconcileRunner(host: RunnerHost) {
     RETURNING "id", "sessionId", "generation", "sandboxReservationId"
   `
   if (!row) return false
-  await host.cleanup(row.id, row.sandboxReservationId, row.generation, runnerId, bootId)
+  const client = host.connection.forAttempt({
+    host: { runner_id: runnerId, boot_id: bootId },
+    attempt_id: row.id,
+    reservation_id: row.sandboxReservationId,
+    generation: row.generation,
+  })
+  await client.destroy(row.id)
   return finishCleanup(row, {
     sandboxRunnerId: runnerId,
     sandboxBootId: bootId,

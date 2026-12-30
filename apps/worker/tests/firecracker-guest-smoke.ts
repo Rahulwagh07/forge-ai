@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createPrivateKey, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { FirecrackerClient, guestResources, type FirecrackerBinding } from '@repo/sandbox'
+import { RunnerConnection, guestResources, type FirecrackerBinding } from '@repo/sandbox'
 
 const socket = process.env.FORGE_WORKER_API_SOCKET!
 const binding: FirecrackerBinding = JSON.parse(process.env.FORGE_WORKER_API_BINDING!)
@@ -15,12 +15,13 @@ const key = (seed: number) =>
     format: 'der',
     type: 'pkcs8',
   })
-const client = new FirecrackerClient(socket, key(7), binding)
-const stale = new FirecrackerClient(socket, key(7), {
+const connection = new RunnerConnection(socket, key(7))
+const client = connection.forAttempt(binding)
+const stale = connection.forAttempt({
   ...binding,
   generation: binding.generation + 1,
 })
-const unauthorized = new FirecrackerClient(socket, key(9), binding)
+const unauthorized = new RunnerConnection(socket, key(9)).forAttempt(binding)
 const resources =
   process.env.FORGE_TEST_SNAPSHOT === 'true'
     ? guestResources
@@ -40,7 +41,7 @@ await assert.rejects(client.drain(key(7)), /HTTP 403/)
 const drainId = randomUUID()
 assert.equal((await client.drain(key(8), drainId)).active_attempts, 1)
 await client.renew(randomUUID(), 3, renewalExpiry + 1000)
-const newcomer = new FirecrackerClient(socket, key(7), {
+const newcomer = connection.forAttempt({
   ...binding,
   attempt_id: randomUUID(),
   reservation_id: randomUUID(),
