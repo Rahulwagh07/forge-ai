@@ -347,7 +347,24 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: cloudformation:DescribeStacks
-                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-foundation/*'
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-foundation/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-compute/*'
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/forge-${EnvironmentName}-drain:*'
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/forge-${EnvironmentName}'
+              - Effect: Allow
+                Action: ecs:DescribeTasks
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task/forge-${EnvironmentName}/*'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Ref EcsExecutionRoleArn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ecs-tasks.amazonaws.com
               - Effect: Allow
                 Action:
                   - cloudformation:CreateChangeSet

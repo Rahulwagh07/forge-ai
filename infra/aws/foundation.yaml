@@ -108,6 +108,7 @@ Resources:
               - !GetAtt Secrets.Outputs.RunnerCaSecretArn
               - !GetAtt Secrets.Outputs.RunnerClientCertSecretArn
               - !GetAtt Secrets.Outputs.RunnerClientKeySecretArn
+              - !GetAtt Secrets.Outputs.RunnerDrainKeySecretArn
               - !GetAtt Secrets.Outputs.WorkerEd25519KeySecretArn
 
 Outputs:

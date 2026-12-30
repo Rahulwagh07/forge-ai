@@ -10,7 +10,8 @@ main() {
   validate_settings
   load_release
 
-  name="forge-$env_name-runners"
+  cluster="forge-$env_name"
+  name="$cluster-runners"
   foundation=$(stack "forge-$env_name-foundation")
   account=$(aws sts get-caller-identity --query Account --output text)
   [[ $account =~ ^[0-9]{12}$ ]] || die "Invalid AWS account"
@@ -220,15 +221,24 @@ wait_for_enrollment() {
 }
 
 drain_runner() {
-  local id=$1 active deadline=$((SECONDS + ${FORGE_RUNNER_DRAIN_TIMEOUT_SECONDS:-1800}))
+  local id=$1 boot hostname overrides definition deadline=$((SECONDS + ${FORGE_RUNNER_DRAIN_TIMEOUT_SECONDS:-1800}))
   [[ $id =~ ^i-[0-9a-f]+$ ]] || die "Invalid instance ID: $id"
   echo "Draining $id"
   while true; do
-    active=$(runner_db -v instance="$id" < "$DIR/sql/drain.sql")
-    if [[ $active == 0 ]]; then return; fi
-    (( SECONDS < deadline )) || die "Timed out draining $id ($active unfinished attempts)"
+    boot=$(runner_db -v instance="$id" < "$DIR/sql/drain.sql")
+    [[ -n $boot ]] || die "Missing draining boot for $id"
+    if jq -e '.active == 0' <<<"$boot" >/dev/null; then break; fi
+    (( SECONDS < deadline )) || die "Timed out draining $id"
     sleep 10
   done
+  hostname=$(aws ec2 describe-instances --instance-ids "$id" \
+    --query 'Reservations[0].Instances[0].PrivateDnsName' --output text)
+  overrides=$(jq -c --arg hostname "$hostname" '
+    {containerOverrides: [{name: "drain", environment: [
+      {name: "FORGE_DRAIN_TARGET", value: ({runner_id, boot_id, $hostname} | tojson)}
+    ]}]}' <<<"$boot")
+  definition=$(output "$(stack "$cluster-compute")" DrainTaskDefinitionArn)
+  run_private_task drain "$definition" WorkerSecurityGroupId --overrides "$overrides"
 }
 
 launch_runner() {

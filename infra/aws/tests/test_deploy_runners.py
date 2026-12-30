@@ -33,10 +33,12 @@ state = json.loads(Path("state").read_text())
 operation = args[1]
 if operation == "describe-stacks":
     if option("--stack-name").endswith("-foundation"):
-        keys = """DatabaseUrlSecretArn RunnerSubnets RunnerSecurityGroupId RunnerApiPort
+        keys = """AppSubnets WorkerSecurityGroupId DatabaseUrlSecretArn RunnerSubnets RunnerSecurityGroupId RunnerApiPort
                   RunnerTaskRoleName RunnerInstanceProfileName RunnerCaSecretArn RunnerServerCertSecretArn
                   RunnerServerKeySecretArn WorkerSigningPubSecretArn RunnerDrainPubSecretArn"""
         outputs = dict.fromkeys(keys.split(), "fixture")
+    elif option("--stack-name").endswith("-compute"):
+        outputs = dict(DrainTaskDefinitionArn="drain-task")
     elif not state["exists"]:
         sys.exit("ValidationError: Stack does not exist")
     else:
@@ -54,6 +56,16 @@ elif operation == "describe-auto-scaling-groups":
         {"InstanceId":i, "LifecycleState":"InService", "HealthStatus":"Healthy",
          "LaunchTemplate":{"LaunchTemplateId":"lt-new","Version":v}}
         for i,v in state["hosts"].items()]}))
+elif operation == "describe-instances":
+    print("runner.compute.internal")
+elif operation == "run-task":
+    assert option("--task-definition") == "drain-task"
+    env = json.loads(option("--overrides"))["containerOverrides"][0]["environment"]
+    assert json.loads(env[0]["value"]) == dict(hostname="runner.compute.internal", runner_id="runner", boot_id="boot")
+    print(json.dumps({"failures": [], "tasks": [{"taskArn": "task"}]}))
+elif operation == "describe-tasks":
+    code = 1 if os.environ["SCENARIO"] == "occupied" else 0
+    print(json.dumps({"tasks": [{"containers": [{"name":"drain","exitCode":code}]}]}))
 elif operation == "set-desired-capacity":
     assert int(option("--desired-capacity")) == len(state["hosts"]) + 1 <= 5
     state["next"] += 1
@@ -81,7 +93,8 @@ elif [[ $sql == *DRAINING* ]]; then
   echo '["db","drain"]' >> calls
   [[ "$*" == *"account=123456789012"* && "$*" == *"region="* ]] || exit 1
   if [[ $SCENARIO == unknown ]]; then exit 3; fi
-  if [[ $SCENARIO == busy ]]; then echo 1; else echo 0; fi
+  if [[ $SCENARIO == busy ]]; then echo '{"active":1}'
+  else echo '{"active":0,"runner_id":"runner","boot_id":"boot"}'; fi
 elif [[ $sql == *lastReadyAt* ]]; then
   [[ "$*" == *"release=$EXPECTED_RELEASE"* ]] || exit 1
   echo '["db","enrollment"]' >> calls
@@ -148,7 +161,7 @@ class DeployRunnersTests(unittest.TestCase):
         self.assertEqual(ops.count("drain"), 4)
         self.assertEqual(ops.count("retire"), 4)
         for _ in range(4):
-            for op in ("set-desired-capacity", "enrollment", "drain", "enrollment",
+            for op in ("set-desired-capacity", "enrollment", "drain", "run-task", "describe-tasks", "enrollment",
                        "terminate-instance-in-auto-scaling-group", "wait", "retire"):
                 ops = ops[ops.index(op) + 1:]
 
@@ -174,7 +187,7 @@ class DeployRunnersTests(unittest.TestCase):
         self.assertEqual(ops.count("retire"), 1)
 
     def test_busy_or_unknown_boot_is_never_terminated(self):
-        for scenario in ("busy", "unknown"):
+        for scenario in ("busy", "unknown", "occupied"):
             ops = self.deploy(scenario, success=False)
             self.assertIn("drain", ops)
             self.assertNotIn("terminate-instance-in-auto-scaling-group", ops)

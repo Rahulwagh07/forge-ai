@@ -58,3 +58,24 @@ stack_deploy() {
   aws cloudformation deploy --stack-name "$name" --template-file "$DIR/$template.yaml" \
     --no-fail-on-empty-changeset "${options[@]}" --parameter-overrides "$@"
 }
+
+run_private_task() {
+  local container=$1 definition=$2 security_group=$3 subnets group network result task
+  shift 3
+  subnets=$(output "$foundation" AppSubnets)
+  group=$(output "$foundation" "$security_group")
+  network=$(jq -nc --arg subnets "$subnets" --arg group "$group" '
+    {awsvpcConfiguration: {
+      subnets: ($subnets | split(",")), securityGroups: [$group], assignPublicIp: "DISABLED"
+    }}')
+  result=$(aws ecs run-task --cluster "$cluster" --launch-type FARGATE \
+    --task-definition "$definition" --network-configuration "$network" --output json "$@")
+  task=$(jq -er 'select(.failures == [] and (.tasks | length) == 1) |
+    .tasks[0].taskArn' <<<"$result") || die "Could not launch $container"
+  aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
+  result=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" --output json)
+  jq -e --arg name "$container" '
+    (.failures // []) == [] and (.tasks | length) == 1 and
+    [.tasks[0].containers[] | select(.name == $name) | .exitCode] == [0]
+  ' <<<"$result" >/dev/null || die "$container failed: $task"
+}

@@ -8,9 +8,10 @@ WHERE "ec2Account" = :'account' AND "ec2Region" = :'region'
 \gset
 UPDATE "RunnerEnrollment" SET state = 'DRAINING'
 WHERE "runnerId" = :'runner' AND "bootId" = :'boot' AND state = 'READY';
-SELECT count(a.id) FROM "RunnerEnrollment" r
+SELECT json_build_object('runner_id', r."runnerId", 'boot_id', r."bootId", 'active', count(a.id))
+FROM "RunnerEnrollment" r
 LEFT JOIN "SessionAttempt" a ON a."sandboxRunnerId" = r."runnerId"
   AND a."sandboxBootId" = r."bootId" AND a.status <> 'ENDED'
 WHERE r."runnerId" = :'runner' AND r."bootId" = :'boot' AND r.state = 'DRAINING'
-GROUP BY r."runnerId";
+GROUP BY r."runnerId", r."bootId";
 COMMIT;

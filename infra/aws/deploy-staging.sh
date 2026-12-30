@@ -22,7 +22,7 @@ main() {
       validate_inputs
       load_stacks
       prepare_compute
-      prepare_migration
+      if [[ $compute != null ]]; then migration=$(output "$compute" MigrationTaskDefinitionArn); fi
 
       if [[ $target == validate ]]; then
         echo "Validated inputs for $cluster-compute"
@@ -170,7 +170,7 @@ prepare_compute() {
     NextAuthSecretArn DatabaseUrlSecretArn GoogleClientIdSecretArn GoogleClientSecretArn \
     GithubAppIdSecretArn GithubAppPrivateKeySecretArn GithubAppClientIdSecretArn \
     GithubAppClientSecretArn GithubWebhookSecretArn \
-    RunnerCaSecretArn RunnerClientCertSecretArn RunnerClientKeySecretArn WorkerEd25519KeySecretArn
+    RunnerCaSecretArn RunnerClientCertSecretArn RunnerClientKeySecretArn RunnerDrainKeySecretArn WorkerEd25519KeySecretArn
 }
 
 apply_compute() {
@@ -185,22 +185,8 @@ deploy_compute() {
   else
     register_migration
   fi
-  run_migrations
+  run_private_task migration "$migration" MigrationSecurityGroupId
   apply_compute true
-}
-
-prepare_migration() {
-  local subnets group
-  subnets=$(output "$foundation" AppSubnets)
-  group=$(output "$foundation" MigrationSecurityGroupId)
-  network=$(jq -nc --arg subnets "$subnets" --arg group "$group" '
-    {awsvpcConfiguration: {
-      subnets: ($subnets | split(",")),
-      securityGroups: [$group],
-      assignPublicIp: "DISABLED"
-    }}')
-
-  if [[ $compute != null ]]; then migration=$(output "$compute" MigrationTaskDefinitionArn); fi
 }
 
 register_migration() {
@@ -213,20 +199,6 @@ register_migration() {
     (.containerDefinitions[] | select(.name == "migration")).image = $image')
   migration=$(aws ecs register-task-definition --cli-input-json "$definition" \
     --query taskDefinition.taskDefinitionArn --output text)
-}
-
-run_migrations() {
-  local result task
-  require_value MigrationTaskDefinitionArn "$migration"
-  result=$(aws ecs run-task --cluster "$cluster" --launch-type FARGATE \
-    --task-definition "$migration" --network-configuration "$network" --output json)
-  task=$(jq -er 'select((.failures | length) == 0 and (.tasks | length) == 1) |
-    .tasks[0].taskArn' <<<"$result") || die "Migration failed to launch: $result"
-  aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
-  result=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" --output json)
-  jq -e '.tasks[0].containers[] | select(.name == "migration") | .exitCode == 0' \
-    <<<"$result" >/dev/null || die "Database migration failed: $result"
-  echo "Database migrations completed: $task"
 }
 
 deploy_monitoring() {
