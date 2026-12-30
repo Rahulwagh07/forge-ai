@@ -220,12 +220,28 @@ async function check() {
     assert.ok(await beginRunnerDrain(replacementBoot))
     assert.ok(await retireDrainedRunner(replacementBoot))
 
+    for (const cancelled of [false, true]) {
+      const claim = await claimSessionAttempt('stopping', 30000, replacement)
+      assert(claim)
+      const { attemptId, sessionId } = claim.lease
+      if (cancelled)
+        await prisma.sessionAttempt.update({
+          where: { id: attemptId },
+          data: { stopRequestedAt: new Date() },
+        })
+      await endSessionAttempt(claim.lease, 'unstarted')
+      const session = await prisma.session.findUniqueOrThrow({ where: { id: sessionId } })
+      assert.equal(session.status, cancelled ? 'AWAITING_INPUT' : 'QUEUED')
+      await assert.rejects(endSessionAttempt(claim.lease, 'unstarted'), /no longer current/)
+    }
+
     const rejected = await claimSessionAttempt('rejected', 30000, replacement)
     assert(rejected)
     await prisma.sessionAttempt.update({
       where: { id: rejected.lease.attemptId },
       data: { status: 'CLEANING' },
     })
+    await assert.rejects(endSessionAttempt(rejected.lease, 'unstarted'), /no longer current/)
     await endSessionAttempt(rejected.lease, 'runner_capacity')
     const queued = await prisma.session.findUniqueOrThrow({
       where: { id: rejected.lease.sessionId },

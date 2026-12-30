@@ -41,25 +41,14 @@ interface AttemptControl {
 
 export class Consumer {
   private readonly backend: RunnerBackend | null = loadSandboxBackend()
-  private readonly workerId: string
-  private running = false
+  private readonly workerId = `${env.WORKER_NAME}:${randomUUID()}`
+  private running = true
   private readonly activeProcesses = new Set<Promise<void>>()
   private readonly controls = new Map<string, AttemptControl>()
   private checkingControls = false
   private nextRenewalAt = Date.now() + RENEW_INTERVAL_MS
-  private consumeLoop?: Promise<void>
 
-  constructor(private readonly name = env.WORKER_NAME) {
-    this.workerId = `${name}:${randomUUID()}`
-  }
-
-  start(): Promise<void> {
-    this.running = true
-    this.consumeLoop = this.consume()
-    return this.consumeLoop
-  }
-
-  private async consume(): Promise<void> {
+  async start(): Promise<void> {
     const legacy = await prisma.session.findFirst({
       where: { status: 'RUNNING', generation: 0 },
       select: { id: true },
@@ -115,7 +104,7 @@ export class Consumer {
     }, 30_000)
     reconcile()
     const unsubscribe = this.backend && onSessionQueued(wake)
-    log.info('consumer started', { name: this.name })
+    log.info('consumer started', { name: env.WORKER_NAME })
     try {
       while (this.running) {
         hinted = false
@@ -132,6 +121,10 @@ export class Consumer {
                 this.backend ? undefined : await getLocalSandboxHostId(),
               )
               if (!claim) continue
+              if (!this.running) {
+                await endSessionAttempt(claim.lease, 'unstarted')
+                break
+              }
               const process = this.process(claim.lease, claimStarted)
               this.activeProcesses.add(process)
               void process.finally(() => {
@@ -141,14 +134,15 @@ export class Consumer {
               if (!hasRoom()) break
             }
           }
-        } catch {
+        } catch (error) {
+          if (!this.running) throw error
           if (Date.now() >= nextWarning) {
-            log.warn('runner admission or session claim unavailable', { name: this.name })
+            log.warn('runner admission or session claim unavailable', { name: env.WORKER_NAME })
             nextWarning = Date.now() + 30000
           }
         }
         // Redis only shortens this wait; every claim still goes through PostgreSQL.
-        if (hinted && hasRoom()) continue
+        if (!this.running || (hinted && hasRoom())) continue
         waiting = new AbortController()
         try {
           await setTimeout(POLL_INTERVAL_MS, undefined, { signal: waiting.signal })
@@ -284,12 +278,6 @@ export class Consumer {
   stop(): void {
     this.running = false
     for (const control of this.controls.values()) control.controller.abort()
-  }
-
-  async close(): Promise<void> {
-    this.stop()
-    await this.consumeLoop?.catch(() => {})
-    await Promise.all(this.activeProcesses)
   }
 }
 

@@ -137,27 +137,35 @@ export async function endInterruptedAttempt(
   return true
 }
 
-export async function endSessionAttempt(lease: AttemptLease, reason?: 'runner_capacity') {
-  return lockedAttempt(lease, true, async (tx, status) => {
-    const completed = await tx.sessionAttempt.updateMany({
-      where: { id: lease.attemptId, status: lease.firecracker ? 'CLEANING' : 'EXECUTING' },
+export async function endSessionAttempt(
+  lease: AttemptLease,
+  reason?: 'runner_capacity' | 'unstarted',
+) {
+  const unstarted = reason === 'unstarted'
+  const cleaning = !!lease.firecracker && !unstarted
+  return lockedAttempt(lease, cleaning, async (tx, status) => {
+    const [attempt] = await tx.sessionAttempt.updateManyAndReturn({
+      where: {
+        id: lease.attemptId,
+        status: cleaning ? 'CLEANING' : lease.firecracker ? 'RESERVED' : 'EXECUTING',
+        ...(unstarted && { sandboxContainerId: null }),
+      },
+      select: { stopRequestedAt: true },
       data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null, terminalReason: reason },
     })
-    if (completed.count !== 1) throw new AttemptLeaseLostError()
+    if (!attempt) throw new AttemptLeaseLostError()
     if (lease.firecracker) {
       await tx.session.updateMany({
         where: { id: lease.sessionId, sandboxId: lease.attemptId },
         data: { sandboxId: null },
       })
     }
-    if (reason === 'runner_capacity' && status === 'RUNNING') {
-      const attempt = await tx.sessionAttempt.findUniqueOrThrow({
-        where: { id: lease.attemptId },
-        select: { stopRequestedAt: true },
-      })
-      const rejections = await tx.sessionAttempt.count({
-        where: { sessionId: lease.sessionId, terminalReason: reason },
-      })
+    if (reason && status === 'RUNNING') {
+      const rejections = unstarted
+        ? 0
+        : await tx.sessionAttempt.count({
+            where: { sessionId: lease.sessionId, terminalReason: reason },
+          })
       if (attempt.stopRequestedAt) {
         status = 'AWAITING_INPUT'
         await tx.session.update({ where: { id: lease.sessionId }, data: { status } })
@@ -166,7 +174,7 @@ export async function endSessionAttempt(lease: AttemptLease, reason?: 'runner_ca
           status,
         })
       } else if (rejections <= 3) {
-        const backoffMs = 1000 * 2 ** (rejections - 1)
+        const backoffMs = unstarted ? 0 : 1000 * 2 ** (rejections - 1)
         status = 'QUEUED'
         await tx.session.update({
           where: { id: lease.sessionId },
@@ -272,7 +280,7 @@ async function lockSession(
 
 function lockedAttempt<T>(
   lease: AttemptLease,
-  ending: boolean,
+  cleaning: boolean,
   write: (tx: Prisma.TransactionClient, status: SessionStatus) => Promise<T>,
 ) {
   return prisma.$transaction(async (tx) => {
@@ -285,7 +293,7 @@ function lockedAttempt<T>(
         AND "sessionId" = ${lease.sessionId}
         AND "generation" = ${lease.generation}
         AND "workerId" = ${lease.workerId}
-        AND ${ending && lease.firecracker ? Prisma.sql`"status"='CLEANING'` : Prisma.sql`"status" IN ('RESERVED','BOOTING','EXECUTING')`}
+        AND ${cleaning ? Prisma.sql`"status"='CLEANING'` : Prisma.sql`"status" IN ('RESERVED','BOOTING','EXECUTING')`}
         AND "leaseExpiresAt" > timezone('UTC', clock_timestamp())
       FOR UPDATE
     `
