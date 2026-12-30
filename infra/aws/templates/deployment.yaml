@@ -400,7 +400,7 @@ Resources:
                     kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
                     'kms:EncryptionContext:aws:s3:arn': !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}'
               - Effect: Allow
-                Action: [autoscaling:DescribeAutoScalingGroups, ec2:DescribeInstances]
+                Action: [autoscaling:DescribeAutoScalingGroups, autoscaling:DescribeScalingActivities, ec2:DescribeInstances]
                 Resource: '*'
               - Effect: Allow
                 Action: [autoscaling:SetDesiredCapacity, autoscaling:TerminateInstanceInAutoScalingGroup, autoscaling:SuspendProcesses, autoscaling:ResumeProcesses]

@@ -50,6 +50,11 @@ Parameters:
     Type: String
     Default: 'false'
     AllowedValues: ['true', 'false']
+  WarmCount:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 4
   RunnerMaxSize:
     Type: Number
     Default: 5
@@ -357,6 +362,8 @@ Resources:
           ReturnData: true
 
 Outputs:
+  WarmCount:
+    Value: !Ref WarmCount
   AsgName:
     Value: !Ref RunnerFleet
   LaunchTemplateVersion:

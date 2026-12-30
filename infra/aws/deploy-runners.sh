@@ -5,16 +5,24 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 source "$DIR/lib/aws.sh"
 
 main() {
+  local automatic=false
+  if [[ ${1:-} == --scale-in ]]; then automatic=true; shift; fi
   release=${1:-"$DIR/staging-runner-release.json"}
   desired=${FORGE_RUNNER_COUNT:-1}
   validate_settings
-  load_release
+  env_name=$(jq -er '.EnvironmentName | select(test("^[a-z][a-z0-9-]{0,20}$"))' "$release")
+  expected=$(jq -er '.ApprovedRunnerRelease | select(test("^[0-9a-f]{64}$"))' "$release")
+  if [[ $automatic == false ]]; then load_release; fi
 
   cluster="forge-$env_name"
   name="$cluster-runners"
   foundation=$(stack "forge-$env_name-foundation")
   account=$(aws sts get-caller-identity --query Account --output text)
   [[ $account =~ ^[0-9]{12}$ ]] || die "Invalid AWS account"
+  if [[ $automatic == true ]]; then
+    scale_in_idle_runner
+    return
+  fi
   check_database_access
 
   archive=$(mktemp)
@@ -87,10 +95,7 @@ load_release() {
   [[ $kms =~ ^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$ ]] || die "Invalid FORGE_GUEST_KMS_KEY_ARN"
   params+=("GuestBucketName=$bucket" "GuestBucketOwner=$owner" "GuestKmsKeyArn=$kms")
 
-  env_name=$(jq -r .EnvironmentName "$release")
   binary=$(jq -r '.RunnerBinSha256 // ""' "$release")
-  expected=$(jq -er '.ApprovedRunnerRelease | select(test("^[0-9a-f]{64}$"))' "$release") ||
-    die "Invalid ApprovedRunnerRelease"
 }
 
 prepare_release() {
@@ -99,7 +104,7 @@ prepare_release() {
     -cf "$archive" bootstrap.sh ship-journal.sh forge-firecracker-enroll.service forge-journal.service
   digest=$(sha256sum "$archive" | cut -d' ' -f1)
   bootstrap_key="bootstrap/$digest.tar"
-  params+=("BootstrapArchiveSha256=$digest")
+  params+=("BootstrapArchiveSha256=$digest" "WarmCount=$desired")
   [[ -z ${FORGE_RUNNER_MIN_SIZE:-} ]] || params+=("RunnerMinSize=$FORGE_RUNNER_MIN_SIZE")
   [[ -z ${FORGE_RUNNER_MAX_SIZE:-} ]] || params+=("RunnerMaxSize=$FORGE_RUNNER_MAX_SIZE")
   [[ -z ${FORGE_RUNNER_SNAPSHOT_RESTORE:-} ]] || params+=("SnapshotRestore=$FORGE_RUNNER_SNAPSHOT_RESTORE")
@@ -225,7 +230,8 @@ drain_runner() {
   [[ $id =~ ^i-[0-9a-f]+$ ]] || die "Invalid instance ID: $id"
   echo "Draining $id"
   while true; do
-    boot=$(runner_db -v instance="$id" < "$DIR/sql/drain.sql")
+    boot=$(runner_db -v instance="$id" -v automatic="$automatic" < "$DIR/sql/drain.sql")
+    if [[ $boot == keep ]]; then echo "Fleet no longer idle"; return; fi
     [[ -n $boot ]] || die "Missing draining boot for $id"
     if jq -e '.active == 0' <<<"$boot" >/dev/null; then break; fi
     (( SECONDS < deadline )) || die "Timed out draining $id"
@@ -239,6 +245,8 @@ drain_runner() {
     ]}]}' <<<"$boot")
   definition=$(output "$(stack "$cluster-compute")" DrainTaskDefinitionArn)
   run_private_task drain "$definition" WorkerSecurityGroupId --overrides "$overrides"
+  if [[ -n ${2:-} ]]; then wait_for_enrollment "$2" "$3"; fi
+  retire_runner "$id"
 }
 
 launch_runner() {
@@ -283,10 +291,38 @@ roll_fleet() {
 
     # A long drain can outlive the replacements' last heartbeat.
     retiring=$(jq -er --argjson keep "$retained" '(map(.id) - $keep)[0]' <<<"$fleet")
-    drain_runner "$retiring"
-    wait_for_enrollment "$ids" "$count"
-    retire_runner "$retiring"
+    drain_runner "$retiring" "$ids" "$count"
   done
+}
+
+scale_in_idle_runner() {
+  local group warm ids deployed activity ended enrolled candidate
+  group=$(describe_group)
+  fleet_is_ready <<<"$group" || return 0
+  jq -e '(.SuspendedProcesses | length) == 0' <<<"$group" >/dev/null || return 0
+  capacity=$(jq -er '.DesiredCapacity' <<<"$group")
+  deployed=$(stack "$name")
+  warm=$(output "$deployed" WarmCount)
+  [[ $warm =~ ^[1-4]$ ]] || die "Invalid warm count"
+  (( capacity > warm )) || return 0
+
+  activity=$(aws autoscaling describe-scaling-activities --auto-scaling-group-name "$name" \
+    --max-items 1 --output json)
+  ended=$(jq -er '.Activities[0] | select(.StatusCode == "Successful") | .EndTime // empty' \
+    <<<"$activity") || return 0
+  ended=$(date -d "$ended" +%s)
+  (( EPOCHSECONDS - ended >= 900 )) || return 0
+
+  version=$(output "$deployed" LaunchTemplateVersion)
+  template=$(output "$deployed" LaunchTemplateId)
+  fleet=$(list_runners <<<"$group")
+  jq -e 'all(.[]; .current)' <<<"$fleet" >/dev/null || return 0
+  check_database_access
+  ids=$(jq -r 'map(.id) | join(" ")' <<<"$fleet")
+  enrolled=$(runner_db -v ids="$ids" -v release="$expected" < "$DIR/sql/enrollment.sql")
+  [[ $enrolled == "$capacity" ]] || return 0
+  candidate=$(jq -r '.[-1].id' <<<"$fleet")
+  drain_runner "$candidate" "${ids% *}" "$((capacity - 1))"
 }
 
 main "$@"

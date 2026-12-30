@@ -42,7 +42,7 @@ if operation == "describe-stacks":
     elif not state["exists"]:
         sys.exit("ValidationError: Stack does not exist")
     else:
-        outputs = dict(ReleaseBucketName="bucket", LaunchTemplateId="lt-new", LaunchTemplateVersion="2")
+        outputs = dict(WarmCount="1", ReleaseBucketName="bucket", LaunchTemplateId="lt-new", LaunchTemplateVersion="2")
     print(json.dumps({"StackStatus":"CREATE_COMPLETE",
                       "Outputs":[{"OutputKey":k, "OutputValue":v} for k,v in outputs.items()]}))
 elif operation == "get-caller-identity":
@@ -56,6 +56,9 @@ elif operation == "describe-auto-scaling-groups":
         {"InstanceId":i, "LifecycleState":"InService", "HealthStatus":"Healthy",
          "LaunchTemplate":{"LaunchTemplateId":"lt-new","Version":v}}
         for i,v in state["hosts"].items()]}))
+elif operation == "describe-scaling-activities":
+    ended = "2099-01-01T00:00:00Z" if os.environ["SCENARIO"] == "cooldown" else "2020-01-01T00:00:00Z"
+    print(json.dumps({"Activities":[{"StatusCode":"Successful","EndTime":ended}]}))
 elif operation == "describe-instances":
     print("runner.compute.internal")
 elif operation == "run-task":
@@ -92,6 +95,7 @@ elif [[ $sql == *json_agg* ]]; then
 elif [[ $sql == *DRAINING* ]]; then
   echo '["db","drain"]' >> calls
   [[ "$*" == *"account=123456789012"* && "$*" == *"region="* ]] || exit 1
+  if [[ $SCENARIO == queued && "$*" == *automatic=true* ]]; then echo keep; exit; fi
   if [[ $SCENARIO == unknown ]]; then exit 3; fi
   if [[ $SCENARIO == busy ]]; then echo '{"active":1}'
   else echo '{"active":0,"runner_id":"runner","boot_id":"boot"}'; fi
@@ -110,7 +114,7 @@ fi
 
 
 class DeployRunnersTests(unittest.TestCase):
-    def deploy(self, scenario="existing", old=1, current=0, desired=1, success=True, env=None):
+    def deploy(self, scenario="existing", old=1, current=0, desired=1, success=True, env=None, automatic=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for tool, contents in (("aws", MOCK_AWS), ("docker", MOCK_DOCKER)):
@@ -122,7 +126,7 @@ class DeployRunnersTests(unittest.TestCase):
             state.write_text(json.dumps(dict(exists=scenario != "new", hosts=hosts, next=0)))
             release = json.loads((AWS / "staging-runner-release.json").read_text())
             result = subprocess.run(
-                ["bash", str(AWS / "deploy-runners.sh")], cwd=root,
+                ["bash", str(AWS / "deploy-runners.sh")] + (["--scale-in"] if automatic else []), cwd=root,
                 env={
                     **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                     "SCENARIO": scenario, "FORGE_RUNNER_COUNT": str(desired),
@@ -137,13 +141,27 @@ class DeployRunnersTests(unittest.TestCase):
                 }, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode == 0, success, result.stderr)
-            if success:
+            if success and not automatic:
                 self.assertIn("approved release enrolled", result.stdout)
                 self.assertEqual(list(json.loads(state.read_text())["hosts"].values()), ["2"] * desired)
             calls = root / "calls"
             self.calls = ([json.loads(line) for line in calls.read_text().splitlines()]
                           if calls.exists() else [])
             return [call[1] for call in self.calls]
+
+    def test_automatic_scale_in_is_bounded(self):
+        ops = self.deploy(old=0, current=4, automatic=True)
+        self.assertEqual(ops.count("terminate-instance-in-auto-scaling-group"), 1)
+        self.assertLess(ops.index("describe-tasks"), ops.index("terminate-instance-in-auto-scaling-group"))
+        self.assertNotIn("deploy", ops)
+        self.assertNotIn("set-desired-capacity", ops)
+
+    def test_automatic_scale_in_skips_unsafe_fleets(self):
+        for scenario, size in (("floor", 1), ("queued", 2), ("cooldown", 2), ("wrong", 2)):
+            with self.subTest(scenario=scenario):
+                ops = self.deploy(scenario, old=0, current=size, automatic=True)
+                self.assertNotIn("run-task", ops)
+                self.assertNotIn("terminate-instance-in-auto-scaling-group", ops)
 
     def test_invalid_surge_capacity_fails_before_aws_calls(self):
         for maximum in ("2", "6", "bad"):
