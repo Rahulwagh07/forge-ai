@@ -4,7 +4,7 @@ import { READY_TTL_MS } from './runner-enrollment'
 
 const SCALE_OUT_WAIT_SECONDS = 30
 
-export async function readRunnerDemand() {
+export async function readRunnerDemand(workerFull = false) {
   return prisma.$transaction(
     async (tx) => {
       const queueDepth = await tx.session.count({
@@ -37,11 +37,12 @@ export async function readRunnerDemand() {
       `
 
       if (!queue || !usage || !capacity) throw new Error('Incomplete runner demand sample')
-      const slotDeficit =
-        queue.oldestWaitSeconds >= SCALE_OUT_WAIT_SECONDS
-          ? Math.max(0, queue.eligibleOwners - capacity.freeSlots)
-          : 0
-      return { queueDepth, ...queue, ...usage, ...capacity, slotDeficit }
+      const waiting = queue.oldestWaitSeconds >= SCALE_OUT_WAIT_SECONDS ? queue.eligibleOwners : 0
+      const slotDeficit = Math.max(0, waiting - capacity.freeSlots)
+      const canDispatch = waiting > 0 && capacity.freeSlots > 0
+      const idle = queueDepth === 0 && usage.reservedSlots === 0 && !workerFull
+      const workerPressure = idle ? -1 : workerFull && canDispatch ? 1 : 0
+      return { queueDepth, ...queue, ...usage, ...capacity, slotDeficit, workerPressure }
     },
     { isolationLevel: 'RepeatableRead' },
   )

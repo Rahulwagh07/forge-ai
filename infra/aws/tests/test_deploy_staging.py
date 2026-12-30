@@ -209,12 +209,13 @@ class DeployStagingTests(unittest.TestCase):
         self.assertFalse(any(c[0] == "rds" for c in calls))
 
     def test_preserve_counts_unless_overridden(self):
-        result, calls = self.rollout("update", {"FORGE_WEB_COUNT": "2"})
+        result, calls = self.rollout("update", {"FORGE_WEB_COUNT": "2", "FORGE_WORKER_AUTO_SCALING": "true"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ExecutionRoleArn=fixture", calls[-1])
         self.assertIn("CheckpointKmsKeyArn=fixture", calls[-1])
         self.assertIn("WorkerDesiredCount=3", calls[-1])
         self.assertIn("WebDesiredCount=2", calls[-1])
+        self.assertIn("WorkerAutoScaling=true", calls[-1])
 
     def test_bootstrap_migrates_before_starting_services(self):
         result, calls = self.rollout("bootstrap")

@@ -111,6 +111,10 @@ Parameters:
     Default: 1
     MinValue: 0
     MaxValue: 4
+  WorkerAutoScaling:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
   WorkerConcurrency:
     Type: Number
     Default: 4
@@ -132,6 +136,10 @@ Parameters:
     MaxValue: 2
 Conditions:
   ServicesEnabled: !Equals [!Ref StartServices, 'true']
+  ScaleWorkers: !And
+    - !Condition ServicesEnabled
+    - !Equals [!Ref WorkerAutoScaling, 'true']
+    - !Not [!Equals [!Ref WorkerDesiredCount, '0']]
   HasHoonify: !Not [!Equals [!Ref HoonifyApiKeySecretArn, '']]
   HasOpenCode: !Not [!Equals [!Ref OpenCodeApiKeySecretArn, '']]
   RedisTls: !Not [!Equals [!Ref RedisTransitMode, disabled]]
@@ -169,6 +177,88 @@ Resources:
         - MetricNamespace: !Sub 'Forge/${EnvironmentName}'
           MetricName: RunnerSlotDeficit
           MetricValue: '$.slotDeficit'
+
+  WorkerPressureMetric:
+    Type: AWS::Logs::MetricFilter
+    Condition: ScaleWorkers
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: '{ $.msg = "runner demand" && $.workerPressure = * }'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'Forge/${EnvironmentName}'
+          MetricName: WorkerPressure
+          MetricValue: '$.workerPressure'
+
+  WorkerTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Condition: ScaleWorkers
+    Properties:
+      ResourceId: !Sub 'service/${Cluster}/${WorkerService.Name}'
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      MinCapacity: !Ref WorkerDesiredCount
+      MaxCapacity: 4
+      Tags:
+        - Key: ForgeWorker
+          Value: !Ref EnvironmentName
+
+  WorkerScaleOut:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: ScaleWorkers
+    Properties:
+      PolicyName: !Sub 'forge-${EnvironmentName}-worker-out'
+      ScalingTargetId: !Ref WorkerTarget
+      PolicyType: StepScaling
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        Cooldown: 300
+        StepAdjustments:
+          - MetricIntervalLowerBound: 0
+            ScalingAdjustment: 1
+
+  WorkerScaleOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ScaleWorkers
+    Properties:
+      AlarmName: !Sub 'forge-${EnvironmentName}-worker-out'
+      Namespace: !Sub 'Forge/${EnvironmentName}'
+      MetricName: WorkerPressure
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WorkerScaleOut]
+
+  WorkerScaleIn:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: ScaleWorkers
+    Properties:
+      PolicyName: !Sub 'forge-${EnvironmentName}-worker-in'
+      ScalingTargetId: !Ref WorkerTarget
+      PolicyType: StepScaling
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        Cooldown: 300
+        StepAdjustments:
+          - MetricIntervalUpperBound: 0
+            ScalingAdjustment: -1
+
+  WorkerScaleInAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ScaleWorkers
+    Properties:
+      AlarmName: !Sub 'forge-${EnvironmentName}-worker-in'
+      Namespace: !Sub 'Forge/${EnvironmentName}'
+      MetricName: WorkerPressure
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 10
+      ComparisonOperator: LessThanThreshold
+      Threshold: 0
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WorkerScaleIn]
 
   PublisherLogGroup:
     Type: AWS::Logs::LogGroup
@@ -550,7 +640,7 @@ Resources:
       ServiceName: worker
       Cluster: !Ref Cluster
       TaskDefinition: !Ref WorkerTaskDefinition
-      DesiredCount: !If [ServicesEnabled, !Ref WorkerDesiredCount, 0]
+      DesiredCount: !If [ScaleWorkers, !Ref 'AWS::NoValue', !If [ServicesEnabled, !Ref WorkerDesiredCount, 0]]
       LaunchType: FARGATE
       PlatformVersion: LATEST
       NetworkConfiguration:

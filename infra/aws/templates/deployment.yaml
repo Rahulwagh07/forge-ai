@@ -69,6 +69,8 @@ Resources:
                   - ec2:Describe*
                   - ecs:Describe*
                   - ecs:List*
+                  - application-autoscaling:DescribeScalableTargets
+                  - application-autoscaling:DescribeScalingPolicies
                   - elasticache:Describe*
                   - elasticache:List*
                   - elasticloadbalancing:Describe*
@@ -95,6 +97,29 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:cluster/forge-${EnvironmentName}'
                   - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/forge-${EnvironmentName}/*'
                   - !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/forge-${EnvironmentName}-*'
+              - Effect: Allow
+                Action:
+                  - application-autoscaling:RegisterScalableTarget
+                  - application-autoscaling:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:application-autoscaling:${AWS::Region}:${AWS::AccountId}:scalable-target/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/ForgeWorker: !Ref EnvironmentName
+                  StringEqualsIfExists:
+                    application-autoscaling:scalable-dimension: ecs:service:DesiredCount
+              - Effect: Allow
+                Action:
+                  - application-autoscaling:ListTagsForResource
+                  - application-autoscaling:RegisterScalableTarget
+                  - application-autoscaling:DeregisterScalableTarget
+                  - application-autoscaling:PutScalingPolicy
+                  - application-autoscaling:DeleteScalingPolicy
+                Resource: !Sub 'arn:${AWS::Partition}:application-autoscaling:${AWS::Region}:${AWS::AccountId}:scalable-target/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/ForgeWorker: !Ref EnvironmentName
+                  StringEqualsIfExists:
+                    application-autoscaling:scalable-dimension: ecs:service:DesiredCount
               - Effect: Allow
                 Action: ecs:DeregisterTaskDefinition
                 Resource: '*'

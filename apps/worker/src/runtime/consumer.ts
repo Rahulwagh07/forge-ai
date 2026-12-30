@@ -106,7 +106,10 @@ export class Consumer {
       try {
         const expired = await expireQueuedSessions()
         if (expired) log.info('queued sessions expired', { expired })
-        if (this.backend) log.info('runner demand', await readRunnerDemand())
+        if (this.backend) {
+          const workerFull = this.activeProcesses.size >= env.WORKER_CONCURRENCY
+          log.info('runner demand', await readRunnerDemand(workerFull))
+        }
       } catch {
         log.warn('queue maintenance unavailable')
       } finally {

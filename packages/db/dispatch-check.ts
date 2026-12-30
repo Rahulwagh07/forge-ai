@@ -16,6 +16,7 @@ async function check() {
   assert.equal(url.hostname, '127.0.0.1')
   assert.equal(url.pathname, '/forge_dispatch_test')
   assert.equal(await prisma.user.count(), 0, 'Use an empty migrated test database')
+  assert.equal((await readRunnerDemand()).workerPressure, -1)
   const hosts = Array.from({ length: 8 }, () => ({
     runnerId: randomUUID(),
     bootId: randomUUID(),
@@ -133,7 +134,8 @@ async function check() {
     }
     hosts.push(multi)
     assert.ok(await recordRunnerReady(multi))
-    const fresh = await readRunnerDemand()
+    const fresh = await readRunnerDemand(true)
+    assert.equal(fresh.workerPressure, 0)
     assert.equal(fresh.freeSlots, 2)
     assert.equal(fresh.eligibleOwners, 7)
     assert.equal(fresh.slotDeficit, 0)
@@ -142,7 +144,10 @@ async function check() {
       where: { status: 'QUEUED', userId: { in: users } },
       data: { lastActiveAt: new Date(Date.now() - 60_000) },
     })
-    assert.equal((await readRunnerDemand()).slotDeficit, 5)
+    assert.equal((await readRunnerDemand()).workerPressure, 0)
+    const saturated = await readRunnerDemand(true)
+    assert.equal(saturated.workerPressure, 1)
+    assert.equal(saturated.slotDeficit, 5)
     const raceForMulti = async () =>
       (
         await Promise.all(
@@ -162,7 +167,8 @@ async function check() {
     const second = await raceForMulti()
     assert.equal(second.length, 1)
     assert.notEqual(starting[0]!.sessionId, second[0]!.sessionId)
-    const occupied = await readRunnerDemand()
+    const occupied = await readRunnerDemand(true)
+    assert.equal(occupied.workerPressure, 0)
     assert.equal(occupied.freeSlots, 0)
     assert.equal(occupied.reservedSlots, 2)
     assert.equal(occupied.activeSandboxes, 1)
