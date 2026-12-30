@@ -3,7 +3,7 @@ import { createPrivateKey, type KeyObject } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { promisify } from 'node:util'
 import { recordRunnerReady, type AttemptLease, type EnrolledRunnerBoot } from '@repo/db'
-import { RunnerConnection, guestResources, type RunnerTlsEndpoint } from '@repo/sandbox'
+import { RunnerConnection, type RunnerTlsEndpoint } from '@repo/sandbox'
 import { z } from 'zod'
 import { log } from '../runtime/log.ts'
 import { reconcileRunner } from '../runtime/reconcile.ts'
@@ -12,13 +12,15 @@ import { CheckpointStore, checkpointStoreConfig } from './checkpoint-store.ts'
 
 const exec = promisify(execFile)
 
+export const maxSandboxesPerRunner = z.number().int().min(1).max(128).default(1)
+
 export const fleetConfigSchema = z.strictObject({
   fleet: z.strictObject({
     account: z.string().regex(/^\d{12}$/),
     region: z.string().regex(/^[a-z0-9-]{3,24}$/),
     awsCli: z.string().refine(isAbsolute),
     port: z.number().int().min(1).max(65535),
-    maxSandboxesPerRunner: z.number().int().min(1).max(128).default(1),
+    maxSandboxesPerRunner,
     instanceFilters: z
       .array(z.string().regex(/^Name=[A-Za-z0-9:_-]+,Values=[A-Za-z0-9:_,.*-]+$/))
       .min(1),
@@ -186,18 +188,13 @@ export class RunnerFleet {
       log.warn('runner release is not approved', { instance: instanceId, releaseSha256 })
       return undefined
     }
-    const { host, capacity } = status
+    const { host, sandboxSlots } = status
     const runner: EnrolledRunnerBoot = {
       runnerId: host.runner_id,
       bootId: host.boot_id,
       releaseSha256,
       endpoint,
-      sandboxSlots: Math.min(
-        this.config.fleet.maxSandboxesPerRunner,
-        Math.floor(capacity.vcpus / guestResources.vcpus),
-        Math.floor(capacity.memory_mib / guestResources.memory_mib),
-        Math.floor(capacity.workspace_bytes / guestResources.workspace_bytes),
-      ),
+      sandboxSlots: Math.min(this.config.fleet.maxSandboxesPerRunner, sandboxSlots),
       instance: {
         account: this.config.fleet.account,
         region: this.config.fleet.region,
@@ -286,17 +283,5 @@ export class RunnerFleet {
       }
     }
     return recovered
-  }
-
-  concurrency() {
-    // Total enrolled capacity, including runners busy with attempts; claimable()
-    // separately filters to runners that can accept new work.
-    return Math.max(
-      1,
-      [...this.members.values()].reduce(
-        (slots, member) => slots + (member.runner.sandboxSlots ?? 1),
-        0,
-      ),
-    )
   }
 }

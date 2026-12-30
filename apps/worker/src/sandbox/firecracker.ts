@@ -6,11 +6,12 @@ import { recordRunnerReady, type AttemptLease, type EnrolledRunnerBoot } from '@
 import { CheckpointStore, checkpointStoreConfig } from './checkpoint-store.ts'
 import { readProtected } from './protected-file.ts'
 import { reconcileRunner } from '../runtime/reconcile.ts'
-import { RunnerFleet, fleetConfigSchema } from './fleet.ts'
+import { RunnerFleet, fleetConfigSchema, maxSandboxesPerRunner } from './fleet.ts'
 
 const configSchema = z
   .strictObject({
     runnerId: z.uuid(),
+    maxSandboxesPerRunner,
     bootId: z.uuid(),
     socket: z.string().refine(isAbsolute).optional(),
     tls: z
@@ -83,12 +84,12 @@ function pinnedRunner(config: unknown) {
     bootId: settings.bootId,
     releaseSha256: settings.releaseSha256,
     instance: settings.instance,
+    sandboxSlots: settings.maxSandboxesPerRunner,
   }
   let nextReport = 0
   return {
     runner,
     checkpointStore,
-    concurrency: () => 1,
     reconcile: () => reconcileRunner({ runner, connection }),
     connectionFor(scope: NonNullable<AttemptLease['firecracker']>) {
       if (
@@ -103,12 +104,22 @@ function pinnedRunner(config: unknown) {
     },
     async claimable() {
       const inventory = await connection.admission(host, release)
-      if (inventory.active_attempts || inventory.cleaning_attempts) return []
       if (performance.now() >= nextReport) {
+        const status = await connection.enrollment()
+        if (
+          status.host.runner_id !== runner.runnerId ||
+          status.host.boot_id !== runner.bootId ||
+          Buffer.from(status.release_sha256).toString('hex') !== runner.releaseSha256
+        ) {
+          throw new Error('Enrollment does not match the configured runner boot')
+        }
+        runner.sandboxSlots = Math.min(settings.maxSandboxesPerRunner, status.sandboxSlots)
+        if (!runner.sandboxSlots) return []
         if (!(await recordRunnerReady(runner))) return []
         nextReport = performance.now() + 5000
       }
-      return [runner]
+      const occupied = inventory.active_attempts + inventory.cleaning_attempts
+      return occupied < runner.sandboxSlots ? [runner] : []
     },
     drain(drainKeyFile: string) {
       if (!isAbsolute(drainKeyFile)) throw new Error('Drain key path must be absolute')
@@ -121,7 +132,6 @@ function pinnedRunner(config: unknown) {
 
 export interface RunnerBackend {
   checkpointStore?: CheckpointStore
-  concurrency(): number
   claimable(): Promise<EnrolledRunnerBoot[]>
   connectionFor(scope: NonNullable<AttemptLease['firecracker']>): RunnerConnection
   reconcile(): Promise<boolean>

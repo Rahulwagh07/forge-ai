@@ -91,9 +91,7 @@ export class Consumer {
     let nextWarning = 0
     let hinted = false
     let waiting: AbortController | undefined
-    const hasRoom = () =>
-      this.activeProcesses.size <
-      Math.min(this.backend?.concurrency() ?? env.WORKER_CONCURRENCY, env.WORKER_CONCURRENCY)
+    const hasRoom = () => this.activeProcesses.size < env.WORKER_CONCURRENCY
     const wake = () => {
       hinted = true
       if (hasRoom()) waiting?.abort()
@@ -107,8 +105,7 @@ export class Consumer {
         const expired = await expireQueuedSessions()
         if (expired) log.info('queued sessions expired', { expired })
         if (this.backend) {
-          const workerFull = this.activeProcesses.size >= env.WORKER_CONCURRENCY
-          log.info('runner demand', await readRunnerDemand(workerFull))
+          log.info('runner demand', await readRunnerDemand(!hasRoom()))
         }
       } catch {
         log.warn('queue maintenance unavailable')

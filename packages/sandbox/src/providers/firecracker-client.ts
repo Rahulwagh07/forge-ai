@@ -147,8 +147,16 @@ export class RunnerConnection {
       { scope: 'enrollment' },
       { signal: AbortSignal.timeout(2000) },
     )
-    return enrollmentStatus.parse(JSON.parse((await read(response, MAX_FRAME)).toString('utf8')))
-      .body
+    const { body } = enrollmentStatus.parse(
+      JSON.parse((await read(response, MAX_FRAME)).toString('utf8')),
+    )
+    const { capacity } = body
+    const sandboxSlots = Math.min(
+      Math.floor(capacity.vcpus / guestResources.vcpus),
+      Math.floor(capacity.memory_mib / guestResources.memory_mib),
+      Math.floor(capacity.workspace_bytes / guestResources.workspace_bytes),
+    )
+    return { ...body, sandboxSlots }
   }
   async drainBoot(
     host: FirecrackerBinding['host'],

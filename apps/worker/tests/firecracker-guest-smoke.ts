@@ -22,10 +22,15 @@ const stale = connection.forAttempt({
   generation: binding.generation + 1,
 })
 const unauthorized = new RunnerConnection(socket, key(9)).forAttempt(binding)
-const resources =
-  process.env.FORGE_TEST_SNAPSHOT === 'true'
-    ? guestResources
-    : { vcpus: 1, memory_mib: 128, workspace_bytes: 16 * 1024 * 1024 }
+const restore = process.env.FORGE_TEST_SNAPSHOT === 'true'
+const resources = restore
+  ? guestResources
+  : { vcpus: 1, memory_mib: 128, workspace_bytes: 16 * 1024 * 1024 }
+
+const enrollment = await connection.enrollment()
+assert.deepEqual(enrollment.host, binding.host)
+assert.deepEqual(enrollment.release_sha256, digest)
+assert.equal(enrollment.sandboxSlots, restore ? 2 : 0)
 
 const initialExpiry = Date.now() + 6500
 await client.create(randomUUID(), digest, resources, initialExpiry)
@@ -36,6 +41,20 @@ await client.renew(renewalId, 2, renewalExpiry)
 await client.renew(renewalId, 2, renewalExpiry)
 await assert.rejects(client.renew(randomUUID(), 1, renewalExpiry), /HTTP 409/)
 await assert.rejects(client.renew(renewalId, 2, renewalExpiry + 1000), /HTTP 409/)
+
+if (restore) {
+  const peer = connection.forAttempt({
+    ...binding,
+    attempt_id: randomUUID(),
+    reservation_id: randomUUID(),
+  })
+  const admission = () => connection.admission(binding.host, digest)
+  assert.equal((await admission()).active_attempts, 1)
+  await peer.create(randomUUID(), digest, resources, renewalExpiry)
+  await assert.rejects(admission(), /HTTP 429/)
+  await peer.destroy(randomUUID())
+  assert.equal((await admission()).active_attempts, 1)
+}
 
 await assert.rejects(client.drain(key(7)), /HTTP 403/)
 const drainId = randomUUID()

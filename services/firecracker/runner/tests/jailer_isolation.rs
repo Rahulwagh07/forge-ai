@@ -689,6 +689,7 @@ fn signed_worker_session(restore: bool) {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let settings = api_dir.join("settings");
+    let slots = if restore { 2 } else { 1 };
     fs::write(
         &settings,
         serde_json::to_vec(&serde_json::json!({
@@ -696,7 +697,11 @@ fn signed_worker_session(restore: bool) {
             "worker_key": SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes(),
             "drain_key": SigningKey::from_bytes(&[8; 32]).verifying_key().to_bytes(),
             "release_sha256": intent.release_sha256,
-            "capacity": intent.resources,
+            "capacity": {
+                "vcpus": u64::from(intent.resources.vcpus.get()) * slots,
+                "memory_mib": u64::from(intent.resources.memory_mib.get()) * slots,
+                "workspace_bytes": intent.resources.workspace_bytes.get() * slots,
+            },
             "socket": socket,
             "journal": journal,
             "jailer_socket": fixture.config.socket,
