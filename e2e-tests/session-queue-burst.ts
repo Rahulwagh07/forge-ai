@@ -129,6 +129,10 @@ try {
   )
   assert.equal(statuses[201], requestCount)
   assert.equal(await prisma.session.count({ where: { status: 'QUEUED' } }), requestCount)
+  assert.equal(
+    await prisma.sessionEvent.count({ where: { kind: 'queued', sequence: 1n } }),
+    requestCount,
+  )
   assert.equal((await submit(owner, 'owner-full')).status, 429)
   const replay = await submit(owner, 'burst-0')
   assert.equal(replay.status, 200)
@@ -140,15 +144,32 @@ try {
   })
   assert.equal(stop.status, 200)
   assert.equal(await prisma.session.count({ where: { status: 'QUEUED' } }), requestCount - 1)
-  const filler = owners.at(-1)!
+  const race = async (user: typeof owner) => {
+    const responses = await Promise.all(
+      Array.from({ length: 6 }, (_, i) => submit(user, 'last-slot-' + i)),
+    )
+    assert.equal(responses.filter(({ status }) => status === 201).length, 1)
+    assert.equal(responses.filter(({ status }) => status === 429).length, 5)
+  }
+  const retries = await Promise.all(Array.from({ length: 8 }, () => submit(owner, 'repeated-key')))
+  assert.equal(retries.filter(({ status }) => status === 201).length, 1)
+  assert.equal(retries.filter(({ status }) => status === 200).length, 7)
+  const ids = retries.map(({ body }) => JSON.parse(body).sessionId as string)
+  assert.equal(new Set(ids).size, 1)
+  await prisma.session.delete({ where: { id: ids[0]! } })
+
+  await race(owner)
+  const filler = owners[1]!
   await prisma.session.createMany({
-    data: Array.from({ length: 2_000 - requestCount + 1 }, () => ({
+    data: Array.from({ length: 2_000 - requestCount - 1 }, () => ({
       userId: filler.id,
       repoId: filler.id,
       prompt: 'Global queue limit fixture',
     })),
   })
-  assert.equal((await submit(owner, 'global-full')).status, 429)
+  const lastOwner = owners.at(-1)!
+  await race(lastOwner)
+  assert.equal((await submit(lastOwner, 'global-full')).status, 429)
   assert.equal(await prisma.session.count({ where: { status: 'QUEUED' } }), 2_000)
 } finally {
   agent.destroy()
