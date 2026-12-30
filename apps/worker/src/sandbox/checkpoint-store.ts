@@ -264,7 +264,7 @@ function requireVersion(value: unknown) {
     value === 'null' ||
     value === LOCAL_VERSION ||
     value.length > 1024 ||
-    /[\x00-\x20\x7f]/.test(value)
+    /[\p{Cc} ]/u.test(value)
   ) {
     throw new Error('S3 checkpoint bucket must return an immutable object version')
   }
