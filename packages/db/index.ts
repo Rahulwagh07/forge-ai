@@ -6,6 +6,7 @@ export {
   claimSessionAttempt,
   endSessionAttempt,
   expireQueuedSessions,
+  finishCleanup,
   withAttemptLease,
 } from './session-attempts'
 export type { AttemptLease } from './session-attempts'

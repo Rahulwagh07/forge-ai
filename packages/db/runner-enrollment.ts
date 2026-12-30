@@ -1,4 +1,4 @@
-import { appendSessionEvent } from './session-attempts'
+import { endInterruptedAttempt } from './session-attempts'
 import { prisma } from './db'
 import { Prisma } from './generated/prisma/client'
 
@@ -29,33 +29,10 @@ async function endBootAttempts(
 ) {
   const attempts = await tx.sessionAttempt.findMany({
     where: { sandboxRunnerId: runnerId, sandboxBootId: bootId, status: { not: 'ENDED' } },
+    select: { id: true, sessionId: true, generation: true },
   })
   for (const attempt of attempts) {
-    const [session] = await tx.$queryRaw<{ status: string }[]>`
-      SELECT "status" FROM "Session" WHERE "id" = ${attempt.sessionId}
-        AND "generation" = ${attempt.generation} FOR UPDATE
-    `
-    if (!session) throw new Error('Attempt generation changed during retirement')
-    const ended = await tx.sessionAttempt.updateMany({
-      where: { id: attempt.id, status: { not: 'ENDED' } },
-      data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null, terminalReason },
-    })
-    if (ended.count) {
-      const interrupted = session.status === 'RUNNING'
-      await tx.session.update({
-        where: { id: attempt.sessionId },
-        data: { sandboxId: null, ...(interrupted ? { status: 'PAUSED', completedAt: null } : {}) },
-      })
-      if (interrupted)
-        await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'stream', {
-          type: 'status',
-          status: 'PAUSED',
-          error: 'Runner terminated. Resume from the last saved workspace.',
-        })
-      await appendSessionEvent(tx, attempt.sessionId, attempt.generation, 'attempt_ended', {
-        status: interrupted ? 'PAUSED' : session.status,
-      })
-    }
+    await endInterruptedAttempt(tx, attempt, { terminalReason })
   }
 }
 

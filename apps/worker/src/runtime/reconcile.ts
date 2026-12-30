@@ -1,5 +1,5 @@
 import type { FirecrackerBinding, FirecrackerClient, SandboxProvider } from '@repo/sandbox'
-import { Prisma, prisma, appendSessionEvent } from '@repo/db'
+import { Prisma, prisma, finishCleanup } from '@repo/db'
 import { cleanupRetryAt } from './attempt.ts'
 
 interface RunnerHost {
@@ -46,58 +46,6 @@ export async function reconcileRunner(host: RunnerHost) {
     sandboxRunnerId: runnerId,
     sandboxBootId: bootId,
     sandboxReservationId: row.sandboxReservationId,
-  })
-}
-
-type CleanupBinding =
-  | { sandboxRunnerId: string; sandboxBootId: string; sandboxReservationId: string }
-  | { sandboxRunnerId: null; sandboxDockerHostId: string; sandboxContainerId: string | null }
-
-function finishCleanup(
-  row: { id: string; sessionId: string; generation: number },
-  binding: CleanupBinding,
-) {
-  return prisma.$transaction(async (tx) => {
-    const [session] = await tx.$queryRaw<{ status: string }[]>`
-      SELECT "status" FROM "Session"
-      WHERE "id" = ${row.sessionId} AND "generation" = ${row.generation}
-      FOR UPDATE
-    `
-    if (!session) return false
-    const ended = await tx.sessionAttempt.updateMany({
-      where: {
-        id: row.id,
-        sessionId: row.sessionId,
-        generation: row.generation,
-        status: 'CLEANING',
-        ...binding,
-      },
-      data: {
-        status: 'ENDED',
-        endedAt: new Date(),
-        cleanupRetryAt: null,
-        terminalReason:
-          binding.sandboxRunnerId === null
-            ? 'local sandbox cleanup confirmed after worker loss'
-            : 'runner cleanup confirmed after loss of execution',
-      },
-    })
-    if (!ended.count) return false
-    const interrupted = session.status === 'RUNNING'
-    await tx.session.update({
-      where: { id: row.sessionId },
-      data: { sandboxId: null, ...(interrupted ? { status: 'PAUSED', completedAt: null } : {}) },
-    })
-    if (interrupted)
-      await appendSessionEvent(tx, row.sessionId, row.generation, 'stream', {
-        type: 'status',
-        status: 'PAUSED',
-        error: 'Worker disconnected. Resume from the last saved workspace.',
-      })
-    await appendSessionEvent(tx, row.sessionId, row.generation, 'attempt_ended', {
-      status: interrupted ? 'PAUSED' : session.status,
-    })
-    return true
   })
 }
 

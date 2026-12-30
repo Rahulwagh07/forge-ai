@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { prisma } from './db'
 import { lockNextOwner, lockNextSession } from './queue-eligibility'
 import { runnerSlotAvailable, type EnrolledRunnerBoot } from './runner-enrollment'
-import { Prisma } from './generated/prisma/client'
+import { Prisma, type SessionStatus } from './generated/prisma/client'
 
 export interface AttemptLease {
   sessionId: string
@@ -81,8 +81,64 @@ export async function claimSessionAttempt(
   })
 }
 
+type AttemptIdentity = { id: string; sessionId: string; generation: number }
+type CleanupBinding =
+  | { sandboxRunnerId: string; sandboxBootId: string; sandboxReservationId: string }
+  | { sandboxRunnerId: null; sandboxDockerHostId: string; sandboxContainerId: string | null }
+
+export function finishCleanup(attempt: AttemptIdentity, binding: CleanupBinding) {
+  return prisma.$transaction((tx) => endInterruptedAttempt(tx, attempt, binding))
+}
+
+export async function endInterruptedAttempt(
+  tx: Prisma.TransactionClient,
+  { id, sessionId, generation }: AttemptIdentity,
+  cause: CleanupBinding | { terminalReason: string },
+) {
+  const retired = 'terminalReason' in cause
+  const session = await lockSession(tx, { sessionId, generation })
+  if (!session) {
+    if (retired) throw new Error('Attempt generation changed during retirement')
+    return false
+  }
+
+  const terminalReason = retired
+    ? cause.terminalReason
+    : cause.sandboxRunnerId === null
+      ? 'local sandbox cleanup confirmed after worker loss'
+      : 'runner cleanup confirmed after loss of execution'
+  const ended = await tx.sessionAttempt.updateMany({
+    where: {
+      id,
+      sessionId,
+      generation,
+      ...(retired ? { status: { not: 'ENDED' } } : { status: 'CLEANING', ...cause }),
+    },
+    data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null, terminalReason },
+  })
+  if (!ended.count) return false
+
+  const interrupted = session.status === 'RUNNING'
+  await tx.session.update({
+    where: { id: sessionId },
+    data: { sandboxId: null, ...(interrupted ? { status: 'PAUSED', completedAt: null } : {}) },
+  })
+  if (interrupted) {
+    const message = retired ? 'Runner terminated' : 'Worker disconnected'
+    await appendSessionEvent(tx, sessionId, generation, 'stream', {
+      type: 'status',
+      status: 'PAUSED',
+      error: `${message}. Resume from the last saved workspace.`,
+    })
+  }
+  await appendSessionEvent(tx, sessionId, generation, 'attempt_ended', {
+    status: interrupted ? 'PAUSED' : session.status,
+  })
+  return true
+}
+
 export async function endSessionAttempt(lease: AttemptLease, reason?: 'runner_capacity') {
-  return lockedAttempt(lease, true, async (tx) => {
+  return lockedAttempt(lease, true, async (tx, status) => {
     const completed = await tx.sessionAttempt.updateMany({
       where: { id: lease.attemptId, status: lease.firecracker ? 'CLEANING' : 'EXECUTING' },
       data: { status: 'ENDED', endedAt: new Date(), cleanupRetryAt: null, terminalReason: reason },
@@ -94,11 +150,6 @@ export async function endSessionAttempt(lease: AttemptLease, reason?: 'runner_ca
         data: { sandboxId: null },
       })
     }
-    const session = await tx.session.findUniqueOrThrow({
-      where: { id: lease.sessionId },
-      select: { status: true },
-    })
-    let status = session.status
     if (reason === 'runner_capacity' && status === 'RUNNING') {
       const attempt = await tx.sessionAttempt.findUniqueOrThrow({
         where: { id: lease.attemptId },
@@ -208,18 +259,25 @@ export async function withAttemptLease<T>(
   return lockedAttempt(lease, false, write)
 }
 
+async function lockSession(
+  tx: Prisma.TransactionClient,
+  { sessionId, generation }: Pick<AttemptIdentity, 'sessionId' | 'generation'>,
+) {
+  const [session] = await tx.$queryRaw<{ status: SessionStatus }[]>`
+    SELECT "status" FROM "Session"
+    WHERE "id" = ${sessionId} AND "generation" = ${generation} FOR UPDATE
+  `
+  return session
+}
+
 function lockedAttempt<T>(
   lease: AttemptLease,
   ending: boolean,
-  write: (tx: Prisma.TransactionClient) => Promise<T>,
+  write: (tx: Prisma.TransactionClient, status: SessionStatus) => Promise<T>,
 ) {
   return prisma.$transaction(async (tx) => {
-    const session = await tx.$queryRaw<{ id: string }[]>`
-      SELECT "id" FROM "Session"
-      WHERE "id" = ${lease.sessionId} AND "generation" = ${lease.generation}
-      FOR UPDATE
-    `
-    if (session.length === 0) throw new AttemptLeaseLostError()
+    const session = await lockSession(tx, lease)
+    if (!session) throw new AttemptLeaseLostError()
 
     const attempt = await tx.$queryRaw<{ id: string }[]>`
       SELECT "id" FROM "SessionAttempt"
@@ -233,7 +291,7 @@ function lockedAttempt<T>(
     `
     if (attempt.length === 0) throw new AttemptLeaseLostError()
 
-    const result = await write(tx)
+    const result = await write(tx, session.status)
     const [stillValid] = await tx.$queryRaw<{ id: string }[]>`
       SELECT "id" FROM "SessionAttempt"
       WHERE "id" = ${lease.attemptId}::uuid
