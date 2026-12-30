@@ -187,6 +187,8 @@ async function check() {
     const reused = await raceForMulti()
     assert.equal(reused.length, 1)
     assert.ok(await beginRunnerDrain(multi))
+    assert.equal(await recordRunnerReady({ ...multi, bootId: randomUUID() }), false)
+    assert.equal((await readRunnerDemand()).reservedSlots, 2)
     assert.deepEqual(await raceForMulti(), [])
     assert.equal(await retireDrainedRunner(multi), false)
     await prisma.sessionAttempt.update({

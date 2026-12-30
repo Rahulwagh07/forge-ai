@@ -1,13 +1,16 @@
--- Keep the runner discoverable for cleanup while preventing new reservations.
 BEGIN;
 SET LOCAL lock_timeout = '10s';
-SELECT pg_advisory_xact_lock(hashtextextended("runnerId"::text, 0))
+-- gset requires exactly one live boot. Missing enrollment must never authorize termination.
+SELECT "runnerId" AS runner, "bootId" AS boot, pg_advisory_xact_lock(hashtextextended("runnerId"::text, 0))
 FROM "RunnerEnrollment"
-WHERE "ec2InstanceId" = :'instance' AND state <> 'RETIRED'
-\g /dev/null
+WHERE "ec2Account" = :'account' AND "ec2Region" = :'region'
+  AND "ec2InstanceId" = :'instance' AND state <> 'RETIRED'
+\gset
 UPDATE "RunnerEnrollment" SET state = 'DRAINING'
-WHERE "ec2InstanceId" = :'instance' AND state = 'READY';
-SELECT count(*) FROM "SessionAttempt" a JOIN "RunnerEnrollment" r
-  ON a."sandboxRunnerId" = r."runnerId" AND a."sandboxBootId" = r."bootId"
-WHERE r."ec2InstanceId" = :'instance' AND a.status <> 'ENDED';
+WHERE "runnerId" = :'runner' AND "bootId" = :'boot' AND state = 'READY';
+SELECT count(a.id) FROM "RunnerEnrollment" r
+LEFT JOIN "SessionAttempt" a ON a."sandboxRunnerId" = r."runnerId"
+  AND a."sandboxBootId" = r."bootId" AND a.status <> 'ENDED'
+WHERE r."runnerId" = :'runner' AND r."bootId" = :'boot' AND r.state = 'DRAINING'
+GROUP BY r."runnerId";
 COMMIT;

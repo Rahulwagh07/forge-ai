@@ -102,10 +102,11 @@ async function enrollNewBoot(tx: Prisma.TransactionClient, runner: EnrolledRunne
   if (active) return false
 
   if (previous) {
-    await tx.runnerEnrollment.update({
-      where: { runnerId_bootId: previous },
+    const replaced = await tx.runnerEnrollment.updateMany({
+      where: { ...previous, state: 'READY' },
       data: { state: 'RETIRED' },
     })
+    if (!replaced.count) return false
     await endBootAttempts(
       tx,
       previous.runnerId,

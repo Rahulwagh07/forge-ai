@@ -12,6 +12,8 @@ main() {
 
   name="forge-$env_name-runners"
   foundation=$(stack "forge-$env_name-foundation")
+  account=$(aws sts get-caller-identity --query Account --output text)
+  [[ $account =~ ^[0-9]{12}$ ]] || die "Invalid AWS account"
   check_database_access
 
   archive=$(mktemp)
@@ -162,7 +164,7 @@ deploy_release() {
 
 runner_db() {
   { printf '%s\n' "$db_url"; cat; } | docker run --rm -i postgres:16 sh -ec \
-    'IFS= read -r url; exec psql "$url" -XqAt -v ON_ERROR_STOP=1 "$@"' sh "$@"
+    'IFS= read -r url; exec psql "$url" -XqAt -v ON_ERROR_STOP=1 "$@"' sh -v account="$account" -v region="$AWS_REGION" "$@"
 }
 
 fleet_is_ready() {
@@ -210,7 +212,7 @@ describe_group() {
 wait_for_enrollment() {
   local ids=$1 count=$2 enrolled deadline=$((SECONDS + ${FORGE_RUNNER_ENROLLMENT_TIMEOUT_SECONDS:-1800}))
   while (( SECONDS < deadline )); do
-    enrolled=$(runner_db -v ids="$ids" -v release="$expected" -v region="$AWS_REGION" < "$DIR/sql/enrollment.sql")
+    enrolled=$(runner_db -v ids="$ids" -v release="$expected" < "$DIR/sql/enrollment.sql")
     if [[ $enrolled == "$count" ]]; then return; fi
     sleep "${FORGE_RUNNER_ENROLLMENT_POLL_SECONDS:-15}"
   done
@@ -252,7 +254,7 @@ roll_fleet() {
 
   while true; do
     ids=$(jq -r 'map(.id) | join(" ")' <<<"$fleet")
-    draining=$(runner_db -v ids="$ids" -v region="$AWS_REGION" < "$DIR/sql/draining.sql")
+    draining=$(runner_db -v ids="$ids" < "$DIR/sql/draining.sql")
     retained=$(jq -c --argjson limit "$desired" --argjson draining "$draining" '
       [.[] | select(.current and (.id as $id | ($draining | index($id)) == null)) | .id][: $limit]
     ' <<<"$fleet")

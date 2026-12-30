@@ -43,6 +43,8 @@ if operation == "describe-stacks":
         outputs = dict(ReleaseBucketName="bucket", LaunchTemplateId="lt-new", LaunchTemplateVersion="2")
     print(json.dumps({"StackStatus":"CREATE_COMPLETE",
                       "Outputs":[{"OutputKey":k, "OutputValue":v} for k,v in outputs.items()]}))
+elif operation == "get-caller-identity":
+    print("123456789012")
 elif operation == "get-secret-value":
     print("postgres://fixture")
 elif operation == "deploy":
@@ -77,6 +79,8 @@ elif [[ $sql == *json_agg* ]]; then
   if [[ $SCENARIO == drained ]]; then echo '["i-c1"]'; else echo '[]'; fi
 elif [[ $sql == *DRAINING* ]]; then
   echo '["db","drain"]' >> calls
+  [[ "$*" == *"account=123456789012"* && "$*" == *"region="* ]] || exit 1
+  if [[ $SCENARIO == unknown ]]; then exit 3; fi
   if [[ $SCENARIO == busy ]]; then echo 1; else echo 0; fi
 elif [[ $sql == *lastReadyAt* ]]; then
   [[ "$*" == *"release=$EXPECTED_RELEASE"* ]] || exit 1
@@ -169,10 +173,11 @@ class DeployRunnersTests(unittest.TestCase):
         self.assertEqual(ops.count("drain"), 1)
         self.assertEqual(ops.count("retire"), 1)
 
-    def test_busy_boot_is_never_terminated(self):
-        ops = self.deploy("busy", success=False)
-        self.assertIn("drain", ops)
-        self.assertNotIn("terminate-instance-in-auto-scaling-group", ops)
+    def test_busy_or_unknown_boot_is_never_terminated(self):
+        for scenario in ("busy", "unknown"):
+            ops = self.deploy(scenario, success=False)
+            self.assertIn("drain", ops)
+            self.assertNotIn("terminate-instance-in-auto-scaling-group", ops)
 
     def test_wrong_release_preserves_old_fleet(self):
         ops = self.deploy("wrong", success=False)
