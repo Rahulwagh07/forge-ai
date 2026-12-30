@@ -225,7 +225,7 @@ wait_for_enrollment() {
   die "Timed out waiting for $ids to enroll release $expected"
 }
 
-drain_runner() {
+drain_and_retire_runner() {
   local id=$1 boot hostname overrides definition deadline=$((SECONDS + ${FORGE_RUNNER_DRAIN_TIMEOUT_SECONDS:-1800}))
   [[ $id =~ ^i-[0-9a-f]+$ ]] || die "Invalid instance ID: $id"
   echo "Draining $id"
@@ -245,7 +245,12 @@ drain_runner() {
     ]}]}' <<<"$boot")
   definition=$(output "$(stack "$cluster-compute")" DrainTaskDefinitionArn)
   run_private_task drain "$definition" WorkerSecurityGroupId --overrides "$overrides"
-  if [[ -n ${2:-} ]]; then wait_for_enrollment "$2" "$3"; fi
+  wait_for_enrollment "$2" "$3"
+
+  local group
+  group=$(describe_group)
+  fleet_is_ready <<<"$group" && [[ $(list_runners <<<"$group") == "$fleet" ]] ||
+    die "Fleet changed while draining $id. Verify replacements before retrying."
   retire_runner "$id"
 }
 
@@ -291,7 +296,7 @@ roll_fleet() {
 
     # A long drain can outlive the replacements' last heartbeat.
     retiring=$(jq -er --argjson keep "$retained" '(map(.id) - $keep)[0]' <<<"$fleet")
-    drain_runner "$retiring" "$ids" "$count"
+    drain_and_retire_runner "$retiring" "$ids" "$count"
   done
 }
 
@@ -322,7 +327,7 @@ scale_in_idle_runner() {
   enrolled=$(runner_db -v ids="$ids" -v release="$expected" < "$DIR/sql/enrollment.sql")
   [[ $enrolled == "$capacity" ]] || return 0
   candidate=$(jq -r '.[-1].id' <<<"$fleet")
-  drain_runner "$candidate" "${ids% *}" "$((capacity - 1))"
+  drain_and_retire_runner "$candidate" "${ids% *}" "$((capacity - 1))"
 }
 
 main "$@"

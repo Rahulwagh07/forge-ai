@@ -67,6 +67,8 @@ elif operation == "run-task":
     assert json.loads(env[0]["value"]) == dict(hostname="runner.compute.internal", runner_id="runner", boot_id="boot")
     print(json.dumps({"failures": [], "tasks": [{"taskArn": "task"}]}))
 elif operation == "describe-tasks":
+    if os.environ["SCENARIO"] == "changed":
+        state["hosts"]["i-d1"] = "2"
     code = 1 if os.environ["SCENARIO"] == "occupied" else 0
     print(json.dumps({"tasks": [{"containers": [{"name":"drain","exitCode":code}]}]}))
 elif operation == "set-desired-capacity":
@@ -203,6 +205,11 @@ class DeployRunnersTests(unittest.TestCase):
         self.assertEqual(ops.count("set-desired-capacity"), 1)
         self.assertEqual(ops.count("drain"), 1)
         self.assertEqual(ops.count("retire"), 1)
+
+    def test_fleet_change_after_verified_drain_stops_termination(self):
+        ops = self.deploy("changed", old=0, current=2, automatic=True, success=False)
+        self.assertIn("describe-tasks", ops)
+        self.assertNotIn("terminate-instance-in-auto-scaling-group", ops)
 
     def test_busy_or_unknown_boot_is_never_terminated(self):
         for scenario in ("busy", "unknown", "occupied"):
