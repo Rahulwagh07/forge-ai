@@ -23,6 +23,11 @@ main() {
     scale_in_idle_runner
     return
   fi
+  local ami
+  ami=$(jq -er '.AmiId' "$release")
+  aws ec2 describe-images --image-ids "$ami" --output json |
+    jq -e '.Images | length == 1 and .[0].State == "available" and .[0].Architecture == "x86_64"' >/dev/null ||
+    die "Runner AMI $ami is unavailable or incompatible in $AWS_REGION"
   check_database_access
 
   archive=$(mktemp)

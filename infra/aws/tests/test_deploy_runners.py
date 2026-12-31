@@ -48,6 +48,9 @@ if operation == "describe-stacks":
                       "Outputs":[{"OutputKey":k, "OutputValue":v} for k,v in outputs.items()]}))
 elif operation == "get-caller-identity":
     print("123456789012")
+elif operation == "describe-images":
+    image = {"State": "available", "Architecture": "x86_64"}
+    print(json.dumps({"Images": [] if os.environ["SCENARIO"] == "no-image" else [image]}))
 elif operation == "get-secret-value":
     print("postgres://fixture")
 elif operation == "deploy":
@@ -234,6 +237,11 @@ class DeployRunnersTests(unittest.TestCase):
             ops = self.deploy(scenario, success=False)
             self.assertNotIn("suspend-processes", ops)
             self.assertNotIn("deploy", ops)
+
+    def test_missing_ami_stops_before_secrets_or_fleet_changes(self):
+        ops = self.deploy("no-image", success=False)
+        self.assertEqual(ops[-1], "describe-images")
+        self.assertNotIn("get-secret-value", ops)
 
     def test_initial_stack_creates_bucket_before_launch(self):
         ops = self.deploy("new", old=0)
