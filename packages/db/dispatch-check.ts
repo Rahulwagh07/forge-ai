@@ -9,6 +9,7 @@ import {
   readRunnerDemand,
   recordRunnerReady,
   retireDrainedRunner,
+  withAttemptLease,
 } from './index.ts'
 
 async function check() {
@@ -80,6 +81,19 @@ async function check() {
     assert.equal(claims.length, 8)
     assert.deepEqual(new Set(claims.map((l) => l.sessionId)), oldest)
     assert.equal(new Set(claims.map((l) => l.firecracker?.runnerId)).size, 8)
+    const lease = claims[0]!
+    const where = { id: lease.attemptId }
+    await assert.rejects(
+      withAttemptLease(lease, async (tx) => {
+        await tx.sessionAttempt.update({ where, data: { status: 'CLEANING' } })
+        await tx.$queryRaw`SELECT pg_terminate_backend(pg_backend_pid())`
+      }),
+      /terminat|connection|57P01/i,
+    )
+    const recovered = await withAttemptLease(lease, (tx) =>
+      tx.sessionAttempt.findUniqueOrThrow({ where }),
+    )
+    assert.equal(recovered.status, 'RESERVED')
     assert.ok((await race()).every((row) => !row))
     assert.equal(
       await claimSessionAttempt('spare', 30000, {
