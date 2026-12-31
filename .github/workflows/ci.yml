@@ -51,7 +51,7 @@ jobs:
       - run: pipx install cfn-lint==1.63.0
       - working-directory: infra/aws
         run: |
-          shellcheck -a -x -P SCRIPTDIR deploy-*.sh lib/resolve-image.sh runner/*.sh
+          shellcheck -a -x -P SCRIPTDIR deploy-*.sh retire-image-keys.sh lib/resolve-image.sh runner/*.sh
           cfn-lint -r ap-southeast-2 -t ./*.yaml templates/*.yaml
           python3 -B -m unittest discover -s tests
       - run: python3 -B infra/ec2/test_deploy.py
