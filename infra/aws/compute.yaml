@@ -129,7 +129,7 @@ Parameters:
     MaxValue: 128
   RedisTransitMode:
     Type: String
-    Default: disabled
+    Default: required
     AllowedValues: [disabled, preferred, required]
   PublisherDesiredCount:
     Type: Number
