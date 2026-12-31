@@ -1,5 +1,6 @@
 """Run the real controller against a stateful fake Auto Scaling group."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -78,8 +79,9 @@ elif operation == "set-desired-capacity":
 elif operation == "terminate-instance-in-auto-scaling-group":
     assert "--should-decrement-desired-capacity" in args
     del state["hosts"][option("--instance-id")]
-elif operation == "head-object":
+elif operation == "cp" and args[3] == "-":
     if os.environ["SCENARIO"] == "missing": sys.exit(1)
+    sys.stdout.write("broken" if os.environ["SCENARIO"] == "corrupt" else "fixture")
 elif operation not in ("cp","wait","suspend-processes","resume-processes"):
     sys.exit("Unexpected call: " + str(args))
 Path("state").write_text(json.dumps(state))
@@ -126,9 +128,14 @@ class DeployRunnersTests(unittest.TestCase):
             hosts.update({f"i-c{i}": "2" for i in range(current)})
             state = root / "state"
             state.write_text(json.dumps(dict(exists=scenario != "new", hosts=hosts, next=0)))
-            release = json.loads((AWS / "staging-runner-release.json").read_text())
+            self.release = json.loads((AWS / "staging-runner-release.json").read_text())
+            self.release["RunnerBinSha256"] = hashlib.sha256(b"fixture").hexdigest()
+            (root / "release.json").write_text(json.dumps(self.release))
+            command = ["bash", str(AWS / "deploy-runners.sh")]
+            if automatic:
+                command.append("--scale-in")
             result = subprocess.run(
-                ["bash", str(AWS / "deploy-runners.sh")] + (["--scale-in"] if automatic else []), cwd=root,
+                [*command, "release.json"], cwd=root,
                 env={
                     **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                     "SCENARIO": scenario, "FORGE_RUNNER_COUNT": str(desired),
@@ -137,7 +144,7 @@ class DeployRunnersTests(unittest.TestCase):
                     "FORGE_RUNNER_ENROLLMENT_POLL_SECONDS": "0",
                     "FORGE_RUNNER_ENROLLMENT_TIMEOUT_SECONDS": "2",
                     "FORGE_RUNNER_DRAIN_TIMEOUT_SECONDS": "0",
-                    "EXPECTED_RELEASE": release["ApprovedRunnerRelease"],
+                    "EXPECTED_RELEASE": self.release["ApprovedRunnerRelease"],
                     **{name: value for name, value in GUEST_PARAMS.values()},
                     **(env or {}),
                 }, capture_output=True, text=True, timeout=30,
@@ -222,17 +229,18 @@ class DeployRunnersTests(unittest.TestCase):
         self.assertIn("enrollment", ops)
         self.assertNotIn("drain", ops)
 
-    def test_missing_binary_stops_template_update(self):
-        ops = self.deploy("missing", success=False)
-        self.assertNotIn("deploy", ops)
+    def test_unverified_binary_leaves_scaling_and_template_untouched(self):
+        for scenario in ("missing", "corrupt"):
+            ops = self.deploy(scenario, success=False)
+            self.assertNotIn("suspend-processes", ops)
+            self.assertNotIn("deploy", ops)
 
     def test_initial_stack_creates_bucket_before_launch(self):
         ops = self.deploy("new", old=0)
         deploy = self.calls[ops.index("deploy")]
         self.assertIn("RunnerRoleName=fixture", deploy)
         self.assertIn("RunnerTlsCaSecretArn=fixture", deploy)
-        release = json.loads((AWS / "staging-runner-release.json").read_text())
-        for key, value in release.items():
+        for key, value in self.release.items():
             if key != "ApprovedRunnerRelease":
                 self.assertIn(f"{key}={value}", deploy)
         for key, (_, value) in GUEST_PARAMS.items():

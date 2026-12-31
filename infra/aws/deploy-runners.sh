@@ -124,16 +124,15 @@ apply_release() {
 }
 
 ensure_runner_binary() {
-  local bucket=$1 key="runner-bin/$binary/forge-runner-bin.tar.gz"
+  local uri="s3://$1/runner-bin/$binary/forge-runner-bin.tar.gz"
   [[ -n $binary ]] || return 0
 
   if [[ -n ${FORGE_RUNNER_ARCHIVE:-} ]]; then
     echo "$binary  $FORGE_RUNNER_ARCHIVE" | sha256sum --check --strict
-    aws s3 cp "$FORGE_RUNNER_ARCHIVE" "s3://$bucket/$key" --only-show-errors
-  else
-    aws s3api head-object --bucket "$bucket" --key "$key" >/dev/null ||
-      die "Provide the pinned binary archive via FORGE_RUNNER_ARCHIVE"
+    aws s3 cp "$FORGE_RUNNER_ARCHIVE" "$uri" --only-show-errors
   fi
+  aws s3 cp "$uri" - --only-show-errors | sha256sum --check --strict <(echo "$binary  -") ||
+    die "Cannot verify $uri. Provide the pinned archive via FORGE_RUNNER_ARCHIVE"
 }
 
 deploy_release() {
@@ -148,6 +147,10 @@ deploy_release() {
     apply_release
     deployed=$(stack "$name")
   fi
+  bucket=$(output "$deployed" ReleaseBucketName)
+  ensure_runner_binary "$bucket"
+  aws s3 cp "$archive" "s3://$bucket/$bootstrap_key" --only-show-errors
+
   local group
   group=$(describe_group)
   if jq -e 'all(.SuspendedProcesses[]?; .ProcessName != "AlarmNotification")' <<<"$group" >/dev/null; then
@@ -155,10 +158,6 @@ deploy_release() {
       --scaling-processes AlarmNotification
     resume_alarm_notifications=true
   fi
-
-  bucket=$(output "$deployed" ReleaseBucketName)
-  ensure_runner_binary "$bucket"
-  aws s3 cp "$archive" "s3://$bucket/$bootstrap_key" --only-show-errors
 
   if [[ $first_deploy == false ]]; then
     apply_release
