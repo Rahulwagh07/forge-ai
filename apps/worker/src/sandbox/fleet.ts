@@ -43,7 +43,6 @@ const instancesSchema = z.object({
       Instances: z.array(
         z.object({
           InstanceId: z.string().regex(/^i-[0-9a-f]{17}$/),
-          PrivateIpAddress: z.ipv4().optional(),
           PrivateDnsName: z.string().optional(),
           State: z.object({ Name: z.string() }),
         }),
@@ -60,7 +59,6 @@ interface FleetMember {
   release: number[]
   ready: boolean
   occupiedSlots: number
-  releaseTagged: boolean
   nextProbeAt: number
 }
 
@@ -209,7 +207,6 @@ export class RunnerFleet {
       release: [...status.release_sha256],
       ready: false,
       occupiedSlots: 0,
-      releaseTagged: false,
       nextProbeAt: 0,
     }
     // Retain the connection for cleanup even when admission is unavailable.
@@ -227,38 +224,14 @@ export class RunnerFleet {
         { runner_id: member.runner.runnerId, boot_id: member.runner.bootId },
         member.release,
       )
-      const recorded = await recordRunnerReady(member.runner)
-      if (recorded && !member.releaseTagged) {
-        await this.tagEnrolled(member.instanceId, member.runner.bootId, member.runner.releaseSha256)
-        member.releaseTagged = true
-      }
       member.occupiedSlots = admission.active_attempts + admission.cleaning_attempts
-      member.ready = recorded
+      member.ready = await recordRunnerReady(member.runner)
       return true
     } catch {
       if (member.ready) log.warn('runner admission unavailable', { instance: member.instanceId })
       member.ready = false
       return false
     }
-  }
-
-  private async tagEnrolled(instanceId: string, bootId: string, releaseSha256: string) {
-    await exec(
-      this.config.fleet.awsCli,
-      [
-        'ec2',
-        'create-tags',
-        '--region',
-        this.config.fleet.region,
-        '--resources',
-        instanceId,
-        '--tags',
-        `Key=forge:enrolled-release,Value=${releaseSha256}`,
-        `Key=forge:enrolled-boot-id,Value=${bootId}`,
-        '--no-cli-pager',
-      ],
-      { timeout: 15000, maxBuffer: 128 * 1024 },
-    )
   }
 
   connectionFor(scope: NonNullable<AttemptLease['firecracker']>) {
