@@ -30,16 +30,23 @@ main() {
     die "Runner AMI $ami is unavailable or incompatible in $AWS_REGION"
   check_database_access
 
+  resume_alarm_notifications=false
   archive=$(mktemp)
-  trap 'rm -f "$archive"' EXIT
+  trap finish_rollout EXIT
   prepare_release
   deploy_release
   roll_fleet
+  finish_rollout
+  echo "Runner fleet deployed: $name; approved release enrolled on $desired runners"
+}
+
+finish_rollout() {
+  trap - EXIT
+  rm -f "$archive"
   if [[ $resume_alarm_notifications == true ]]; then
     aws autoscaling resume-processes --auto-scaling-group-name "$name" \
       --scaling-processes AlarmNotification
   fi
-  echo "Runner fleet deployed: $name; approved release enrolled on $desired runners"
 }
 
 validate_settings() {
@@ -143,7 +150,6 @@ ensure_runner_binary() {
 deploy_release() {
   local deployed bucket first_deploy=false
   deployed=$(stack "$name" optional)
-  resume_alarm_notifications=false
 
   # The first deployment creates the release bucket with no instances.
   if [[ $deployed == null ]]; then
@@ -180,7 +186,8 @@ runner_db() {
 fleet_is_ready() {
   jq -e '
     (.Instances | length) == .DesiredCapacity and
-    all(.Instances[]; .LifecycleState == "InService" and .HealthStatus == "Healthy")
+    all(.Instances[]; .LifecycleState == "InService" and .HealthStatus == "Healthy"
+        and .ProtectedFromScaleIn == true)
   ' >/dev/null
 }
 

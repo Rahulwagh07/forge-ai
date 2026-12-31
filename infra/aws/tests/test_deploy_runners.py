@@ -56,8 +56,10 @@ elif operation == "get-secret-value":
 elif operation == "deploy":
     state["exists"] = True
 elif operation == "describe-auto-scaling-groups":
-    print(json.dumps({"DesiredCapacity":len(state["hosts"]), "MaxSize":5, "Instances":[
+    paused = [{"ProcessName": "AlarmNotification"}] if os.environ["SCENARIO"] == "paused" else []
+    print(json.dumps({"DesiredCapacity":len(state["hosts"]), "MaxSize":5, "SuspendedProcesses":paused, "Instances":[
         {"InstanceId":i, "LifecycleState":"InService", "HealthStatus":"Healthy",
+         "ProtectedFromScaleIn":os.environ["SCENARIO"] != "unprotected",
          "LaunchTemplate":{"LaunchTemplateId":"lt-new","Version":v}}
         for i,v in state["hosts"].items()]}))
 elif operation == "describe-scaling-activities":
@@ -169,7 +171,8 @@ class DeployRunnersTests(unittest.TestCase):
         self.assertNotIn("set-desired-capacity", ops)
 
     def test_automatic_scale_in_skips_unsafe_fleets(self):
-        for scenario, size in (("floor", 1), ("queued", 2), ("cooldown", 2), ("wrong", 2)):
+        for scenario, size in (("floor", 1), ("queued", 2), ("cooldown", 2), ("wrong", 2),
+                               ("paused", 2), ("unprotected", 2)):
             with self.subTest(scenario=scenario):
                 ops = self.deploy(scenario, old=0, current=size, automatic=True)
                 self.assertNotIn("run-task", ops)
@@ -231,6 +234,12 @@ class DeployRunnersTests(unittest.TestCase):
         ops = self.deploy("wrong", success=False)
         self.assertIn("enrollment", ops)
         self.assertNotIn("drain", ops)
+        self.assertEqual(ops[-1], "resume-processes")
+
+    def test_rollout_preserves_operator_alarm_suspension(self):
+        ops = self.deploy("paused")
+        self.assertNotIn("suspend-processes", ops)
+        self.assertNotIn("resume-processes", ops)
 
     def test_unverified_binary_leaves_scaling_and_template_untouched(self):
         for scenario in ("missing", "corrupt"):
