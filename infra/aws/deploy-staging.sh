@@ -185,7 +185,7 @@ deploy_compute() {
   else
     register_migration
   fi
-  run_private_task migration "$migration" MigrationSecurityGroupId
+  run_private_task "$cluster" "$foundation" migration "$migration" MigrationSecurityGroupId
   apply_compute true
 }
 

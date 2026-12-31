@@ -60,8 +60,9 @@ stack_deploy() {
 }
 
 run_private_task() {
-  local container=$1 definition=$2 security_group=$3 subnets group network result task
-  shift 3
+  local cluster=$1 foundation=$2 container=$3 definition=$4 security_group=$5
+  local subnets group network result task
+  shift 5
   subnets=$(output "$foundation" AppSubnets)
   group=$(output "$foundation" "$security_group")
   network=$(jq -nc --arg subnets "$subnets" --arg group "$group" '

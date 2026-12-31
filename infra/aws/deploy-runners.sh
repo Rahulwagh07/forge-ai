@@ -255,7 +255,7 @@ drain_and_retire_runner() {
       {name: "FORGE_DRAIN_TARGET", value: ({runner_id, boot_id, $hostname} | tojson)}
     ]}]}' <<<"$boot")
   definition=$(output "$(stack "$cluster-compute")" DrainTaskDefinitionArn)
-  run_private_task drain "$definition" WorkerSecurityGroupId --overrides "$overrides"
+  run_private_task "$cluster" "$foundation" drain "$definition" WorkerSecurityGroupId --overrides "$overrides"
   wait_for_enrollment "$2" "$3"
 
   local group
