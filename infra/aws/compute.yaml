@@ -5,6 +5,8 @@ Parameters:
     Type: String
     Default: staging
     AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
+  PrivateRouteTableId:
+    Type: String
   VpcId:
     Type: AWS::EC2::VPC::Id
   PublicSubnets:
@@ -147,6 +149,30 @@ Conditions:
   RedisTls: !Not [!Equals [!Ref RedisTransitMode, disabled]]
 
 Resources:
+  NatEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: ForgeNetwork
+          Value: !Ref EnvironmentName
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Select [0, !Ref PublicSubnets]
+      Tags:
+        - Key: ForgeNetwork
+          Value: !Ref EnvironmentName
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableId
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
   Cluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -644,7 +670,7 @@ Resources:
 
   WebService:
     Type: AWS::ECS::Service
-    DependsOn: AlbListener
+    DependsOn: [AlbListener, PrivateDefaultRoute]
     Properties:
       ServiceName: web
       Cluster: !Ref Cluster
@@ -671,6 +697,7 @@ Resources:
 
   WorkerService:
     Type: AWS::ECS::Service
+    DependsOn: PrivateDefaultRoute
     Properties:
       ServiceName: worker
       Cluster: !Ref Cluster
@@ -693,6 +720,7 @@ Resources:
 
   PublisherService:
     Type: AWS::ECS::Service
+    DependsOn: PrivateDefaultRoute
     Properties:
       ServiceName: publisher
       Cluster: !Ref Cluster

@@ -1,0 +1,34 @@
+name: Stop Forge staging
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Drain runners and delete staging compute, application logs, Redis, monitoring and NAT
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-staging
+  queue: max
+
+jobs:
+  stop:
+    if: github.ref == 'refs/heads/main' && inputs.confirm
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        with:
+          role-to-assume: ${{ vars.FORGE_RUNNER_ROLE_ARN }}
+          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+          allowed-account-ids: ${{ vars.FORGE_STAGING_ACCOUNT }}
+      - run: bash infra/aws/deploy-runners.sh --shutdown
+        env:
+          FORGE_SHUTDOWN_ACCOUNT: ${{ vars.FORGE_STAGING_ACCOUNT }}

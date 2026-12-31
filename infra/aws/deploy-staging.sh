@@ -161,7 +161,7 @@ prepare_compute() {
     CheckpointBucketName CheckpointKmsKeyArn=CheckpointKeyArn
 
   append_outputs compute_params "$foundation" \
-    VpcId PublicSubnets AppSubnets RunnerApiPort \
+    VpcId PrivateRouteTableId PublicSubnets AppSubnets RunnerApiPort \
     AlbSecurityGroupId WebSecurityGroupId WorkerSecurityGroupId PublisherSecurityGroupId \
     ExecutionRoleArn=EcsExecutionRoleArn WebTaskRoleArn WorkerTaskRoleArn \
     PublisherTaskRoleArn MigrationTaskRoleArn

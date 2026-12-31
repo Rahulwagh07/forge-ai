@@ -59,6 +59,14 @@ stack_deploy() {
     --no-fail-on-empty-changeset "${options[@]}" --parameter-overrides "$@"
 }
 
+verify_runner_image() {
+  local ami
+  ami=$(jq -er '.AmiId' "$1")
+  aws ec2 describe-images --image-ids "$ami" --output json |
+    jq -e '.Images | length == 1 and .[0].State == "available" and .[0].Architecture == "x86_64"' >/dev/null ||
+    die "Runner AMI $ami is unavailable or incompatible in $AWS_REGION"
+}
+
 run_private_task() {
   local cluster=$1 foundation=$2 container=$3 definition=$4 security_group=$5
   local subnets group network result task

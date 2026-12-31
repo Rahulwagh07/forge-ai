@@ -66,6 +66,9 @@ Resources:
     Properties:
       TemplateURL: templates/deployment.yaml
       Parameters:
+        PrivateRouteTableId: !GetAtt Network.Outputs.PrivateRouteTableId
+        PublicSubnetId: !Select [0, !Split [',', !GetAtt Network.Outputs.PublicSubnets]]
+        VpcId: !GetAtt Network.Outputs.VpcId
         EnvironmentName: !Ref EnvironmentName
         RunnerDeployRoleArn: !Ref RunnerDeployRoleArn
         DatabaseUrlSecretArn: !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
@@ -112,6 +115,8 @@ Resources:
               - !GetAtt Secrets.Outputs.WorkerEd25519KeySecretArn
 
 Outputs:
+  PrivateRouteTableId:
+    Value: !GetAtt Network.Outputs.PrivateRouteTableId
   RunnerApiPort:
     Value: !Ref RunnerApiPort
   VpcId:

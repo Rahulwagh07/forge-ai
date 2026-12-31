@@ -1,6 +1,12 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: Forge staging deployment
 Parameters:
+  PrivateRouteTableId:
+    Type: String
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+  VpcId:
+    Type: AWS::EC2::VPC::Id
   EnvironmentName:
     Type: String
     Default: staging
@@ -156,6 +162,30 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:ResourceTag/Application: forge
+              - Effect: Allow
+                Action: [ec2:CreateRoute, ec2:DeleteRoute]
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:route-table/${PrivateRouteTableId}'
+              - Effect: Allow
+                Action: ec2:CreateNatGateway
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/${PublicSubnetId}'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/${VpcId}'
+              - Effect: Allow
+                Action: [ec2:AllocateAddress, ec2:CreateNatGateway, ec2:CreateTags]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:natgateway/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/ForgeNetwork: !Ref EnvironmentName
+              - Effect: Allow
+                Action: [ec2:CreateNatGateway, ec2:ReleaseAddress, ec2:DeleteNatGateway]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:elastic-ip/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:natgateway/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/ForgeNetwork: !Ref EnvironmentName
               - Effect: Allow
                 Action: ec2:CreateSecurityGroup
                 Resource: '*'
@@ -346,10 +376,20 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
+                Action: [cloudformation:DescribeStacks, cloudformation:DeleteStack]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-monitoring/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-compute/*'
+              - Effect: Allow
+                Action: cloudformation:UpdateStack
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-runners/*'
+              - Effect: Allow
+                Action: [ecs:DescribeServices, ecs:UpdateService]
+                Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:service/forge-${EnvironmentName}/web'
+              - Effect: Allow
                 Action: cloudformation:DescribeStacks
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-foundation/*'
-                  - !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-compute/*'
               - Effect: Allow
                 Action: ecs:RunTask
                 Resource: !Sub 'arn:${AWS::Partition}:ecs:${AWS::Region}:${AWS::AccountId}:task-definition/forge-${EnvironmentName}-drain:*'

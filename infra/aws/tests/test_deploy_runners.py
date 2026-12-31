@@ -38,6 +38,8 @@ if operation == "describe-stacks":
                   RunnerTaskRoleName RunnerInstanceProfileName RunnerCaSecretArn RunnerServerCertSecretArn
                   RunnerServerKeySecretArn WorkerSigningPubSecretArn RunnerDrainPubSecretArn"""
         outputs = dict.fromkeys(keys.split(), "fixture")
+    elif os.environ["SCENARIO"] == "stopped" and not option("--stack-name").endswith("-runners"):
+        sys.exit("ValidationError: Stack does not exist")
     elif option("--stack-name").endswith("-compute"):
         outputs = dict(DrainTaskDefinitionArn="drain-task")
     elif not state["exists"]:
@@ -45,6 +47,8 @@ if operation == "describe-stacks":
     else:
         outputs = dict(WarmCount="1", ReleaseBucketName="bucket", LaunchTemplateId="lt-new", LaunchTemplateVersion="2")
     print(json.dumps({"StackStatus":"CREATE_COMPLETE",
+                      "Parameters":[{"ParameterKey":"RunnerMinSize","ParameterValue":"1"},
+                                    {"ParameterKey":"DemandScaleOut","ParameterValue":"true"}],
                       "Outputs":[{"OutputKey":k, "OutputValue":v} for k,v in outputs.items()]}))
 elif operation == "get-caller-identity":
     print("123456789012")
@@ -81,6 +85,19 @@ elif operation == "set-desired-capacity":
     assert int(option("--desired-capacity")) == len(state["hosts"]) + 1 <= 5
     state["next"] += 1
     state["hosts"]["i-b%d" % state["next"]] = "2"
+elif operation == "describe-services":
+    count = state.get("web", 1)
+    print(json.dumps({"services":[dict(desiredCount=count,runningCount=count,pendingCount=0)]}))
+elif operation == "update-service":
+    assert option("--service") == "web"
+    state["web"] = int(option("--desired-count"))
+elif operation == "update-stack":
+    assert option("--stack-name") == "forge-staging-runners"
+    assert {p["ParameterKey"]:p["ParameterValue"] for p in json.loads(option("--parameters"))} == {
+        "RunnerMinSize":"0","DemandScaleOut":"false"}
+elif operation == "delete-stack":
+    assert not state["hosts"] and state["web"] == 0
+    assert option("--stack-name") in ("forge-staging-monitoring","forge-staging-compute")
 elif operation == "terminate-instance-in-auto-scaling-group":
     assert "--should-decrement-desired-capacity" in args
     del state["hosts"][option("--instance-id")]
@@ -96,7 +113,11 @@ MOCK_DOCKER = r'''#!/bin/bash
 read -r url
 [[ $url == postgres://fixture ]] || exit 1
 sql=$(cat)
-if [[ $sql == *"SET state = 'RETIRED'"* ]]; then
+if [[ $sql == *Publication* ]]; then
+  if [[ $SCENARIO == race && -f checked ]]; then echo f; exit; fi
+  touch checked
+  if [[ $SCENARIO == queued ]]; then echo f; else echo t; fi
+elif [[ $sql == *"SET state = 'RETIRED'"* ]]; then
   echo '["db","retire"]' >> calls
 elif [[ $sql == *json_agg* ]]; then
   echo '["db","draining-state"]' >> calls
@@ -123,7 +144,7 @@ fi
 
 
 class DeployRunnersTests(unittest.TestCase):
-    def deploy(self, scenario="existing", old=1, current=0, desired=1, success=True, env=None, automatic=False):
+    def deploy(self, scenario="existing", old=1, current=0, desired=1, success=True, env=None, automatic=False, shutdown=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for tool, contents in (("aws", MOCK_AWS), ("docker", MOCK_DOCKER)):
@@ -139,12 +160,15 @@ class DeployRunnersTests(unittest.TestCase):
             command = ["bash", str(AWS / "deploy-runners.sh")]
             if automatic:
                 command.append("--scale-in")
+            if shutdown:
+                command.append("--shutdown")
             result = subprocess.run(
                 [*command, "release.json"], cwd=root,
                 env={
                     **os.environ, "PATH": f"{root}:{os.environ['PATH']}",
                     "SCENARIO": scenario, "FORGE_RUNNER_COUNT": str(desired),
                     "FORGE_RUNNER_ARCHIVE": "",
+                    "FORGE_SHUTDOWN_ACCOUNT": "123456789012",
                     "FORGE_RUNNER_REFRESH_POLL_SECONDS": "0",
                     "FORGE_RUNNER_ENROLLMENT_POLL_SECONDS": "0",
                     "FORGE_RUNNER_ENROLLMENT_TIMEOUT_SECONDS": "2",
@@ -155,13 +179,43 @@ class DeployRunnersTests(unittest.TestCase):
                 }, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode == 0, success, result.stderr)
-            if success and not automatic:
+            if success and shutdown:
+                self.assertFalse(json.loads(state.read_text())["hosts"])
+            elif success and not automatic:
                 self.assertIn("approved release enrolled", result.stdout)
                 self.assertEqual(list(json.loads(state.read_text())["hosts"].values()), ["2"] * desired)
             calls = root / "calls"
             self.calls = ([json.loads(line) for line in calls.read_text().splitlines()]
                           if calls.exists() else [])
             return [call[1] for call in self.calls]
+
+    def test_shutdown_verifies_each_boot_before_retiring_the_last_host(self):
+        ops = self.deploy(old=1, current=1, shutdown=True)
+        self.assertEqual(ops.count("run-task"), 2)
+        self.assertEqual(ops.count("retire"), 2)
+        self.assertEqual(ops.count("delete-stack"), 2)
+        self.assertLess(ops.index("update-service"), ops.index("run-task"))
+        self.assertNotIn("set-desired-capacity", ops)
+        self.assertNotIn("resume-processes", ops)
+
+    def test_shutdown_refuses_work_or_unverified_hosts(self):
+        for scenario in ("queued", "unknown", "occupied", "unprotected"):
+            ops = self.deploy(scenario, shutdown=True, success=False)
+            self.assertNotIn("terminate-instance-in-auto-scaling-group", ops)
+            self.assertNotIn("delete-stack", ops)
+
+    def test_shutdown_restores_web_if_work_arrives(self):
+        ops = self.deploy("race", shutdown=True, success=False)
+        self.assertEqual(ops.count("update-service"), 2)
+        self.assertNotIn("update-stack", ops)
+        self.assertNotIn("delete-stack", ops)
+
+    def test_shutdown_checks_account_and_handles_stopped_staging(self):
+        ops = self.deploy(shutdown=True, success=False, env={"FORGE_SHUTDOWN_ACCOUNT": "000000000000"})
+        self.assertNotIn("update-service", ops)
+        ops = self.deploy("stopped", old=0, shutdown=True)
+        self.assertNotIn("delete-stack", ops)
+        self.assertNotIn("get-secret-value", ops)
 
     def test_automatic_scale_in_is_bounded(self):
         ops = self.deploy(old=0, current=4, automatic=True)

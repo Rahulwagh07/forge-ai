@@ -5,29 +5,34 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 source "$DIR/lib/aws.sh"
 
 main() {
-  local automatic=false
-  if [[ ${1:-} == --scale-in ]]; then automatic=true; shift; fi
+  local automatic=false shutdown=false
+  case ${1:-} in
+    --scale-in) automatic=true; shift ;;
+    --shutdown) shutdown=true; shift ;;
+  esac
   release=${1:-"$DIR/staging-runner-release.json"}
   desired=${FORGE_RUNNER_COUNT:-1}
   validate_settings
   env_name=$(jq -er '.EnvironmentName | select(test("^[a-z][a-z0-9-]{0,20}$"))' "$release")
   expected=$(jq -er '.ApprovedRunnerRelease | select(test("^[0-9a-f]{64}$"))' "$release")
-  if [[ $automatic == false ]]; then load_release; fi
+  if [[ $automatic == false && $shutdown == false ]]; then load_release; fi
 
   cluster="forge-$env_name"
   name="$cluster-runners"
   foundation=$(stack "forge-$env_name-foundation")
   account=$(aws sts get-caller-identity --query Account --output text)
   [[ $account =~ ^[0-9]{12}$ ]] || die "Invalid AWS account"
-  if [[ $automatic == true ]]; then
-    scale_in_idle_runner
+  if [[ $shutdown == true ]]; then
+    [[ $env_name == staging && $account == "${FORGE_SHUTDOWN_ACCOUNT:-}" ]] || die "Wrong shutdown target"
+    source "$DIR/lib/shutdown.sh"
+    shutdown_staging
     return
   fi
-  local ami
-  ami=$(jq -er '.AmiId' "$release")
-  aws ec2 describe-images --image-ids "$ami" --output json |
-    jq -e '.Images | length == 1 and .[0].State == "available" and .[0].Architecture == "x86_64"' >/dev/null ||
-    die "Runner AMI $ami is unavailable or incompatible in $AWS_REGION"
+  if [[ $automatic == true ]]; then
+    if [[ $(stack "$name" optional) != null ]]; then scale_in_idle_runner; fi
+    return
+  fi
+  verify_runner_image "$release"
   check_database_access
 
   resume_alarm_notifications=false
@@ -256,7 +261,7 @@ drain_and_retire_runner() {
     ]}]}' <<<"$boot")
   definition=$(output "$(stack "$cluster-compute")" DrainTaskDefinitionArn)
   run_private_task "$cluster" "$foundation" drain "$definition" WorkerSecurityGroupId --overrides "$overrides"
-  wait_for_enrollment "$2" "$3"
+  if [[ $shutdown == false ]]; then wait_for_enrollment "$2" "$3"; fi
 
   local group
   group=$(describe_group)
