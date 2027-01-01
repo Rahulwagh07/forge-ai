@@ -8,7 +8,7 @@ fn main() -> std::io::Result<()> {
 
     use forge_firecracker_runner::{
         artifacts::{self, Selection},
-        jailer::HelperConfig,
+        jailer::{Artifact, HelperConfig, Release},
     };
 
     fn read_manifest(path: &str) -> io::Result<Vec<u8>> {
@@ -61,6 +61,33 @@ fn main() -> std::io::Result<()> {
             })?;
             Ok(())
         }
+        [command, directory, manifest] if command == "bundle-digest" => {
+            use sha2::{Digest, Sha256};
+            let bytes = read_manifest(manifest)?;
+            let guest: artifacts::Manifest = serde_json::from_slice(&bytes)?;
+            let binary = |name: &str| -> io::Result<Artifact> {
+                let source = Path::new(directory).join(name);
+                let sha256 = Sha256::digest(std::fs::read(&source)?).into();
+                Ok(Artifact { source, sha256 })
+            };
+            let release = Release {
+                jailer: binary("jailer")?,
+                firecracker: binary("firecracker")?,
+                kernel: Artifact {
+                    source: "vmlinux".into(),
+                    sha256: guest.kernel.sha256,
+                },
+                rootfs: Artifact {
+                    source: "rootfs.ext4".into(),
+                    sha256: guest.rootfs.sha256,
+                },
+            };
+            println!(
+                "{}",
+                hex::encode(release.cached_digest(Sha256::digest(&bytes).into()))
+            );
+            Ok(())
+        }
         [command, config] if command == "release-digest" => {
             let config: HelperConfig = serde_json::from_slice(&read_manifest(config)?)?;
             println!("{}", hex::encode(config.release_digest()));
@@ -87,7 +114,7 @@ fn main() -> std::io::Result<()> {
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: forge-firecracker-artifacts signing-input MANIFEST | describe CACHE KEY DIGEST MANIFEST SIGNATURE | install CACHE KEY DIGEST MANIFEST SIGNATURE SOURCE | check CACHE KEY DIGEST | release-digest HELPER_CONFIG",
+            "usage: forge-firecracker-artifacts signing-input MANIFEST | describe CACHE KEY DIGEST MANIFEST SIGNATURE | install CACHE KEY DIGEST MANIFEST SIGNATURE SOURCE | check CACHE KEY DIGEST | bundle-digest DIRECTORY MANIFEST | release-digest HELPER_CONFIG",
         )),
     }
 }

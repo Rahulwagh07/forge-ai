@@ -66,15 +66,10 @@ pub struct HelperConfig {
 
 impl HelperConfig {
     pub fn release_digest(&self) -> [u8; 32] {
-        let assets = self.release.digest();
-        let Some(cache) = &self.guest_cache else {
-            return assets;
-        };
-        let mut hash = Sha256::new();
-        hash.update(b"forge-jailer-cached-release-v1\0");
-        hash.update(assets);
-        hash.update(cache.manifest_sha256);
-        hash.finalize().into()
+        match &self.guest_cache {
+            Some(cache) => self.release.cached_digest(cache.manifest_sha256),
+            None => self.release.digest(),
+        }
     }
 }
 
@@ -109,6 +104,15 @@ pub struct Release {
 }
 
 impl Release {
+    pub fn cached_digest(&self, manifest_sha256: [u8; 32]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"forge-jailer-cached-release-v1\0")
+            .chain_update(self.digest())
+            .chain_update(manifest_sha256)
+            .finalize()
+            .into()
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"forge-jailer-release-v1\0");

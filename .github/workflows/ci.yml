@@ -67,6 +67,7 @@ jobs:
           toolchain: stable
       - run: cargo check --workspace --manifest-path services/firecracker/Cargo.toml
       - run: cargo test --workspace --manifest-path services/firecracker/Cargo.toml
+      - run: bash services/firecracker/scripts/test-publication.sh services/firecracker/target/debug/forge-firecracker-artifacts
 
   infrastructure:
     runs-on: ubuntu-latest
@@ -76,6 +77,7 @@ jobs:
       - working-directory: infra/aws
         run: |
           shellcheck -a -x -P SCRIPTDIR deploy-*.sh retire-image-keys.sh lib/resolve-image.sh runner/*.sh
+          shellcheck ../../services/firecracker/scripts/{build-release,publish-release,test-release-kvm,test-publication}.sh
           cfn-lint -r ap-southeast-2 -t ./*.yaml templates/*.yaml
           python3 -B -m unittest discover -s tests
       - run: python3 -B infra/ec2/test_deploy.py
