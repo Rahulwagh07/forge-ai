@@ -54,7 +54,7 @@ Resources:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Action: [autoscaling:PutScalingPolicy, autoscaling:DeletePolicy]
+            Action: [autoscaling:PutScalingPolicy, autoscaling:DeletePolicy, autoscaling:DisableMetricsCollection]
             Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/forge-${EnvironmentName}-runners'
           - Effect: Allow
             Action:
