@@ -6,6 +6,30 @@ on:
     branches: [main]
 
 jobs:
+  images:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        component: [web, worker]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build and check non-root runtime
+        env:
+          COMPONENT: ${{ matrix.component }}
+        run: |
+          image="forge-$COMPONENT:ci"
+          docker build -f "apps/$COMPONENT/Dockerfile" -t "$image" .
+          docker run --rm --network none --entrypoint sh "$image" -ec 'test "$(id -u)" != 0'
+          if [[ $COMPONENT == worker ]]; then
+            docker run --rm --network none --entrypoint node "$image" --import tsx/esm --input-type=module \
+              -e 'await Promise.all(["@repo/db","@repo/github","@repo/redis","@repo/sandbox","@repo/agent-core"].map(p => import(p)))'
+          fi
+
   check:
     runs-on: ubuntu-latest
     permissions:
