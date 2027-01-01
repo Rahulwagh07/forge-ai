@@ -40,7 +40,7 @@ COPY packages/redis/package.json packages/redis/package.json
 COPY packages/sandbox/package.json packages/sandbox/package.json
 COPY packages/typescript-config/package.json packages/typescript-config/package.json
 
-RUN bun install --frozen-lockfile
+RUN bun install --frozen-lockfile --filter worker --filter forge --filter "@repo/*"
 
 COPY . .
 RUN DATABASE_URL=postgresql://build:build@localhost:5432/build \
