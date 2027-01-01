@@ -61,7 +61,7 @@ if (( CAPACITY_VCPUS < 1 || CAPACITY_MEMORY_MIB < 256 || CAPACITY_WORKSPACE_BYTE
 fi
 
 secret() {
-  aws secretsmanager get-secret-value --secret-id "$1" --query SecretString --output text
+  aws ssm get-parameter --name "$1" --with-decryption --query Parameter.Value --output text
 }
 
 secret "$RUNNER_TLS_CA_ARN" > "$TLS_DIR/ca.pem"

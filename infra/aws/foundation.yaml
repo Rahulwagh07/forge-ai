@@ -49,7 +49,7 @@ Resources:
     Condition: UsesStagingRunnerRole
     Properties:
       Roles: [!Sub 'forge-${EnvironmentName}-runner-deploy']
-      PolicyName: manage-runner-demand
+      PolicyName: forge-runner-demand
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -81,12 +81,6 @@ Resources:
       TemplateURL: templates/roles.yaml
       Parameters:
         EnvironmentName: !Ref EnvironmentName
-  Secrets:
-    Type: AWS::CloudFormation::Stack
-    Properties:
-      TemplateURL: templates/secrets.yaml
-      Parameters:
-        EnvironmentName: !Ref EnvironmentName
   Deployment:
     Type: AWS::CloudFormation::Stack
     Properties:
@@ -97,7 +91,7 @@ Resources:
         VpcId: !GetAtt Network.Outputs.VpcId
         EnvironmentName: !Ref EnvironmentName
         RunnerDeployRoleArn: !Ref RunnerDeployRoleArn
-        DatabaseUrlSecretArn: !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
+        DatabaseUrlSecretArn: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/database-url'
         GithubRepository: !Ref GithubRepository
         GithubOidcThumbprint: !Ref GithubOidcThumbprint
         GithubOidcSubjectPrefix: !Ref GithubOidcSubjectPrefix
@@ -106,39 +100,37 @@ Resources:
         WorkerTaskRoleArn: !GetAtt Roles.Outputs.WorkerTaskRoleArn
         PublisherTaskRoleArn: !GetAtt Roles.Outputs.PublisherTaskRoleArn
         MigrationTaskRoleArn: !GetAtt Roles.Outputs.MigrationTaskRoleArn
-        HoonifyApiKeySecretArn: !GetAtt Secrets.Outputs.HoonifyApiKeySecretArn
-        OpenCodeApiKeySecretArn: !GetAtt Secrets.Outputs.OpenCodeApiKeySecretArn
 
   ApplicationSecretsReadPolicy:
     Type: AWS::IAM::Policy
     Properties:
       PolicyName: !Sub 'forge-${EnvironmentName}-secrets-read'
       # Only the ECS execution role fetches secrets; task roles receive them as
-      # injected environment variables and never call Secrets Manager directly.
+      # injected environment variables and never call Parameter Store directly.
       Roles:
         - !GetAtt Roles.Outputs.EcsExecutionRoleName
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Action: secretsmanager:GetSecretValue
+            Action: ssm:GetParameters
             Resource:
-              - !GetAtt Secrets.Outputs.NextAuthSecretArn
-              - !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
-              - !GetAtt Secrets.Outputs.GoogleClientIdSecretArn
-              - !GetAtt Secrets.Outputs.GoogleClientSecretArn
-              - !GetAtt Secrets.Outputs.GithubAppIdSecretArn
-              - !GetAtt Secrets.Outputs.GithubAppPrivateKeySecretArn
-              - !GetAtt Secrets.Outputs.GithubAppClientIdSecretArn
-              - !GetAtt Secrets.Outputs.GithubAppClientSecretArn
-              - !GetAtt Secrets.Outputs.GithubWebhookSecretArn
-              - !GetAtt Secrets.Outputs.OpenCodeApiKeySecretArn
-              - !GetAtt Secrets.Outputs.HoonifyApiKeySecretArn
-              - !GetAtt Secrets.Outputs.RunnerCaSecretArn
-              - !GetAtt Secrets.Outputs.RunnerClientCertSecretArn
-              - !GetAtt Secrets.Outputs.RunnerClientKeySecretArn
-              - !GetAtt Secrets.Outputs.RunnerDrainKeySecretArn
-              - !GetAtt Secrets.Outputs.WorkerEd25519KeySecretArn
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/nextauth-secret'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/database-url'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/google-client-id'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/google-client-secret'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-id'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-private-key'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-client-id'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-client-secret'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-webhook-secret'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/opencode-api-key'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/hoonify-api-key'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-tls-ca'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-tls-cert'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-tls-key'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-drain-key'
+              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/worker-ed25519-key'
 
 Outputs:
   PrivateRouteTableId:
@@ -188,45 +180,45 @@ Outputs:
   RunnerInstanceProfileName:
     Value: !GetAtt Roles.Outputs.RunnerInstanceProfileName
   NextAuthSecretArn:
-    Value: !GetAtt Secrets.Outputs.NextAuthSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/nextauth-secret'
   DatabaseUrlSecretArn:
-    Value: !GetAtt Secrets.Outputs.DatabaseUrlSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/database-url'
   GoogleClientIdSecretArn:
-    Value: !GetAtt Secrets.Outputs.GoogleClientIdSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/google-client-id'
   GoogleClientSecretArn:
-    Value: !GetAtt Secrets.Outputs.GoogleClientSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/google-client-secret'
   GithubAppIdSecretArn:
-    Value: !GetAtt Secrets.Outputs.GithubAppIdSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-id'
   GithubAppPrivateKeySecretArn:
-    Value: !GetAtt Secrets.Outputs.GithubAppPrivateKeySecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-private-key'
   GithubAppClientIdSecretArn:
-    Value: !GetAtt Secrets.Outputs.GithubAppClientIdSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-client-id'
   GithubAppClientSecretArn:
-    Value: !GetAtt Secrets.Outputs.GithubAppClientSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-app-client-secret'
   GithubWebhookSecretArn:
-    Value: !GetAtt Secrets.Outputs.GithubWebhookSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/github-webhook-secret'
   HoonifyApiKeySecretArn:
-    Value: !GetAtt Secrets.Outputs.HoonifyApiKeySecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/hoonify-api-key'
   OpenCodeApiKeySecretArn:
-    Value: !GetAtt Secrets.Outputs.OpenCodeApiKeySecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/opencode-api-key'
   RunnerCaSecretArn:
-    Value: !GetAtt Secrets.Outputs.RunnerCaSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-tls-ca'
   RunnerClientCertSecretArn:
-    Value: !GetAtt Secrets.Outputs.RunnerClientCertSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-tls-cert'
   RunnerClientKeySecretArn:
-    Value: !GetAtt Secrets.Outputs.RunnerClientKeySecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-tls-key'
   WorkerEd25519KeySecretArn:
-    Value: !GetAtt Secrets.Outputs.WorkerEd25519KeySecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/worker-ed25519-key'
   WorkerSigningPubSecretArn:
-    Value: !GetAtt Secrets.Outputs.WorkerSigningPubSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/worker-signing-pub'
   RunnerDrainKeySecretArn:
-    Value: !GetAtt Secrets.Outputs.RunnerDrainKeySecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-drain-key'
   RunnerDrainPubSecretArn:
-    Value: !GetAtt Secrets.Outputs.RunnerDrainPubSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-drain-pub'
   RunnerServerCertSecretArn:
-    Value: !GetAtt Secrets.Outputs.RunnerServerCertSecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-server-cert'
   RunnerServerKeySecretArn:
-    Value: !GetAtt Secrets.Outputs.RunnerServerKeySecretArn
+    Value: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/forge/${EnvironmentName}/runner-server-key'
   GithubDeployRoleArn:
     Value: !GetAtt Deployment.Outputs.GithubDeployRoleArn
   CloudFormationDeployRoleArn:

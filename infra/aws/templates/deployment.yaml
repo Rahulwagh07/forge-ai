@@ -38,10 +38,6 @@ Parameters:
     Type: String
   MigrationTaskRoleArn:
     Type: String
-  HoonifyApiKeySecretArn:
-    Type: String
-  OpenCodeApiKeySecretArn:
-    Type: String
 Conditions:
   HasGithubOidcSubjectPrefix: !Not [!Equals [!Ref GithubOidcSubjectPrefix, '']]
 Resources:
@@ -346,10 +342,8 @@ Resources:
                   - elasticache:DescribeReplicationGroups
                 Resource: '*'
               - Effect: Allow
-                Action: secretsmanager:DescribeSecret
-                Resource:
-                  - !Ref HoonifyApiKeySecretArn
-                  - !Ref OpenCodeApiKeySecretArn
+                Action: ssm:DescribeParameters
+                Resource: '*'
 
   GithubRunnerRole:
     Type: AWS::IAM::Role
@@ -424,7 +418,7 @@ Resources:
                   StringEquals:
                     iam:PassedToService: cloudformation.amazonaws.com
               - Effect: Allow
-                Action: secretsmanager:GetSecretValue
+                Action: ssm:GetParameter
                 Resource: !Ref DatabaseUrlSecretArn
               - Effect: Allow
                 Action: s3:GetObject

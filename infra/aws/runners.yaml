@@ -203,7 +203,7 @@ Resources:
               - !Ref GuestKmsKeyArn
           - Sid: ReadRunnerSecrets
             Effect: Allow
-            Action: secretsmanager:GetSecretValue
+            Action: ssm:GetParameter
             Resource:
               - !Ref RunnerTlsCaSecretArn
               - !Ref RunnerServerCertSecretArn

@@ -72,8 +72,8 @@ validate_settings() {
 check_database_access() {
   local database
   database=$(output "$foundation" DatabaseUrlSecretArn)
-  db_url=$(aws secretsmanager get-secret-value --secret-id "$database" \
-    --query SecretString --output text)
+  db_url=$(aws ssm get-parameter --name "$database" --with-decryption \
+    --query Parameter.Value --output text)
   require_value DatabaseUrl "$db_url"
   runner_db <<<"SELECT 1;" >/dev/null
 }

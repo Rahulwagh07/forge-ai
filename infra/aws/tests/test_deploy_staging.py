@@ -56,6 +56,13 @@ if operation == ["cloudformation", "describe-stacks"]:
             {"ParameterKey": "WebImageUri", "ParameterValue": "registry/app@sha256:deployed"},
         ],
     }))
+elif operation == ["kms", "describe-key"]:
+    assert args[args.index("--key-id") + 1] == "alias/aws/s3"
+    print("managed-key")
+elif operation == ["s3api", "list-object-versions"]:
+    print(json.dumps({"Versions": [{}] if scenario == "stored" else []}))
+elif operation == ["s3api", "list-multipart-uploads"]:
+    print(json.dumps({"Uploads": [{}] if scenario == "upload" else []}))
 elif operation == ["ecr", "describe-images"]:
     if any(arg.startswith("imageDigest=") for arg in args):
         print("web-" + "1".zfill(40))
@@ -67,15 +74,14 @@ elif operation == ["ecr", "describe-images"]:
         sys.exit("ImageNotFoundException")
 elif operation == ["elasticache", "describe-replication-groups"]:
     print("forge-staging-001")
-elif operation == ["secretsmanager", "describe-secret"]:
-    secret_id = args[args.index("--secret-id") + 1]
+elif operation == ["ssm", "describe-parameters"]:
+    secret_id = args[args.index("--parameter-filters") + 1].split("Values=")[1]
     failures = set(filter(None, os.environ.get("SECRET_LOOKUP_FAILURES", "").split(",")))
     if secret_id in failures:
         print("AccessDenied: not authorized", file=sys.stderr)
         sys.exit(1)
     unpopulated = set(filter(None, os.environ.get("UNPOPULATED_SECRETS", "").split(",")))
-    print("{}" if secret_id in unpopulated
-          else json.dumps({"version-id": ["AWSCURRENT"]}))
+    print("[]" if secret_id in unpopulated else json.dumps([{"Type": "SecureString"}]))
 elif operation == ["ecs", "describe-task-definition"]:
     print(json.dumps({"family": "migration", "revision": 1,
         "taskDefinitionArn": "arn:old", "status": "ACTIVE",
@@ -134,7 +140,10 @@ class DeployStagingTests(unittest.TestCase):
             r"^  (\w+):\n    Type: AWS::CloudFormation::Stack\n    Properties:\n      TemplateURL: (.+)",
             template, re.M,
         ))
-        self.assertEqual(len(stacks), 4)
+        self.assertEqual(set(stacks), {"Network", "Roles", "Deployment"})
+        parameters = re.findall(r"parameter/forge/\$\{EnvironmentName\}/([a-z0-9-]+)", template.split("\nOutputs:\n")[1])
+        self.assertEqual(len(set(parameters)), 20)
+        self.assertNotIn("secretsmanager:", template)
         for stack, key in re.findall(r"!GetAtt (\w+)\.Outputs\.(\w+)", template):
             outputs = (AWS / stacks[stack]).read_text().split("\nOutputs:\n")[1]
             self.assertIn(f"  {key}:\n", outputs)
@@ -155,11 +164,17 @@ class DeployStagingTests(unittest.TestCase):
         self.assertEqual(package[package.index("--output-template-file") + 1],
                          deploy[deploy.index("--template-file") + 1])
 
-    def test_artifacts_only_uses_foundation(self):
+    def test_artifacts_switch_empty_bucket_to_managed_key(self):
         result, calls = self.rollout("setup", target="artifacts")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual([call[1] for call in calls], ["describe-stacks", "deploy"])
+        self.assertIn("CheckpointEncryptionKeyArn=managed-key", calls[-1])
         self.assertIn("CheckpointEndpointId=fixture", calls[-1])
+
+    def test_checkpoint_key_switch_refuses_stored_data_and_uploads(self):
+        for scenario in ("stored", "upload"):
+            result, calls = self.rollout(scenario, target="artifacts")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(any(c[1] == "deploy" for c in calls))
 
     def test_image_resolution(self):
         env = {"REGISTRY": "registry", "ECR_REPOSITORY": "app",
@@ -187,7 +202,7 @@ class DeployStagingTests(unittest.TestCase):
         result, calls = self.rollout("update", target="validate")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sum(c[1] == "describe-stacks" for c in calls), 3)
-        self.assertTrue(all(c[1] in ("describe-stacks", "describe-secret") for c in calls))
+        self.assertTrue(all(c[1] in ("describe-stacks", "describe-parameters") for c in calls))
 
     def test_all_refreshes_outputs_before_monitoring(self):
         result, calls = self.rollout("update", target="all")

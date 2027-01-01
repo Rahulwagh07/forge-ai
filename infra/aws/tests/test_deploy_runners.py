@@ -55,7 +55,8 @@ elif operation == "get-caller-identity":
 elif operation == "describe-images":
     image = {"State": "available", "Architecture": "x86_64"}
     print(json.dumps({"Images": [] if os.environ["SCENARIO"] == "no-image" else [image]}))
-elif operation == "get-secret-value":
+elif operation == "get-parameter":
+    assert args[0] == "ssm" and "--with-decryption" in args
     print("postgres://fixture")
 elif operation == "deploy":
     state["exists"] = True
@@ -215,7 +216,7 @@ class DeployRunnersTests(unittest.TestCase):
         self.assertNotIn("update-service", ops)
         ops = self.deploy("stopped", old=0, shutdown=True)
         self.assertNotIn("delete-stack", ops)
-        self.assertNotIn("get-secret-value", ops)
+        self.assertNotIn("get-parameter", ops)
 
     def test_automatic_scale_in_is_bounded(self):
         ops = self.deploy(old=0, current=4, automatic=True)
@@ -304,7 +305,7 @@ class DeployRunnersTests(unittest.TestCase):
     def test_missing_ami_stops_before_secrets_or_fleet_changes(self):
         ops = self.deploy("no-image", success=False)
         self.assertEqual(ops[-1], "describe-images")
-        self.assertNotIn("get-secret-value", ops)
+        self.assertNotIn("get-parameter", ops)
 
     def test_initial_stack_creates_bucket_before_launch(self):
         ops = self.deploy("new", old=0)

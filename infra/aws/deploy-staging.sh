@@ -73,8 +73,20 @@ deploy_foundation() {
 }
 
 deploy_artifacts() {
-  local params=()
+  local params=() encryption_key current bucket
   foundation=$(stack "$cluster-foundation")
+  encryption_key=$(aws kms describe-key --key-id alias/aws/s3 --query KeyMetadata.Arn --output text)
+  require_value CheckpointEncryptionKeyArn "$encryption_key"
+  current=$(stack "$cluster-artifacts" optional)
+  if [[ $current != null && $(output "$current" CheckpointKeyArn) != "$encryption_key" ]]; then
+    bucket=$(output "$current" CheckpointBucketName)
+    aws s3api list-object-versions --bucket "$bucket" --max-items 1 --output json |
+      jq -e '(.Versions // []) == [] and (.DeleteMarkers // []) == []' >/dev/null ||
+      die "Migrate existing checkpoint versions before changing the encryption key"
+    aws s3api list-multipart-uploads --bucket "$bucket" --output json |
+      jq -e '(.Uploads // []) == []' >/dev/null || die "Checkpoint uploads in progress"
+  fi
+  params+=("CheckpointEncryptionKeyArn=$encryption_key")
   append_outputs params "$foundation" \
     CheckpointEndpointId=S3EndpointId \
     WorkerRoleName=WorkerTaskRoleName \
@@ -102,15 +114,14 @@ validate_inputs() {
 }
 
 provider_secret() {
-  local provider=$1 key=$2 arn stages populated
+  local provider=$1 key=$2 arn metadata
   arn=$(output "$foundation" "$key") || return 1
-  stages=$(aws secretsmanager describe-secret --secret-id "$arn" \
-    --query VersionIdsToStages --output json) || die "Failed to inspect secret $arn"
-  populated=$(jq -r '(. // {}) | any(.[]; index("AWSCURRENT") != null)' <<<"$stages")
+  metadata=$(aws ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=${arn##*:parameter}" \
+    --query Parameters --output json) || die "Failed to inspect secret $arn"
   # Saved sessions may still use providers removed from the picker.
-  if [[ $populated == true ]]; then
+  if jq -e 'length == 1 and .[0].Type == "SecureString"' <<<"$metadata" >/dev/null; then
     echo "$arn"
-  elif [[ $populated != false ]]; then
+  elif ! jq -e '. == []' <<<"$metadata" >/dev/null; then
     die "Invalid secret metadata for $arn"
   elif [[ ,$models == *,"$provider":* ]]; then
     die "Missing required value: $key"
