@@ -39,7 +39,33 @@ Parameters:
     Default: ''
     Description: Exact sub_claim_prefix from the repository Actions OIDC API, including immutable owner and repository IDs
     AllowedPattern: '^$|^repo:[A-Za-z0-9_.-]+@[0-9]+/[A-Za-z0-9_.-]+@[0-9]+$'
+Conditions:
+  UsesStagingRunnerRole: !Equals
+    - !Ref RunnerDeployRoleArn
+    - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-runner-deploy'
 Resources:
+  RunnerScalingPolicy:
+    Type: AWS::IAM::Policy
+    Condition: UsesStagingRunnerRole
+    Properties:
+      Roles: [!Sub 'forge-${EnvironmentName}-runner-deploy']
+      PolicyName: manage-runner-demand
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [autoscaling:PutScalingPolicy, autoscaling:DeletePolicy]
+            Resource: !Sub 'arn:${AWS::Partition}:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/forge-${EnvironmentName}-runners'
+          - Effect: Allow
+            Action:
+              - cloudwatch:PutMetricAlarm
+              - cloudwatch:DeleteAlarms
+              - cloudwatch:DescribeAlarms
+              - cloudwatch:ListTagsForResource
+              - cloudwatch:TagResource
+              - cloudwatch:UntagResource
+            Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:forge-${EnvironmentName}-runner-demand'
+
   Network:
     Type: AWS::CloudFormation::Stack
     Properties:
