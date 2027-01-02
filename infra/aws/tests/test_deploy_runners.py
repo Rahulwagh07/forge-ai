@@ -46,7 +46,13 @@ if operation == "describe-stacks":
         sys.exit("ValidationError: Stack does not exist")
     else:
         outputs = dict(WarmCount="1", ReleaseBucketName="bucket", LaunchTemplateId="lt-new", LaunchTemplateVersion="2")
-    print(json.dumps({"StackStatus":"CREATE_COMPLETE",
+    status = "CREATE_COMPLETE"
+    if os.environ["SCENARIO"] == "rollback" and option("--stack-name").endswith("-runners") and not state.get("recovered"):
+        status = "ROLLBACK_COMPLETE"
+    if option("--output") == "text":
+        print(status)
+        sys.exit(0)
+    print(json.dumps({"StackStatus":status,
                       "Parameters":[{"ParameterKey":"RunnerMinSize","ParameterValue":"1"},
                                     {"ParameterKey":"DemandScaleOut","ParameterValue":"true"}],
                       "Outputs":[{"OutputKey":k, "OutputValue":v} for k,v in outputs.items()]}))
@@ -97,8 +103,13 @@ elif operation == "update-stack":
     assert {p["ParameterKey"]:p["ParameterValue"] for p in json.loads(option("--parameters"))} == {
         "RunnerMinSize":"0","DemandScaleOut":"false"}
 elif operation == "delete-stack":
-    assert not state["hosts"] and state["web"] == 0
-    assert option("--stack-name") in ("forge-staging-monitoring","forge-staging-compute")
+    if os.environ["SCENARIO"] == "rollback":
+        assert option("--stack-name") == "forge-staging-runners"
+        state["exists"] = False
+        state["recovered"] = True
+    else:
+        assert not state["hosts"] and state["web"] == 0
+        assert option("--stack-name") in ("forge-staging-monitoring","forge-staging-compute")
 elif operation == "terminate-instance-in-auto-scaling-group":
     assert "--should-decrement-desired-capacity" in args
     del state["hosts"][option("--instance-id")]
@@ -242,6 +253,10 @@ class DeployRunnersTests(unittest.TestCase):
         self.deploy(env={"FORGE_RUNNER_SNAPSHOT_RESTORE": "true"})
         deploy = next(call for call in self.calls if call[1] == "deploy")
         self.assertIn("SnapshotRestore=true", deploy)
+
+    def test_retry_removes_a_rolled_back_runner_stack_before_redeploy(self):
+        ops = self.deploy("rollback")
+        self.assertLess(ops.index("delete-stack"), ops.index("deploy"))
 
     def test_replacements_enroll_before_each_drain(self):
         ops = self.deploy(old=4, desired=4)

@@ -36,6 +36,7 @@ main() {
   check_database_access
 
   resume_alarm_notifications=false
+  remove_failed_stack
   archive=$(mktemp)
   trap finish_rollout EXIT
   prepare_release
@@ -43,6 +44,19 @@ main() {
   roll_fleet
   finish_rollout
   echo "Runner fleet deployed: $name; approved release enrolled on $desired runners"
+}
+
+remove_failed_stack() {
+  local status
+  if ! status=$(aws cloudformation describe-stacks --stack-name "$name" \
+      --query 'Stacks[0].StackStatus' --output text 2>&1); then
+    if [[ $status == *ValidationError*'does not exist'* ]]; then return; fi
+    die "$status"
+  fi
+  if [[ $status != ROLLBACK_COMPLETE ]]; then return; fi
+
+  aws cloudformation delete-stack --stack-name "$name"
+  aws cloudformation wait stack-delete-complete --stack-name "$name"
 }
 
 finish_rollout() {
