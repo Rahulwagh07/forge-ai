@@ -1,22 +1,21 @@
-import { configDotenv } from 'dotenv'
-configDotenv()
+import 'dotenv/config'
 
 import { Consumer } from './runtime/consumer.ts'
 import { log } from './runtime/log.ts'
 
-const consumer = new Consumer('worker-1')
+const consumer = new Consumer()
 
-const shutdown = async () => {
+const shutdown = () => {
   log.info('worker shutting down')
-  await consumer.close()
-  process.exit(0)
+  consumer.stop()
 }
 process.on('SIGINT', shutdown)
 process.on('SIGTERM', shutdown)
 
-consumer.start().catch((err) => {
-  log.error('worker fatal error', {
-    error: err instanceof Error ? err.message : String(err),
-  })
+try {
+  await consumer.start()
+  process.exit(0)
+} catch (error) {
+  log.error('worker fatal error', { error: error instanceof Error ? error.message : String(error) })
   process.exit(1)
-})
+}

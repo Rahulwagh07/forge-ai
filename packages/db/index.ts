@@ -5,6 +5,8 @@ export {
   AttemptLeaseLostError,
   claimSessionAttempt,
   endSessionAttempt,
+  expireQueuedSessions,
+  finishCleanup,
   withAttemptLease,
 } from './session-attempts'
 export type { AttemptLease } from './session-attempts'
@@ -16,3 +18,4 @@ export {
   retireTerminatedRunner,
 } from './runner-enrollment'
 export type { EnrolledRunnerBoot } from './runner-enrollment'
+export { readRunnerDemand } from './runner-demand'

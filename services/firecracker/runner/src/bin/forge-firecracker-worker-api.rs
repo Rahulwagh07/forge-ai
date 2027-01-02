@@ -86,7 +86,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     host.check_release(
         config.boot,
         config.release_sha256,
-        Instant::now() + Duration::from_secs(10),
+        // The jailer may build a clean template before opening its socket.
+        Instant::now() + Duration::from_secs(40),
     )?;
     let runner = Runner::open(
         &config.journal,

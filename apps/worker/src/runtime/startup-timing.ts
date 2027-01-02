@@ -23,35 +23,32 @@ type Mark =
 
 export const startupNow = () => performance.timeOrigin + performance.now()
 
-/** Opt-in same-host timestamps. The log contains only timing marks, byte counts and session identity. */
 export function startFirecrackerTiming(sessionId: string, claimStarted: number) {
-  if (process.env.FORGE_TRACE_STARTUP !== '1') return undefined
+  const trace = process.env.FORGE_TRACE_STARTUP === '1'
   const marks: Partial<Record<Mark, number>> = { claimStarted, claimed: startupNow() }
-  let archiveBytes: number | undefined
-  let transferBytes: number | undefined
-  let complete = false
+  let sizes: { archiveBytes: number; transferBytes: number } | undefined
+  function mark(stage: Mark, time = startupNow()) {
+    if (marks.resultPublished !== undefined || marks[stage] !== undefined) return
+    marks[stage] = time
+    if (stage === 'loopReady') {
+      log.info('agent loop ready', { sessionId, durationMs: time - claimStarted })
+    }
+    if (stage === 'guestReady' && marks.bootStarted !== undefined) {
+      log.info('firecracker guest ready', { sessionId, durationMs: time - marks.bootStarted })
+    }
+  }
   return {
-    mark(stage: Mark, time = startupNow()) {
-      if (!complete) marks[stage] ??= time
-    },
-    prepare(
-      stage: FirecrackerPrepareMark,
-      sizes?: { archiveBytes: number; transferBytes: number },
-    ) {
-      if (complete) return
-      marks[stage] ??= startupNow()
-      if (sizes) {
-        archiveBytes = sizes.archiveBytes
-        transferBytes = sizes.transferBytes
-      }
+    mark,
+    prepare(stage: FirecrackerPrepareMark, bytes?: typeof sizes) {
+      sizes ??= bytes
+      mark(stage)
     },
     finish() {
-      if (complete) return
-      complete = true
-      marks.resultPublished = startupNow()
-      log.info('firecracker startup timing', { sessionId, marks, archiveBytes, transferBytes })
+      if (marks.resultPublished !== undefined) return
+      mark('resultPublished')
+      if (trace) log.info('firecracker startup timing', { sessionId, marks, ...sizes })
     },
   }
 }
 
-export type FirecrackerStartupTiming = NonNullable<ReturnType<typeof startFirecrackerTiming>>
+export type FirecrackerStartupTiming = ReturnType<typeof startFirecrackerTiming>

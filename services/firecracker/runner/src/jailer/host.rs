@@ -1,3 +1,5 @@
+mod template;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -9,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Mutex, MutexGuard},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use forge_firecracker_protocol::control::{AttemptBinding, RunnerBoot};
@@ -57,20 +59,17 @@ pub struct HelperConfig {
     pub guest_image: GuestImage,
     pub release: Release,
     #[serde(default)]
+    pub snapshot_restore: bool,
+    #[serde(default)]
     pub guest_cache: Option<crate::artifacts::Selection>,
 }
 
 impl HelperConfig {
     pub fn release_digest(&self) -> [u8; 32] {
-        let assets = self.release.digest();
-        let Some(cache) = &self.guest_cache else {
-            return assets;
-        };
-        let mut hash = Sha256::new();
-        hash.update(b"forge-jailer-cached-release-v1\0");
-        hash.update(assets);
-        hash.update(cache.manifest_sha256);
-        hash.finalize().into()
+        match &self.guest_cache {
+            Some(cache) => self.release.cached_digest(cache.manifest_sha256),
+            None => self.release.digest(),
+        }
     }
 }
 
@@ -105,6 +104,15 @@ pub struct Release {
 }
 
 impl Release {
+    pub fn cached_digest(&self, manifest_sha256: [u8; 32]) -> [u8; 32] {
+        Sha256::new()
+            .chain_update(b"forge-jailer-cached-release-v1\0")
+            .chain_update(self.digest())
+            .chain_update(manifest_sha256)
+            .finalize()
+            .into()
+    }
+
     pub fn digest(&self) -> [u8; 32] {
         let mut hash = Sha256::new();
         hash.update(b"forge-jailer-release-v1\0");
@@ -119,6 +127,8 @@ impl Release {
 struct Allocation {
     binding: AttemptBinding,
     slot: u16,
+    #[serde(default)]
+    template: bool,
 }
 
 struct Paths {
@@ -139,6 +149,7 @@ pub(super) struct Helper {
     executable: PathBuf,
     jailer: PathBuf,
     firecracker: PathBuf,
+    template: Option<template::Template>,
 }
 
 impl Helper {
@@ -310,7 +321,7 @@ impl Helper {
             )?;
             fs::rename(temporary, destination)?;
         }
-        Ok(Self {
+        let mut helper = Self {
             config,
             journal,
             recovered: Mutex::new(recovered),
@@ -319,7 +330,10 @@ impl Helper {
             executable,
             jailer,
             firecracker,
-        })
+            template: None,
+        };
+        helper.prepare_template()?;
+        Ok(helper)
     }
 
     fn paths(&self, binding: AttemptBinding) -> io::Result<Paths> {
@@ -372,11 +386,25 @@ impl Helper {
             let allocation = Allocation {
                 binding: intent.binding,
                 slot,
+                template: false,
             };
             records.insert(paths.id.clone(), allocation.clone());
             Ok(allocation)
         })?;
-        self.boot(&intent, &allocation, &paths, deadline)
+        if let Some(template) = &self.template
+            && template.supports(intent.resources)
+        {
+            match self.boot(&intent, &allocation, &paths, deadline, Some(template)) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    template.disable();
+                    eprintln!("snapshot restore failed, resetting jail before cold boot: {error}");
+                    // Keep the journal entry, slot and change lock through both launches.
+                    self.remove_resources(&paths, deadline)?;
+                }
+            }
+        }
+        self.boot(&intent, &allocation, &paths, deadline, None)
     }
 
     fn boot(
@@ -385,7 +413,9 @@ impl Helper {
         allocation: &Allocation,
         paths: &Paths,
         deadline: Deadline,
+        restore: Option<&template::Template>,
     ) -> io::Result<()> {
+        let started = Instant::now();
         let limits = Limits::new(paths.cgroup.clone(), intent.resources, &self.io_device);
         limits.prepare()?;
         let root = paths.jail.join("root");
@@ -406,6 +436,10 @@ impl Helper {
                 artifact.stage(&destination, limit, 0o444, deadline.local()?)?;
             }
         }
+        if let Some(template) = restore {
+            template.stage(&root)?;
+        }
+        let filesystem_ready = Instant::now();
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -420,6 +454,7 @@ impl Helper {
             ]),
             deadline,
         )?;
+        let network_ready = Instant::now();
 
         fs::create_dir(&paths.guard_cgroup)?;
         fs::write(paths.guard_cgroup.join("pids.max"), "2")?;
@@ -476,7 +511,11 @@ impl Helper {
                 "--resource-limit",
                 "no-file=128",
                 "--resource-limit",
-                "fsize=1048576",
+                if allocation.template {
+                    "fsize=268435456"
+                } else {
+                    "fsize=1048576"
+                },
                 "--",
                 "--api-sock",
                 "/run/api.sock",
@@ -498,8 +537,52 @@ impl Helper {
             .map_err(io::Error::other)?;
         let process = verify_vmm(pid, uid, &root, &paths.netns, &limits)?;
         wait_filtered_api(pid, &process, deadline)?;
+        let ready_deadline = if restore.is_some() {
+            let limit = deadline
+                .local()?
+                .min(Instant::now() + Duration::from_secs(2));
+            template::load(&api, &root, limit)?;
+            limit
+        } else {
+            self.cold_boot(&api, intent, allocation.slot, deadline)?;
+            deadline.local()?
+        };
+        let guest_started = Instant::now();
+        loop {
+            ensure_live(&process)?;
+            match wire::probe(&root.join(VSOCK_SOCKET), ready_deadline) {
+                Ok(()) => {
+                    deadline.local()?;
+                    verify_seccomp(pid)?;
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "event": "firecracker_boot",
+                            "restored": restore.is_some(),
+                            "template": allocation.template,
+                            "filesystem_ms": (filesystem_ready - started).as_secs_f64() * 1000.0,
+                            "network_ms": (network_ready - filesystem_ready).as_secs_f64() * 1000.0,
+                            "vmm_ms": (guest_started - network_ready).as_secs_f64() * 1000.0,
+                            "guest_ready_ms": guest_started.elapsed().as_secs_f64() * 1000.0,
+                        })
+                    );
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
+                Err(_) => pause(ready_deadline)?,
+            }
+        }
+    }
+
+    fn cold_boot(
+        &self,
+        api: &Path,
+        intent: &CreateIntent,
+        slot: u16,
+        deadline: Deadline,
+    ) -> io::Result<()> {
         wire::put(
-            &api,
+            api,
             "/machine-config",
             &json!({
                 "vcpu_count": intent.resources.vcpus.get(), "mem_size_mib": intent.resources.memory_mib.get()
@@ -507,7 +590,7 @@ impl Helper {
             deadline.local()?,
         )?;
         wire::put(
-            &api,
+            api,
             "/boot-source",
             &json!({
                 "kernel_image_path": "/images/vmlinux",
@@ -516,7 +599,7 @@ impl Helper {
             deadline.local()?,
         )?;
         wire::put(
-            &api,
+            api,
             "/drives/rootfs",
             &json!({
                 "drive_id": "rootfs", "path_on_host": "/images/rootfs.ext4", "is_root_device": true, "is_read_only": true
@@ -524,29 +607,21 @@ impl Helper {
             deadline.local()?,
         )?;
         wire::put(
-            &api,
+            api,
             "/vsock",
             &json!({
-                "guest_cid": 3 + u32::from(allocation.slot), "uds_path": "/run/guest.sock"
+                "guest_cid": 3 + u32::from(slot), "uds_path": "/run/guest.sock"
             }),
             deadline.local()?,
         )?;
         // Firecracker installs the VMM filter when transitioning out of the
         // preboot API loop. Verify all threads before reporting guest readiness.
         wire::put(
-            &api,
+            api,
             "/actions",
             &json!({ "action_type": "InstanceStart" }),
             deadline.local()?,
-        )?;
-        loop {
-            ensure_live(&process)?;
-            match wire::probe(&root.join(VSOCK_SOCKET), deadline.local()?) {
-                Ok(()) => return verify_seccomp(pid),
-                Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(error),
-                Err(_) => pause(deadline.local()?)?,
-            }
-        }
+        )
     }
 
     pub fn destroy(&self, binding: AttemptBinding, deadline: Deadline) -> io::Result<()> {
@@ -578,6 +653,16 @@ impl Helper {
         if !recorded.is_some_and(|record| record.binding == binding) {
             return Err(io::Error::other("jail ownership mismatch"));
         }
+        self.remove_resources(&paths, deadline)?;
+        self.journal.update(|records| -> io::Result<()> {
+            records.remove(&paths.id);
+            Ok(())
+        })?;
+        lock(&self.recovered)?.remove(&paths.id);
+        Ok(())
+    }
+
+    fn remove_resources(&self, paths: &Paths, deadline: Deadline) -> io::Result<()> {
         cgroup::kill(&paths.cgroup, deadline.local()?)?;
         cgroup::remove(&paths.cgroup)?;
         cgroup::kill(&paths.guard_cgroup, deadline.local()?)?;
@@ -596,11 +681,6 @@ impl Helper {
         }
         remove_file(&paths.guard_ready)?;
         remove_file(&super::deadline::guard_socket(&paths.guard_ready))?;
-        self.journal.update(|records| -> io::Result<()> {
-            records.remove(&paths.id);
-            Ok(())
-        })?;
-        lock(&self.recovered)?.remove(&paths.id);
         Ok(())
     }
 

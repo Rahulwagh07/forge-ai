@@ -2,13 +2,8 @@ import { execFile } from 'node:child_process'
 import { createPrivateKey, type KeyObject } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { promisify } from 'node:util'
-import { recordRunnerReady, type EnrolledRunnerBoot } from '@repo/db'
-import {
-  FirecrackerClient,
-  FirecrackerSandbox,
-  RunnerConnection,
-  type RunnerTlsEndpoint,
-} from '@repo/sandbox'
+import { recordRunnerReady, type AttemptLease, type EnrolledRunnerBoot } from '@repo/db'
+import { RunnerConnection, type RunnerTlsEndpoint } from '@repo/sandbox'
 import { z } from 'zod'
 import { log } from '../runtime/log.ts'
 import { reconcileRunner } from '../runtime/reconcile.ts'
@@ -17,12 +12,15 @@ import { CheckpointStore, checkpointStoreConfig } from './checkpoint-store.ts'
 
 const exec = promisify(execFile)
 
+export const maxSandboxesPerRunner = z.number().int().min(1).max(128).default(1)
+
 export const fleetConfigSchema = z.strictObject({
   fleet: z.strictObject({
     account: z.string().regex(/^\d{12}$/),
     region: z.string().regex(/^[a-z0-9-]{3,24}$/),
     awsCli: z.string().refine(isAbsolute),
     port: z.number().int().min(1).max(65535),
+    maxSandboxesPerRunner,
     instanceFilters: z
       .array(z.string().regex(/^Name=[A-Za-z0-9:_-]+,Values=[A-Za-z0-9:_,.*-]+$/))
       .min(1),
@@ -45,7 +43,6 @@ const instancesSchema = z.object({
       Instances: z.array(
         z.object({
           InstanceId: z.string().regex(/^i-[0-9a-f]{17}$/),
-          PrivateIpAddress: z.ipv4().optional(),
           PrivateDnsName: z.string().optional(),
           State: z.object({ Name: z.string() }),
         }),
@@ -57,13 +54,16 @@ const instancesSchema = z.object({
 interface FleetMember {
   instanceId: string
   endpoint: string
-  tls: RunnerTlsEndpoint
   connection: RunnerConnection
   runner: EnrolledRunnerBoot
   release: number[]
   ready: boolean
-  releaseTagged: boolean
+  occupiedSlots: number
   nextProbeAt: number
+}
+
+function remainingSlots(member: FleetMember) {
+  return (member.runner.sandboxSlots ?? 1) - member.occupiedSlots
 }
 
 /** Discovers runner hosts through EC2 and keeps a verified connection per boot. */
@@ -75,21 +75,7 @@ export class RunnerFleet {
   readonly checkpointStore?: CheckpointStore
 
   constructor(private readonly config: FleetConfig) {
-    const storage = config.checkpoints
-    this.checkpointStore =
-      storage &&
-      new CheckpointStore(
-        storage,
-        storage.type === 'local'
-          ? Buffer.from(
-              z
-                .string()
-                .regex(/^[0-9a-f]{64}$/)
-                .parse(readProtected(storage.keyFile).trim()),
-              'hex',
-            )
-          : undefined,
-      )
+    if (config.checkpoints) this.checkpointStore = new CheckpointStore(config.checkpoints)
   }
 
   private key() {
@@ -115,7 +101,7 @@ export class RunnerFleet {
       this.config.fleet.region,
       '--filters',
       'Name=instance-state-name,Values=running',
-      ...this.config.fleet.instanceFilters.flatMap((filter) => ['--filters', filter]),
+      ...this.config.fleet.instanceFilters,
       '--output',
       'json',
       '--no-cli-pager',
@@ -140,7 +126,10 @@ export class RunnerFleet {
   /** Returns claim descriptors for runners that just reported readiness. */
   async claimable(): Promise<EnrolledRunnerBoot[]> {
     await this.refresh()
-    return [...this.members.values()].filter((m) => m.ready).map((m) => m.runner)
+    return [...this.members.values()]
+      .filter((member) => member.ready && remainingSlots(member) > 0)
+      .sort((left, right) => remainingSlots(left) - remainingSlots(right))
+      .map((member) => member.runner)
   }
 
   async refresh() {
@@ -159,43 +148,33 @@ export class RunnerFleet {
         const host = instance.PrivateDnsName!
         seen.add(instance.InstanceId)
         const endpoint = `https://${host}:${this.config.fleet.port}`
-        const existing = this.members.get(instance.InstanceId)
-        if (existing && existing.endpoint === endpoint) {
-          if (await this.probe(existing)) continue
-          // A reboot keeps the private DNS name but changes the boot id, so the
-          // stored member's signed admission is rejected forever. Re-enroll to
-          // pick up the new boot; recordRunnerReady retires the old boot's
-          // attempts. Transient probe failures keep the existing member so
-          // reconcile can still attempt cleanup on the recorded boot.
-          const rebooted = await existing.connection
-            .enrollment()
-            .then((status) => status.host.boot_id !== existing.runner.bootId)
-            .catch(() => false)
-          if (!rebooted) continue
-          const member = await this.connect(instance.InstanceId, endpoint).catch((error) => {
-            log.warn('runner re-enrollment after reboot failed', {
-              instance: instance.InstanceId,
-              error: error instanceof Error ? error.message : String(error),
-            })
-            return undefined
-          })
-          if (member) this.members.set(instance.InstanceId, member)
-          continue
-        }
-        const member = await this.connect(instance.InstanceId, endpoint).catch((error) => {
-          log.warn('runner enrollment probe failed', {
-            instance: instance.InstanceId,
-            error: error instanceof Error ? error.message : String(error),
-          })
-          return undefined
-        })
-        if (member) this.members.set(instance.InstanceId, member)
-        else this.members.delete(instance.InstanceId)
+        await this.refreshInstance(instance.InstanceId, endpoint)
       }
       for (const id of this.members.keys()) if (!seen.has(id)) this.members.delete(id)
       return
     }
     await Promise.all([...this.members.values()].map((m) => this.probe(m)))
+  }
+
+  private async refreshInstance(instanceId: string, endpoint: string) {
+    const existing = this.members.get(instanceId)
+    const sameEndpoint = existing?.endpoint === endpoint
+    if (sameEndpoint) {
+      if (await this.probe(existing)) return
+      // Keep the old cleanup connection until a new boot is confirmed.
+      const status = await existing.connection.enrollment().catch(() => undefined)
+      if (!status || status.host.boot_id === existing.runner.bootId) return
+    }
+
+    const member = await this.connect(instanceId, endpoint).catch((error) => {
+      log.warn('runner enrollment probe failed', {
+        instance: instanceId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return undefined
+    })
+    if (member) this.members.set(instanceId, member)
+    else if (!sameEndpoint) this.members.delete(instanceId)
   }
 
   private async connect(instanceId: string, endpoint: string): Promise<FleetMember | undefined> {
@@ -207,176 +186,75 @@ export class RunnerFleet {
       log.warn('runner release is not approved', { instance: instanceId, releaseSha256 })
       return undefined
     }
-    const host = { runner_id: status.host.runner_id, boot_id: status.host.boot_id }
-    const release = [...status.release_sha256]
-    // A runner that refuses admission (draining or holding unfinished attempts)
-    // stays enrolled so reconcile can still reach it for cleanup.
-    let admissible = false
-    try {
-      const admission = await connection.admission(host, release)
-      admissible = admission.active_attempts === 0 && admission.cleaning_attempts === 0
-    } catch (error) {
-      log.warn('runner admission unavailable; retaining for cleanup', {
-        instance: instanceId,
-        error: error instanceof Error ? error.message : String(error),
-      })
-    }
+    const { host, sandboxSlots } = status
     const runner: EnrolledRunnerBoot = {
       runnerId: host.runner_id,
       bootId: host.boot_id,
       releaseSha256,
       endpoint,
+      sandboxSlots: Math.min(this.config.fleet.maxSandboxesPerRunner, sandboxSlots),
       instance: {
         account: this.config.fleet.account,
         region: this.config.fleet.region,
         id: instanceId,
       },
     }
-    const recorded = await recordRunnerReady(runner)
-    if (!recorded) {
-      log.warn('runner boot rejected by enrollment records', { instance: instanceId })
-    } else {
-      await this.tagEnrolled(instanceId, host.boot_id, releaseSha256)
-    }
-    return {
+    const member = {
       instanceId,
       endpoint,
-      tls,
       connection,
       runner,
-      release,
-      ready: admissible && recorded,
-      releaseTagged: recorded,
+      release: [...status.release_sha256],
+      ready: false,
+      occupiedSlots: 0,
       nextProbeAt: 0,
     }
+    // Retain the connection for cleanup even when admission is unavailable.
+    await this.probe(member)
+    return member
   }
 
   /** Returns false only when the runner could not be reached or rejected the probe. */
   private async probe(member: FleetMember): Promise<boolean> {
-    if (member.nextProbeAt > Date.now()) return true
+    if (member.runner.sandboxSlots === 0) return false
+    if (member.nextProbeAt > Date.now()) return member.ready
     member.nextProbeAt = Date.now() + 5_000
     try {
       const admission = await member.connection.admission(
         { runner_id: member.runner.runnerId, boot_id: member.runner.bootId },
         member.release,
       )
-      const recorded = await recordRunnerReady(member.runner)
-      if (recorded && !member.releaseTagged) {
-        await this.tagEnrolled(member.instanceId, member.runner.bootId, member.runner.releaseSha256)
-        member.releaseTagged = true
-      }
-      member.ready =
-        recorded && admission.active_attempts === 0 && admission.cleaning_attempts === 0
+      member.occupiedSlots = admission.active_attempts + admission.cleaning_attempts
+      member.ready = await recordRunnerReady(member.runner)
       return true
     } catch {
+      if (member.ready) log.warn('runner admission unavailable', { instance: member.instanceId })
       member.ready = false
       return false
     }
   }
 
-  private async tagEnrolled(instanceId: string, bootId: string, releaseSha256: string) {
-    await exec(
-      this.config.fleet.awsCli,
-      [
-        'ec2',
-        'create-tags',
-        '--region',
-        this.config.fleet.region,
-        '--resources',
-        instanceId,
-        '--tags',
-        `Key=forge:enrolled-release,Value=${releaseSha256}`,
-        `Key=forge:enrolled-boot-id,Value=${bootId}`,
-        '--no-cli-pager',
-      ],
-      { timeout: 15000, maxBuffer: 128 * 1024 },
-    )
-  }
-
-  createSandbox(lease: {
-    attemptId: string
-    generation: number
-    firecracker?: {
-      runnerId: string
-      bootId: string
-      reservationId: string
-      expiresAtMs: number
-      releaseSha256: string
-      endpoint?: string
-    }
-  }) {
-    const scope = lease.firecracker
-    if (!scope) return undefined
+  connectionFor(scope: NonNullable<AttemptLease['firecracker']>) {
     const member = [...this.members.values()].find(
-      (m) => m.runner.runnerId === scope.runnerId && m.runner.bootId === scope.bootId,
+      ({ runner }) =>
+        runner.runnerId === scope.runnerId &&
+        runner.bootId === scope.bootId &&
+        runner.releaseSha256 === scope.releaseSha256 &&
+        runner.endpoint === scope.endpoint,
     )
-    if (!member || member.endpoint !== scope.endpoint) {
-      throw new Error('Firecracker attempt does not match a discovered runner')
-    }
-    const client = new FirecrackerClient(member.tls, this.key(), {
-      host: { runner_id: member.runner.runnerId, boot_id: member.runner.bootId },
-      attempt_id: lease.attemptId,
-      reservation_id: scope.reservationId,
-      generation: lease.generation,
-    })
-    return new FirecrackerSandbox(lease.attemptId, client)
-  }
-
-  releaseFor(lease: { firecracker?: { releaseSha256: string } }) {
-    return lease.firecracker ? [...Buffer.from(lease.firecracker.releaseSha256, 'hex')] : undefined
-  }
-
-  async cleanup(
-    attemptId: string,
-    reservationId: string,
-    generation: number,
-    runnerId: string,
-    bootId: string,
-  ) {
-    const member = [...this.members.values()].find(
-      (m) => m.runner.runnerId === runnerId && m.runner.bootId === bootId,
-    )
-    if (!member) throw new Error('Runner is no longer reachable for cleanup')
-    const client = new FirecrackerClient(member.tls, this.key(), {
-      host: { runner_id: runnerId, boot_id: bootId },
-      attempt_id: attemptId,
-      reservation_id: reservationId,
-      generation,
-    })
-    await client.destroy(attemptId)
+    if (!member) throw new Error('Firecracker attempt does not match a discovered runner')
+    return member.connection
   }
 
   async reconcile() {
     let recovered = false
     for (const member of this.members.values()) {
-      const host = {
-        runner: { runnerId: member.runner.runnerId, bootId: member.runner.bootId },
-        cleanup: (
-          attemptId: string,
-          reservationId: string,
-          generation: number,
-          runnerId: string,
-          bootId: string,
-        ) => this.cleanup(attemptId, reservationId, generation, runnerId, bootId),
-      }
       try {
-        if (await reconcileRunner(host)) recovered = true
+        if (await reconcileRunner(member)) recovered = true
       } catch {
         log.warn('runner cleanup awaiting confirmation', { instance: member.instanceId })
       }
     }
     return recovered
   }
-
-  concurrency() {
-    // Total enrolled capacity, including runners busy with attempts; claimable()
-    // separately filters to runners that can accept new work.
-    return Math.max(1, this.members.size)
-  }
-}
-
-export function parseFleetConfig(file: string): FleetConfig | undefined {
-  const raw: unknown = JSON.parse(readProtected(file))
-  if (!(raw as { fleet?: unknown })?.fleet) return undefined
-  return fleetConfigSchema.parse(raw)
 }

@@ -1,6 +1,9 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: Forge staging checkpoint storage and application image repository
 Parameters:
+  CheckpointEncryptionKeyArn:
+    Type: String
+    AllowedPattern: '^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$'
   CheckpointEndpointId:
     Type: String
     AllowedPattern: '^vpce-[0-9a-f]{8,17}$'
@@ -19,24 +22,6 @@ Rules:
       - Assert: !Not [!Equals [!Ref WorkerRoleName, !Ref PublisherRoleName]]
         AssertDescription: The checkpoint worker and the GitHub publisher require distinct IAM roles
 Resources:
-  CheckpointKey:
-    Type: AWS::KMS::Key
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Properties:
-      Description: Forge staging workspace checkpoints
-      EnableKeyRotation: true
-      PendingWindowInDays: 30
-      KeyPolicy:
-        Version: '2012-10-17'
-        Statement:
-          - Sid: EnableAccountIdentityPolicies
-            Effect: Allow
-            Principal:
-              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
-            Action: 'kms:*'
-            Resource: '*'
-
   CheckpointBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
@@ -57,7 +42,7 @@ Resources:
           - BucketKeyEnabled: false
             ServerSideEncryptionByDefault:
               SSEAlgorithm: aws:kms
-              KMSMasterKeyID: !GetAtt CheckpointKey.Arn
+              KMSMasterKeyID: !Ref CheckpointEncryptionKeyArn
       LifecycleConfiguration:
         Rules:
           - Id: AbortIncompleteUploads
@@ -113,7 +98,7 @@ Resources:
             Resource: !Sub '${CheckpointBucket.Arn}/*'
             Condition:
               StringNotEquals:
-                's3:x-amz-server-side-encryption-aws-kms-key-id': !GetAtt CheckpointKey.Arn
+                's3:x-amz-server-side-encryption-aws-kms-key-id': !Ref CheckpointEncryptionKeyArn
           - Sid: RequireCreateOnlyUpload
             Effect: Deny
             Principal: '*'
@@ -136,7 +121,7 @@ Resources:
             Resource: !Sub '${CheckpointBucket.Arn}/workspace/v1/*'
           - Effect: Allow
             Action: [kms:GenerateDataKey, kms:Decrypt]
-            Resource: !GetAtt CheckpointKey.Arn
+            Resource: !Ref CheckpointEncryptionKeyArn
             Condition:
               StringEquals:
                 kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
@@ -156,7 +141,7 @@ Resources:
             Resource: !Sub '${CheckpointBucket.Arn}/workspace/v1/*'
           - Effect: Allow
             Action: kms:Decrypt
-            Resource: !GetAtt CheckpointKey.Arn
+            Resource: !Ref CheckpointEncryptionKeyArn
             Condition:
               StringEquals:
                 kms:ViaService: !Sub 's3.${AWS::Region}.${AWS::URLSuffix}'
@@ -172,6 +157,8 @@ Resources:
       EncryptionConfiguration:
         EncryptionType: AES256
       ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
       EmptyOnDelete: false
 
 Outputs:
@@ -180,6 +167,6 @@ Outputs:
   CheckpointBucketArn:
     Value: !GetAtt CheckpointBucket.Arn
   CheckpointKeyArn:
-    Value: !GetAtt CheckpointKey.Arn
+    Value: !Ref CheckpointEncryptionKeyArn
   ApplicationRepositoryUri:
     Value: !GetAtt ApplicationRepository.RepositoryUri

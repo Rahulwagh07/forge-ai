@@ -22,7 +22,7 @@ main() {
       validate_inputs
       load_stacks
       prepare_compute
-      prepare_migration
+      if [[ $compute != null ]]; then migration=$(output "$compute" MigrationTaskDefinitionArn); fi
 
       if [[ $target == validate ]]; then
         echo "Validated inputs for $cluster-compute"
@@ -73,8 +73,20 @@ deploy_foundation() {
 }
 
 deploy_artifacts() {
-  local params=()
+  local params=() encryption_key current bucket
   foundation=$(stack "$cluster-foundation")
+  encryption_key=$(aws kms describe-key --key-id alias/aws/s3 --query KeyMetadata.Arn --output text)
+  require_value CheckpointEncryptionKeyArn "$encryption_key"
+  current=$(stack "$cluster-artifacts" optional)
+  if [[ $current != null && $(output "$current" CheckpointKeyArn) != "$encryption_key" ]]; then
+    bucket=$(output "$current" CheckpointBucketName)
+    aws s3api list-object-versions --bucket "$bucket" --max-items 1 --output json |
+      jq -e '(.Versions // []) == [] and (.DeleteMarkers // []) == []' >/dev/null ||
+      die "Migrate existing checkpoint versions before changing the encryption key"
+    aws s3api list-multipart-uploads --bucket "$bucket" --output json |
+      jq -e '(.Uploads // []) == []' >/dev/null || die "Checkpoint uploads in progress"
+  fi
+  params+=("CheckpointEncryptionKeyArn=$encryption_key")
   append_outputs params "$foundation" \
     CheckpointEndpointId=S3EndpointId \
     WorkerRoleName=WorkerTaskRoleName \
@@ -102,15 +114,14 @@ validate_inputs() {
 }
 
 provider_secret() {
-  local provider=$1 key=$2 arn stages populated
+  local provider=$1 key=$2 arn metadata
   arn=$(output "$foundation" "$key") || return 1
-  stages=$(aws secretsmanager describe-secret --secret-id "$arn" \
-    --query VersionIdsToStages --output json) || die "Failed to inspect secret $arn"
-  populated=$(jq -r '(. // {}) | any(.[]; index("AWSCURRENT") != null)' <<<"$stages")
+  metadata=$(aws ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=${arn##*:parameter}" \
+    --query Parameters --output json) || die "Failed to inspect secret $arn"
   # Saved sessions may still use providers removed from the picker.
-  if [[ $populated == true ]]; then
+  if jq -e 'length == 1 and .[0].Type == "SecureString"' <<<"$metadata" >/dev/null; then
     echo "$arn"
-  elif [[ $populated != false ]]; then
+  elif ! jq -e '. == []' <<<"$metadata" >/dev/null; then
     die "Invalid secret metadata for $arn"
   elif [[ ,$models == *,"$provider":* ]]; then
     die "Missing required value: $key"
@@ -152,11 +163,16 @@ prepare_compute() {
     "OpenCodeApiKeySecretArn=$opencode"
   )
 
+  [[ -z ${FORGE_WORKER_AUTO_SCALING:-} ]] || compute_params+=("WorkerAutoScaling=$FORGE_WORKER_AUTO_SCALING")
+  [[ -z ${FORGE_WORKER_CONCURRENCY:-} ]] || compute_params+=("WorkerConcurrency=$FORGE_WORKER_CONCURRENCY")
+  [[ -z ${FORGE_MAX_SANDBOXES_PER_RUNNER:-} ]] || compute_params+=("MaxSandboxesPerRunner=$FORGE_MAX_SANDBOXES_PER_RUNNER")
+  [[ -z ${FORGE_REDIS_TRANSIT_MODE:-} ]] || compute_params+=("RedisTransitMode=$FORGE_REDIS_TRANSIT_MODE")
+
   append_outputs compute_params "$artifacts" \
     CheckpointBucketName CheckpointKmsKeyArn=CheckpointKeyArn
 
   append_outputs compute_params "$foundation" \
-    VpcId PublicSubnets AppSubnets RunnerApiPort \
+    VpcId PrivateRouteTableId PublicSubnets AppSubnets RunnerApiPort \
     AlbSecurityGroupId WebSecurityGroupId WorkerSecurityGroupId PublisherSecurityGroupId \
     ExecutionRoleArn=EcsExecutionRoleArn WebTaskRoleArn WorkerTaskRoleArn \
     PublisherTaskRoleArn MigrationTaskRoleArn
@@ -165,7 +181,7 @@ prepare_compute() {
     NextAuthSecretArn DatabaseUrlSecretArn GoogleClientIdSecretArn GoogleClientSecretArn \
     GithubAppIdSecretArn GithubAppPrivateKeySecretArn GithubAppClientIdSecretArn \
     GithubAppClientSecretArn GithubWebhookSecretArn \
-    RunnerCaSecretArn RunnerClientCertSecretArn RunnerClientKeySecretArn WorkerEd25519KeySecretArn
+    RunnerCaSecretArn RunnerClientCertSecretArn RunnerClientKeySecretArn RunnerDrainKeySecretArn WorkerEd25519KeySecretArn
 }
 
 apply_compute() {
@@ -180,22 +196,8 @@ deploy_compute() {
   else
     register_migration
   fi
-  run_migrations
+  run_private_task "$cluster" "$foundation" migration "$migration" MigrationSecurityGroupId
   apply_compute true
-}
-
-prepare_migration() {
-  local subnets group
-  subnets=$(output "$foundation" AppSubnets)
-  group=$(output "$foundation" MigrationSecurityGroupId)
-  network=$(jq -nc --arg subnets "$subnets" --arg group "$group" '
-    {awsvpcConfiguration: {
-      subnets: ($subnets | split(",")),
-      securityGroups: [$group],
-      assignPublicIp: "DISABLED"
-    }}')
-
-  if [[ $compute != null ]]; then migration=$(output "$compute" MigrationTaskDefinitionArn); fi
 }
 
 register_migration() {
@@ -208,20 +210,6 @@ register_migration() {
     (.containerDefinitions[] | select(.name == "migration")).image = $image')
   migration=$(aws ecs register-task-definition --cli-input-json "$definition" \
     --query taskDefinition.taskDefinitionArn --output text)
-}
-
-run_migrations() {
-  local result task
-  require_value MigrationTaskDefinitionArn "$migration"
-  result=$(aws ecs run-task --cluster "$cluster" --launch-type FARGATE \
-    --task-definition "$migration" --network-configuration "$network" --output json)
-  task=$(jq -er 'select((.failures | length) == 0 and (.tasks | length) == 1) |
-    .tasks[0].taskArn' <<<"$result") || die "Migration failed to launch: $result"
-  aws ecs wait tasks-stopped --cluster "$cluster" --tasks "$task"
-  result=$(aws ecs describe-tasks --cluster "$cluster" --tasks "$task" --output json)
-  jq -e '.tasks[0].containers[] | select(.name == "migration") | .exitCode == 0' \
-    <<<"$result" >/dev/null || die "Database migration failed: $result"
-  echo "Database migrations completed: $task"
 }
 
 deploy_monitoring() {

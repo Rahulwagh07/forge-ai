@@ -1,0 +1,28 @@
+x-worker: &worker
+  image: ${WORKER_IMAGE:?Set WORKER_IMAGE to an immutable ECR URI}
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 2m
+
+services:
+  web:
+    image: ${WEB_IMAGE:?Set WEB_IMAGE to an immutable ECR URI}
+    env_file: web.env
+    environment:
+      HOSTNAME: 0.0.0.0
+    ports:
+      - '127.0.0.1:3000:3000'
+    restart: unless-stopped
+    init: true
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/api/health').then(r => { if (!r.ok) process.exit(1) }).catch(() => process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  worker:
+    <<: *worker
+    env_file: worker.env
+  publisher:
+    <<: *worker
+    env_file: publisher.env
+    command: ['node', '--import', 'tsx/esm', 'src/publish.ts', '--watch']

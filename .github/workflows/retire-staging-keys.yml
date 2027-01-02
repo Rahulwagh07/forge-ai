@@ -1,0 +1,37 @@
+name: Retire staging image keys
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Verify no other ciphertext depends on either key and enter RETIRE STAGING IMAGE KEYS
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-staging
+  queue: max
+
+jobs:
+  retire:
+    if: github.ref == 'refs/heads/main' && inputs.confirmation == 'RETIRE STAGING IMAGE KEYS'
+    environment: staging-key-retirement
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        with:
+          role-to-assume: ${{ vars.FORGE_KEY_RETIREMENT_ROLE_ARN }}
+          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+          allowed-account-ids: ${{ vars.FORGE_STAGING_ACCOUNT }}
+      - run: bash infra/aws/retire-image-keys.sh
+        env:
+          FORGE_STAGING_ACCOUNT: ${{ vars.FORGE_STAGING_ACCOUNT }}
+          FORGE_GUEST_BUCKET_NAME: ${{ vars.FORGE_GUEST_BUCKET_NAME }}
+          FORGE_GUEST_KMS_KEY_ARN: ${{ vars.FORGE_GUEST_KMS_KEY_ARN }}
+          FORGE_RUNNER_EBS_KEY_ARN: ${{ vars.FORGE_RUNNER_EBS_KEY_ARN }}

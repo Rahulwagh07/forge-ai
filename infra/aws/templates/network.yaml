@@ -146,23 +146,6 @@ Resources:
       SubnetId: !Ref PublicSubnetB
       RouteTableId: !Ref PublicRouteTable
 
-  NatEip:
-    Type: AWS::EC2::EIP
-    Properties:
-      Domain: vpc
-      Tags:
-        - Key: Application
-          Value: forge
-
-  NatGateway:
-    Type: AWS::EC2::NatGateway
-    Properties:
-      AllocationId: !GetAtt NatEip.AllocationId
-      SubnetId: !Ref PublicSubnetA
-      Tags:
-        - Key: Application
-          Value: forge
-
   PrivateRouteTable:
     Type: AWS::EC2::RouteTable
     Properties:
@@ -170,13 +153,6 @@ Resources:
       Tags:
         - Key: Application
           Value: forge
-
-  PrivateDefaultRoute:
-    Type: AWS::EC2::Route
-    Properties:
-      RouteTableId: !Ref PrivateRouteTable
-      DestinationCidrBlock: 0.0.0.0/0
-      NatGatewayId: !Ref NatGateway
 
   AppSubnetARoute:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -210,73 +186,6 @@ Resources:
       VpcEndpointType: Gateway
       RouteTableIds:
         - !Ref PrivateRouteTable
-
-  InterfaceEndpointSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Shared security group for staging VPC interface endpoints
-      VpcId: !Ref Vpc
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref WebSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref WorkerSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref PublisherSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref MigrationSecurityGroup
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          SourceSecurityGroupId: !Ref RunnerSecurityGroup
-
-  EcrApiEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.api'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
-  EcrDockerEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ecr.dkr'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
-  SecretsManagerEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.secretsmanager'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
-
-  LogsEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.logs'
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: true
-      SubnetIds: [!Ref AppSubnetA, !Ref AppSubnetB]
-      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
 
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -347,7 +256,9 @@ Resources:
           ToPort: !Ref RunnerApiPort
           SourceSecurityGroupId: !Ref WorkerSecurityGroup
       SecurityGroupEgress:
-        - IpProtocol: '-1'
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
           CidrIp: 0.0.0.0/0
 
   FlowLogGroup:
@@ -388,6 +299,8 @@ Resources:
       DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
 
 Outputs:
+  PrivateRouteTableId:
+    Value: !Ref PrivateRouteTable
   VpcId:
     Value: !Ref Vpc
   PublicSubnets:

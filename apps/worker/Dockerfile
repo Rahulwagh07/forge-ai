@@ -40,7 +40,7 @@ COPY packages/redis/package.json packages/redis/package.json
 COPY packages/sandbox/package.json packages/sandbox/package.json
 COPY packages/typescript-config/package.json packages/typescript-config/package.json
 
-RUN bun install --frozen-lockfile
+RUN bun install --frozen-lockfile --filter worker --filter forge --filter "@repo/*"
 
 COPY . .
 RUN DATABASE_URL=postgresql://build:build@localhost:5432/build \
@@ -73,6 +73,8 @@ COPY apps/worker/entrypoint.sh apps/worker/entrypoint.sh
 COPY --from=build /app/packages ./packages
 
 ENV NODE_ENV=production
+RUN install -d -m 0700 -o node -g node /run/forge
 WORKDIR /app/apps/worker
+USER node
 ENTRYPOINT ["/bin/bash", "/app/apps/worker/entrypoint.sh"]
 CMD ["bun", "run", "start"]

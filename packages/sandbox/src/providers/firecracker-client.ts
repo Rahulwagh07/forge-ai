@@ -78,6 +78,12 @@ interface CallOptions {
   key?: KeyObject
 }
 
+export class RunnerCapacityError extends Error {
+  constructor() {
+    super('Runner has no remaining sandbox capacity')
+  }
+}
+
 type CommandExit = Extract<z.infer<typeof streamFrame>['body'], { type: 'exit' }>
 
 export interface FirecrackerCommandOptions {
@@ -117,6 +123,10 @@ export class RunnerConnection {
       throw new Error('Runner TLS endpoint must be an HTTPS origin')
     }
   }
+  forAttempt(binding: FirecrackerBinding) {
+    return new FirecrackerClient(this.endpoint, this.privateKey, binding)
+  }
+
   async admission(host: FirecrackerBinding['host'], release: readonly number[]) {
     const response = await this.call(
       '/v1/runners/admission',
@@ -137,8 +147,16 @@ export class RunnerConnection {
       { scope: 'enrollment' },
       { signal: AbortSignal.timeout(2000) },
     )
-    return enrollmentStatus.parse(JSON.parse((await read(response, MAX_FRAME)).toString('utf8')))
-      .body
+    const { body } = enrollmentStatus.parse(
+      JSON.parse((await read(response, MAX_FRAME)).toString('utf8')),
+    )
+    const { capacity } = body
+    const sandboxSlots = Math.min(
+      Math.floor(capacity.vcpus / guestResources.vcpus),
+      Math.floor(capacity.memory_mib / guestResources.memory_mib),
+      Math.floor(capacity.workspace_bytes / guestResources.workspace_bytes),
+    )
+    return { ...body, sandboxSlots }
   }
   async drainBoot(
     host: FirecrackerBinding['host'],
@@ -254,13 +272,22 @@ export class FirecrackerClient extends RunnerConnection {
         operationId,
         { release_sha256: releaseSha256, resources },
         leaseExpiresMs,
-      )
+      ).catch((error) => {
+        if (error instanceof RunnerResponseError && error.status === 429)
+          throw new RunnerCapacityError()
+        throw error
+      })
     try {
       await send()
     } catch (error) {
       // A dropped socket may hide a committed create. Replay the exact intent
       // once, only on the original boot and within its original database lease.
-      if (error instanceof RunnerResponseError || !leaseExpiresMs || leaseExpiresMs <= Date.now())
+      if (
+        error instanceof RunnerCapacityError ||
+        error instanceof RunnerResponseError ||
+        !leaseExpiresMs ||
+        leaseExpiresMs <= Date.now()
+      )
         throw error
       const status = await this.inspect().catch((e) => {
         if (e instanceof RunnerResponseError && e.status === 404) return null

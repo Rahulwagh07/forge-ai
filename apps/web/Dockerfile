@@ -61,6 +61,8 @@ ENV NODE_ENV=production
 COPY --from=build /app/apps/web/.next/standalone ./
 COPY --from=build /app/apps/web/.next/static ./apps/web/.next/static
 COPY --from=build /app/apps/web/public ./apps/web/public
+RUN install -d -o node -g node /app/apps/web/.next/cache
 
 EXPOSE 3000
+USER node
 CMD ["node", "apps/web/server.js"]

@@ -2,14 +2,20 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mock } from 'bun:test'
-import { claimSessionAttempt, prisma } from '@repo/db'
-import { runWithAttempt } from '../src/runtime/attempt.ts'
-import { reconcileLocalAttempts } from '../src/runtime/reconcile.ts'
+import { claimSessionAttempt, prisma, recordRunnerReady } from '@repo/db'
+import {
+  beginAttemptCleanup,
+  readAttemptControls,
+  renewAttemptLeases,
+  runWithAttempt,
+} from '../src/runtime/attempt.ts'
+import { reconcileLocalAttempts, reconcileRunner } from '../src/runtime/reconcile.ts'
 
 const url = new URL(process.env.DATABASE_URL!)
 assert.equal(url.hostname, '127.0.0.1')
 assert.equal(url.pathname, '/forge_recovery_test')
 assert.equal(await prisma.user.count(), 0)
+const runner = { runnerId: randomUUID(), bootId: randomUUID(), releaseSha256: 'f'.repeat(64) }
 const host = 'local-daemon'
 const id = randomUUID()
 const sandbox = { id: '0123456789ab' }
@@ -82,6 +88,18 @@ try {
     },
   })
   const setup = await claim()
+  const ids = [setup.attemptId]
+  assert.deepEqual(await readAttemptControls('worker', ids), [
+    { id: setup.attemptId, shouldStop: false },
+  ])
+  assert.equal((await renewAttemptLeases('worker', ids, 60000)).length, 1)
+  assert.deepEqual(await renewAttemptLeases('other', ids, 60000), [])
+  await prisma.githubInstallation.update({ where: { id }, data: { revokedAt: new Date() } })
+  assert.deepEqual(await readAttemptControls('worker', ids), [
+    { id: setup.attemptId, shouldStop: true },
+  ])
+  assert.deepEqual(await renewAttemptLeases('worker', ids, 60000), [])
+  await prisma.githubInstallation.update({ where: { id }, data: { revokedAt: null } })
   await runWithAttempt(
     setup,
     () => true,
@@ -184,7 +202,45 @@ try {
   assert.deepEqual(destroyed.slice(removed), [boxes[1]!.id])
   assert.equal(await prisma.sessionAttempt.count({ where: { status: { not: 'ENDED' } } }), 0)
   console.log('Docker setup and interrupted-attempt recovery passed')
+
+  assert.ok(await recordRunnerReady(runner))
+  const remote = await prisma.session.create({ data: { userId: id, repoId: id, prompt: 'runner' } })
+  const claimed = await claimSessionAttempt('worker', 60000, runner)
+  assert(claimed?.lease.firecracker)
+  const { attemptId, generation, firecracker } = claimed.lease
+  await beginAttemptCleanup(claimed.lease)
+  const cleaned: string[] = []
+  const recover = () =>
+    reconcileRunner({
+      runner,
+      connection: {
+        forAttempt(binding) {
+          assert.equal(binding.attempt_id, attemptId)
+          assert.equal(binding.reservation_id, firecracker.reservationId)
+          assert.equal(binding.generation, generation)
+          assert.equal(binding.host.runner_id, runner.runnerId)
+          assert.equal(binding.host.boot_id, runner.bootId)
+          return {
+            async destroy(target) {
+              cleaned.push(target)
+            },
+          }
+        },
+      },
+    })
+  assert.equal(await recover(), false)
+  await prisma.sessionAttempt.update({
+    where: { id: attemptId },
+    data: { cleanupRetryAt: new Date(0), leaseExpiresAt: new Date(0) },
+  })
+  const outcomes = await Promise.all([recover(), recover()])
+  assert.equal(outcomes.filter(Boolean).length, 1)
+  assert.deepEqual(cleaned, [attemptId])
+  const recoveredSession = await prisma.session.findUniqueOrThrow({ where: { id: remote.id } })
+  assert.equal(recoveredSession.status, 'PAUSED')
+  console.log('Concurrent runner recovery passed')
 } finally {
+  await prisma.runnerEnrollment.deleteMany({ where: { runnerId: runner.runnerId } })
   await prisma.sessionAttempt.deleteMany({ where: { session: { userId: id } } })
   await prisma.session.deleteMany({ where: { userId: id } })
   await prisma.repo.deleteMany({ where: { id } })

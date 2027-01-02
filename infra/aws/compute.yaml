@@ -5,6 +5,8 @@ Parameters:
     Type: String
     Default: staging
     AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
+  PrivateRouteTableId:
+    Type: String
   VpcId:
     Type: AWS::EC2::VPC::Id
   PublicSubnets:
@@ -77,6 +79,8 @@ Parameters:
     Type: String
   RunnerClientKeySecretArn:
     Type: String
+  RunnerDrainKeySecretArn:
+    Type: String
   WorkerEd25519KeySecretArn:
     Type: String
   ExecutionRoleArn:
@@ -111,6 +115,24 @@ Parameters:
     Default: 1
     MinValue: 0
     MaxValue: 4
+  WorkerAutoScaling:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  WorkerConcurrency:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 32
+  MaxSandboxesPerRunner:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 128
+  RedisTransitMode:
+    Type: String
+    Default: required
+    AllowedValues: [disabled, preferred, required]
   PublisherDesiredCount:
     Type: Number
     Default: 1
@@ -118,10 +140,39 @@ Parameters:
     MaxValue: 2
 Conditions:
   ServicesEnabled: !Equals [!Ref StartServices, 'true']
+  ScaleWorkers: !And
+    - !Condition ServicesEnabled
+    - !Equals [!Ref WorkerAutoScaling, 'true']
+    - !Not [!Equals [!Ref WorkerDesiredCount, '0']]
   HasHoonify: !Not [!Equals [!Ref HoonifyApiKeySecretArn, '']]
   HasOpenCode: !Not [!Equals [!Ref OpenCodeApiKeySecretArn, '']]
+  RedisTls: !Not [!Equals [!Ref RedisTransitMode, disabled]]
 
 Resources:
+  NatEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: ForgeNetwork
+          Value: !Ref EnvironmentName
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Select [0, !Ref PublicSubnets]
+      Tags:
+        - Key: ForgeNetwork
+          Value: !Ref EnvironmentName
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableId
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
   Cluster:
     Type: AWS::ECS::Cluster
     Properties:
@@ -144,6 +195,98 @@ Resources:
     Properties:
       LogGroupName: !Sub '/forge/${EnvironmentName}/worker'
       RetentionInDays: 30
+
+  RunnerDemandMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: '{ $.msg = "runner demand" && $.slotDeficit = * }'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'Forge/${EnvironmentName}'
+          MetricName: RunnerSlotDeficit
+          MetricValue: '$.slotDeficit'
+
+  WorkerPressureMetric:
+    Type: AWS::Logs::MetricFilter
+    Condition: ScaleWorkers
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: '{ $.msg = "runner demand" && $.workerPressure = * }'
+      MetricTransformations:
+        - MetricNamespace: !Sub 'Forge/${EnvironmentName}'
+          MetricName: WorkerPressure
+          MetricValue: '$.workerPressure'
+
+  WorkerTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Condition: ScaleWorkers
+    Properties:
+      ResourceId: !Sub 'service/${Cluster}/${WorkerService.Name}'
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      MinCapacity: !Ref WorkerDesiredCount
+      MaxCapacity: 4
+      Tags:
+        - Key: ForgeWorker
+          Value: !Ref EnvironmentName
+
+  WorkerScaleOut:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: ScaleWorkers
+    Properties:
+      PolicyName: !Sub 'forge-${EnvironmentName}-worker-out'
+      ScalingTargetId: !Ref WorkerTarget
+      PolicyType: StepScaling
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        Cooldown: 300
+        StepAdjustments:
+          - MetricIntervalLowerBound: 0
+            ScalingAdjustment: 1
+
+  WorkerScaleOutAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ScaleWorkers
+    Properties:
+      AlarmName: !Sub 'forge-${EnvironmentName}-worker-out'
+      Namespace: !Sub 'Forge/${EnvironmentName}'
+      MetricName: WorkerPressure
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 2
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WorkerScaleOut]
+
+  WorkerScaleIn:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Condition: ScaleWorkers
+    Properties:
+      PolicyName: !Sub 'forge-${EnvironmentName}-worker-in'
+      ScalingTargetId: !Ref WorkerTarget
+      PolicyType: StepScaling
+      StepScalingPolicyConfiguration:
+        AdjustmentType: ChangeInCapacity
+        Cooldown: 300
+        StepAdjustments:
+          - MetricIntervalUpperBound: 0
+            ScalingAdjustment: -1
+
+  WorkerScaleInAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: ScaleWorkers
+    Properties:
+      AlarmName: !Sub 'forge-${EnvironmentName}-worker-in'
+      Namespace: !Sub 'Forge/${EnvironmentName}'
+      MetricName: WorkerPressure
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 10
+      ComparisonOperator: LessThanThreshold
+      Threshold: 0
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref WorkerScaleIn]
 
   PublisherLogGroup:
     Type: AWS::Logs::LogGroup
@@ -245,7 +388,8 @@ Resources:
       SecurityGroupIds: [!GetAtt RedisSecurityGroup.GroupId]
       CacheParameterGroupName: !Ref RedisParameterGroup
       AtRestEncryptionEnabled: true
-      TransitEncryptionEnabled: false
+      TransitEncryptionEnabled: !If [RedisTls, true, false]
+      TransitEncryptionMode: !If [RedisTls, !Ref RedisTransitMode, !Ref 'AWS::NoValue']
       SnapshotRetentionLimit: 0
       Tags:
         - Key: Application
@@ -279,7 +423,10 @@ Resources:
             - Name: NEXTAUTH_URL
               Value: !Sub 'https://${DomainName}'
             - Name: REDIS_URL
-              Value: !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
+              Value: !If
+                - RedisTls
+                - !Sub 'rediss://${Redis.PrimaryEndPoint.Address}:6379'
+                - !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
             - Name: GITHUB_APP_SLUG
               Value: !Ref GithubAppSlug
             - Name: FORGE_PUBLICATION_TARGET
@@ -330,13 +477,21 @@ Resources:
         - Name: worker
           Image: !Ref WorkerImageUri
           Essential: true
+          StopTimeout: 120
           Environment:
             - Name: NODE_ENV
               Value: production
             - Name: SANDBOX_PROVIDER
               Value: firecracker
+            - Name: WORKER_CONCURRENCY
+              Value: !Ref WorkerConcurrency
+            - Name: FORGE_MAX_SANDBOXES_PER_RUNNER
+              Value: !Ref MaxSandboxesPerRunner
             - Name: REDIS_URL
-              Value: !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
+              Value: !If
+                - RedisTls
+                - !Sub 'rediss://${Redis.PrimaryEndPoint.Address}:6379'
+                - !Sub 'redis://${Redis.PrimaryEndPoint.Address}:6379'
             - Name: FORGE_FIRECRACKER_CONFIG
               Value: /run/forge/fleet.json
             - Name: FORGE_AWS_CLI
@@ -445,6 +600,39 @@ Resources:
         - Key: Application
           Value: forge
 
+  DrainTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub 'forge-${EnvironmentName}-drain'
+      Cpu: '256'
+      Memory: '512'
+      NetworkMode: awsvpc
+      RequiresCompatibilities: [FARGATE]
+      ExecutionRoleArn: !Ref ExecutionRoleArn
+      ContainerDefinitions:
+        - Name: drain
+          Image: !Ref WorkerImageUri
+          Essential: true
+          Command: ['node', '--import', 'tsx/esm', 'src/verify-drain.ts']
+          Environment:
+            - Name: FORGE_FLEET_PORT
+              Value: !Ref RunnerApiPort
+          Secrets:
+            - Name: FORGE_RUNNER_CA
+              ValueFrom: !Ref RunnerCaSecretArn
+            - Name: FORGE_RUNNER_CERT
+              ValueFrom: !Ref RunnerClientCertSecretArn
+            - Name: FORGE_RUNNER_KEY
+              ValueFrom: !Ref RunnerClientKeySecretArn
+            - Name: FORGE_DRAIN_KEY
+              ValueFrom: !Ref RunnerDrainKeySecretArn
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref WorkerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: drain
+
   MigrationTaskDefinition:
     Type: AWS::ECS::TaskDefinition
     Properties:
@@ -482,7 +670,7 @@ Resources:
 
   WebService:
     Type: AWS::ECS::Service
-    DependsOn: AlbListener
+    DependsOn: [AlbListener, PrivateDefaultRoute]
     Properties:
       ServiceName: web
       Cluster: !Ref Cluster
@@ -502,15 +690,19 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
       EnableExecuteCommand: false
 
   WorkerService:
     Type: AWS::ECS::Service
+    DependsOn: PrivateDefaultRoute
     Properties:
       ServiceName: worker
       Cluster: !Ref Cluster
       TaskDefinition: !Ref WorkerTaskDefinition
-      DesiredCount: !If [ServicesEnabled, !Ref WorkerDesiredCount, 0]
+      DesiredCount: !If [ScaleWorkers, !Ref 'AWS::NoValue', !If [ServicesEnabled, !Ref WorkerDesiredCount, 0]]
       LaunchType: FARGATE
       PlatformVersion: LATEST
       NetworkConfiguration:
@@ -521,10 +713,14 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
       EnableExecuteCommand: false
 
   PublisherService:
     Type: AWS::ECS::Service
+    DependsOn: PrivateDefaultRoute
     Properties:
       ServiceName: publisher
       Cluster: !Ref Cluster
@@ -540,6 +736,9 @@ Resources:
       DeploymentConfiguration:
         MinimumHealthyPercent: 100
         MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
       EnableExecuteCommand: false
 
 Outputs:
@@ -559,6 +758,8 @@ Outputs:
     Value: !GetAtt WorkerService.Name
   PublisherServiceName:
     Value: !GetAtt PublisherService.Name
+  DrainTaskDefinitionArn:
+    Value: !Ref DrainTaskDefinition
   MigrationTaskDefinitionArn:
     Value: !Ref MigrationTaskDefinition
   RedisEndpoint:

@@ -1,0 +1,46 @@
+name: Rebuild staging Firecracker images
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-staging
+  queue: max
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    environment: staging-images
+    runs-on: [self-hosted, linux, x64, forge-release]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Build pinned guest and static host binaries
+        run: bash services/firecracker/scripts/build-release.sh "$RUNNER_TEMP/release"
+      - name: Verify agent, VM isolation and cold fallback on KVM
+        run: |
+          release="$RUNNER_TEMP/release"
+          sudo -n bash services/firecracker/scripts/test-release-kvm.sh \
+            "$(cat "$release/test-binary")" "$release/bundle" "$release/image"
+      - name: Publish signed guest and build encrypted AMI
+        env:
+          AWS_REGION: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+          FORGE_GUEST_BUCKET_NAME: ${{ vars.FORGE_GUEST_BUCKET_NAME }}
+          FORGE_GUEST_BUCKET_OWNER: ${{ vars.FORGE_GUEST_BUCKET_OWNER }}
+          FORGE_GUEST_KMS_KEY_ARN: ${{ vars.FORGE_GUEST_KMS_KEY_ARN }}
+          PKR_VAR_source_ami: ${{ vars.FORGE_BUILD_SOURCE_AMI }}
+          PKR_VAR_subnet_id: ${{ vars.FORGE_BUILD_SUBNET }}
+          PKR_VAR_security_group_id: ${{ vars.FORGE_BUILD_SECURITY_GROUP }}
+        run: |
+          bash services/firecracker/scripts/publish-release.sh "$RUNNER_TEMP/release"
+          {
+            echo 'Review the AMI allowlist and staging release pin before deployment.'
+            echo '```json'
+            cat "$RUNNER_TEMP/release/release.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

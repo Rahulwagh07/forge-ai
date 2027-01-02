@@ -8,7 +8,7 @@ import {
   parseRepoRef,
   type RepoRef,
 } from '@repo/github'
-import type { FirecrackerSandbox, SandboxHandle } from '@repo/sandbox'
+import { RunnerCapacityError, type FirecrackerSandbox, type SandboxHandle } from '@repo/sandbox'
 import {
   acquireSandbox,
   destroySandbox,
@@ -139,6 +139,7 @@ export async function runSession(
       await finalizeStopped({ sessionId, askMode: true, branchName: '', authUrl: '' })
       return
     }
+    if (firecracker && !sandbox && error instanceof RunnerCapacityError) throw error
     await failSession(sessionId, sandbox, error)
   } finally {
     clearSessionToken(sessionId)

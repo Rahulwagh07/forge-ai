@@ -9,20 +9,14 @@ import {
   type PublicationState,
 } from '@repo/db'
 import { loadAppConfigFromEnv, mintRepositoryInstallationToken, parseRepoRef } from '@repo/github'
-import { CheckpointStore, checkpointStoreConfig, checksum } from './sandbox/checkpoint-store.ts'
-import { readProtected } from './sandbox/firecracker.ts'
+import { CheckpointStore, checkpointStoreConfig } from './sandbox/checkpoint-store.ts'
+import { readProtected } from './sandbox/protected-file.ts'
+import { checkpointScope, readCheckpointFiles } from './sandbox/checkpoint.ts'
 import { buildReview } from './sandbox/review.ts'
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error('Publication guard failed')
 }
-const checkpointSchema = z.strictObject({
-  version: z.literal(1),
-  scope: z.string(),
-  base: z.string(),
-  checkpoint: z.uuid(),
-  files: z.array(z.strictObject({ path: z.string(), base64: z.string() })).max(128),
-})
 
 async function approved(p: Publication) {
   const review = await publicationReview(prisma, p.sessionId, p.userId)
@@ -33,46 +27,26 @@ async function approved(p: Publication) {
 }
 
 async function verifiedChanges(p: Publication) {
-  const { files, checkpoint: c } = await approved(p)
+  const { files, checkpoint } = await approved(p)
   const config = checkpointStoreConfig.parse(
     JSON.parse(readProtected(process.env.FORGE_PUBLISHER_CHECKPOINTS!)),
   )
-  const store = new CheckpointStore(
-    config,
-    config.type === 'local' ? Buffer.from(readProtected(config.keyFile).trim(), 'hex') : undefined,
+  const saved = await readCheckpointFiles(
+    new CheckpointStore(config),
+    checkpoint,
+    checkpointScope(p, p.sessionId),
+    p.baseCommit,
   )
-  const scope = checksum(
-    Buffer.from(JSON.stringify([p.userId, p.installationId, p.repoId, p.sessionId])),
-  )
-  check(c.objectKey === 'workspace/v1/' + scope + '/' + c.id && c.objectVersion && c.sizeBytes)
-  const bytes = await store.get({
-    key: c.objectKey,
-    version: c.objectVersion,
-    bytes: Number(c.sizeBytes),
-    sha256: p.digest,
-  })
-  const manifest = checkpointSchema.parse(JSON.parse(bytes.toString()))
-  check(
-    manifest.scope === scope &&
-      manifest.checkpoint === p.checkpointId &&
-      manifest.base === p.baseCommit,
-  )
-  const changes = new Map(manifest.files.map((f) => [f.path, f.base64]))
-  check(changes.size === manifest.files.length)
-  for (const f of files) {
+  const changes = new Map(saved.map(({ path, data }) => [path, data]))
+  check(changes.size === saved.length)
+  for (const { path, newContent, oldContent, status, patch } of files) {
+    const data = changes.get(path)
     check(
-      f.newContent !== null &&
-        f.oldContent !== null &&
-        changes.get(f.path) === Buffer.from(f.newContent).toString('base64'),
+      data && newContent !== null && oldContent !== null && data.equals(Buffer.from(newContent)),
     )
-    const [expected] = buildReview([
-      {
-        path: f.path,
-        data: Buffer.from(f.newContent),
-        original: f.status === 'created' ? undefined : Buffer.from(f.oldContent),
-      },
-    ])
-    check(expected?.patch === f.patch)
+    const original = status === 'created' ? undefined : Buffer.from(oldContent)
+    const [expected] = buildReview([{ path, data, original }])
+    check(expected?.patch === patch)
   }
   return files
 }
@@ -159,8 +133,11 @@ async function publish(p: Publication) {
       if (body) {
         check(p.expiresAt > new Date())
         await approved(p)
-        const live = await prisma.publication.findUniqueOrThrow({ where: { id: p.id } })
-        check(live.state === p.state && live.expiresAt > new Date())
+        const live = await prisma.publication.findUniqueOrThrow({
+          where: { id: p.id, state: p.state },
+          select: { expiresAt: true },
+        })
+        check(live.expiresAt > new Date())
       }
       const res = await fetch(endpoint + path, {
         redirect: 'error',

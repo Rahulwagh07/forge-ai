@@ -1,6 +1,7 @@
 name: Deploy Forge to AWS staging
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
 
@@ -13,13 +14,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || vars.FORGE_AUTO_DEPLOY == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        with:
+          role-to-assume: ${{ vars.FORGE_RUNNER_ROLE_ARN }}
+          aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
+          allowed-account-ids: ${{ vars.FORGE_STAGING_ACCOUNT }}
+      - run: |
+          source infra/aws/lib/aws.sh
+          verify_runner_image infra/aws/staging-runner-release.json
+
   web:
+    needs: preflight
     name: Web container
     uses: ./.github/workflows/build-image.yml
     with:
       component: web
 
   worker:
+    needs: preflight
     name: Worker container
     uses: ./.github/workflows/build-image.yml
     with:
@@ -36,11 +54,11 @@ jobs:
       runner_count: ${{ vars.FORGE_RUNNER_COUNT || '1' }}
       region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Test deployment scripts
         run: python3 -B -m unittest discover -s infra/aws/tests
       - name: Authenticate to AWS with GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ vars.FORGE_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.FORGE_AWS_REGION || 'ap-southeast-2' }}
@@ -73,6 +91,10 @@ jobs:
           FORGE_GITHUB_APP_SLUG: ${{ vars.FORGE_GITHUB_APP_SLUG }}
           FORGE_WEB_COUNT: ${{ vars.FORGE_WEB_COUNT }}
           FORGE_WORKER_COUNT: ${{ vars.FORGE_WORKER_COUNT }}
+          FORGE_WORKER_AUTO_SCALING: ${{ vars.FORGE_WORKER_AUTO_SCALING }}
+          FORGE_WORKER_CONCURRENCY: ${{ vars.FORGE_WORKER_CONCURRENCY }}
+          FORGE_MAX_SANDBOXES_PER_RUNNER: ${{ vars.FORGE_MAX_SANDBOXES_PER_RUNNER }}
+          FORGE_REDIS_TRANSIT_MODE: ${{ vars.FORGE_REDIS_TRANSIT_MODE }}
           FORGE_PUBLISHER_COUNT: ${{ vars.FORGE_PUBLISHER_COUNT }}
         run: bash infra/aws/deploy-staging.sh all
 
@@ -82,9 +104,9 @@ jobs:
     runs-on: ubuntu-latest
     # Keep the branch in the OIDC subject for the runner role.
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Authenticate to AWS with GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
         with:
           role-to-assume: ${{ needs.deploy.outputs.runner_role }}
           aws-region: ${{ needs.deploy.outputs.region }}
@@ -93,6 +115,11 @@ jobs:
         env:
           FORGE_RUNNER_DEPLOY_ROLE_ARN: ${{ needs.deploy.outputs.runner_cfn_role }}
           FORGE_RUNNER_COUNT: ${{ needs.deploy.outputs.runner_count }}
+          FORGE_RUNNER_MIN_SIZE: ${{ vars.FORGE_RUNNER_MIN_SIZE }}
+          FORGE_RUNNER_MAX_SIZE: ${{ vars.FORGE_RUNNER_MAX_SIZE }}
+          FORGE_RUNNER_SCALE_OUT: ${{ vars.FORGE_RUNNER_SCALE_OUT }}
+          FORGE_RUNNER_SCALE_OUT_COOLDOWN: ${{ vars.FORGE_RUNNER_SCALE_OUT_COOLDOWN }}
+          FORGE_RUNNER_SNAPSHOT_RESTORE: ${{ vars.FORGE_RUNNER_SNAPSHOT_RESTORE }}
           FORGE_GUEST_BUCKET_NAME: ${{ vars.FORGE_GUEST_BUCKET_NAME }}
           FORGE_GUEST_BUCKET_OWNER: ${{ vars.FORGE_GUEST_BUCKET_OWNER }}
           FORGE_GUEST_KMS_KEY_ARN: ${{ vars.FORGE_GUEST_KMS_KEY_ARN }}

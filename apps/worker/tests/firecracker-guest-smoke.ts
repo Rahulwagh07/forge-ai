@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createPrivateKey, randomUUID } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { FirecrackerClient, type FirecrackerBinding } from '@repo/sandbox'
+import { RunnerConnection, guestResources, type FirecrackerBinding } from '@repo/sandbox'
 
 const socket = process.env.FORGE_WORKER_API_SOCKET!
 const binding: FirecrackerBinding = JSON.parse(process.env.FORGE_WORKER_API_BINDING!)
@@ -15,13 +15,22 @@ const key = (seed: number) =>
     format: 'der',
     type: 'pkcs8',
   })
-const client = new FirecrackerClient(socket, key(7), binding)
-const stale = new FirecrackerClient(socket, key(7), {
+const connection = new RunnerConnection(socket, key(7))
+const client = connection.forAttempt(binding)
+const stale = connection.forAttempt({
   ...binding,
   generation: binding.generation + 1,
 })
-const unauthorized = new FirecrackerClient(socket, key(9), binding)
-const resources = { vcpus: 1, memory_mib: 128, workspace_bytes: 16 * 1024 * 1024 }
+const unauthorized = new RunnerConnection(socket, key(9)).forAttempt(binding)
+const restore = process.env.FORGE_TEST_SNAPSHOT === 'true'
+const resources = restore
+  ? guestResources
+  : { vcpus: 1, memory_mib: 128, workspace_bytes: 16 * 1024 * 1024 }
+
+const enrollment = await connection.enrollment()
+assert.deepEqual(enrollment.host, binding.host)
+assert.deepEqual(enrollment.release_sha256, digest)
+assert.equal(enrollment.sandboxSlots, restore ? 2 : 0)
 
 const initialExpiry = Date.now() + 6500
 await client.create(randomUUID(), digest, resources, initialExpiry)
@@ -33,11 +42,25 @@ await client.renew(renewalId, 2, renewalExpiry)
 await assert.rejects(client.renew(randomUUID(), 1, renewalExpiry), /HTTP 409/)
 await assert.rejects(client.renew(renewalId, 2, renewalExpiry + 1000), /HTTP 409/)
 
+if (restore) {
+  const peer = connection.forAttempt({
+    ...binding,
+    attempt_id: randomUUID(),
+    reservation_id: randomUUID(),
+  })
+  const admission = () => connection.admission(binding.host, digest)
+  assert.equal((await admission()).active_attempts, 1)
+  await peer.create(randomUUID(), digest, resources, renewalExpiry)
+  await assert.rejects(admission(), /HTTP 429/)
+  await peer.destroy(randomUUID())
+  assert.equal((await admission()).active_attempts, 1)
+}
+
 await assert.rejects(client.drain(key(7)), /HTTP 403/)
 const drainId = randomUUID()
 assert.equal((await client.drain(key(8), drainId)).active_attempts, 1)
 await client.renew(randomUUID(), 3, renewalExpiry + 1000)
-const newcomer = new FirecrackerClient(socket, key(7), {
+const newcomer = connection.forAttempt({
   ...binding,
   attempt_id: randomUUID(),
   reservation_id: randomUUID(),

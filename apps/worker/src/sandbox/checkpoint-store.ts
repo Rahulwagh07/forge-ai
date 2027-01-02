@@ -5,6 +5,7 @@ import { link, lstat, mkdtemp, open, readFile, rm, unlink, writeFile } from 'nod
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
+import { readProtected } from './protected-file.ts'
 
 const exec = promisify(execFile)
 export const MAX_CHECKPOINT_BYTES = 6 * 1024 * 1024
@@ -40,16 +41,14 @@ export function checksum(body: Buffer) {
 }
 
 export class CheckpointStore {
-  constructor(
-    private readonly config: Config,
-    private readonly secret?: Buffer,
-  ) {
-    if (
-      config.type === 'local' &&
-      (process.env.NODE_ENV === 'production' || secret?.length !== 32)
-    ) {
-      throw new Error('Local checkpoints require a private 32-byte key in development or test')
-    }
+  private readonly secret?: Buffer
+
+  constructor(private readonly config: Config) {
+    if (config.type !== 'local') return
+    if (process.env.NODE_ENV === 'production') throw new Error('Production requires S3 checkpoints')
+    const key = readProtected(config.keyFile).trim()
+    if (!/^[0-9a-f]{64}$/.test(key)) throw new Error('Invalid local checkpoint key')
+    this.secret = Buffer.from(key, 'hex')
   }
 
   async put(key: string, body: Buffer): Promise<CheckpointObject> {
@@ -265,7 +264,7 @@ function requireVersion(value: unknown) {
     value === 'null' ||
     value === LOCAL_VERSION ||
     value.length > 1024 ||
-    /[\x00-\x20\x7f]/.test(value)
+    /[\p{Cc} ]/u.test(value)
   ) {
     throw new Error('S3 checkpoint bucket must return an immutable object version')
   }
