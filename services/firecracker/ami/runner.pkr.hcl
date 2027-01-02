@@ -33,7 +33,7 @@ variable "root_device" {
 }
 variable "instance_type" {
   type    = string
-  default = "m6i.large"
+  default = "c7i-flex.large"
 }
 
 source "amazon-ebs" "runner" {

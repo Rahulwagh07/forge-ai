@@ -67,7 +67,7 @@ aws ec2 describe-images --owners self --image-ids "$ami" --output json |
 jq -n --arg ami "$ami" --arg release "$digest" --arg key "$key" --slurpfile versions versions.json \
   --arg kernel "$(sha256sum image/vmlinux | cut -d' ' -f1)" \
   --arg rootfs "$(sha256sum image/rootfs.ext4 | cut -d' ' -f1)" \
-  '{EnvironmentName:"staging",AmiId:$ami,InstanceType:"c7i-flex.xlarge",RunnerBinSha256:"",
+  '{EnvironmentName:"staging",AmiId:$ami,InstanceType:"c7i-flex.large",RunnerBinSha256:"",
     GuestDigest:$versions[0].digest, GuestManifestVersion:$versions[0].manifest_version,
     GuestSignatureVersion:$versions[0].signature_version, GuestKernelSha256:$kernel,
     GuestRootfsSha256:$rootfs, GuestVerificationKey:$key, ApprovedRunnerRelease:$release}' > release.json
