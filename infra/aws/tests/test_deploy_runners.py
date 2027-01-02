@@ -107,9 +107,19 @@ elif operation == "delete-stack":
         assert option("--stack-name") == "forge-staging-runners"
         state["exists"] = False
         state["recovered"] = True
+    elif option("--stack-name") == "forge-staging-runners":
+        assert not state["hosts"] and state.get("web", 0) == 0
     else:
         assert not state["hosts"] and state["web"] == 0
         assert option("--stack-name") in ("forge-staging-monitoring","forge-staging-compute")
+elif operation == "list-object-versions":
+    objects = [] if state.get("release_bucket_empty") else [{"Key":"bootstrap/archive.tar","VersionId":"release-version"}]
+    print(json.dumps({"Versions": objects, "DeleteMarkers": []}))
+elif operation == "delete-objects":
+    assert option("--bucket") == "bucket"
+    assert json.loads(option("--delete"))["Objects"] == [{"Key":"bootstrap/archive.tar","VersionId":"release-version"}]
+    state["release_bucket_empty"] = True
+    print(json.dumps({"Errors": []}))
 elif operation == "terminate-instance-in-auto-scaling-group":
     assert "--should-decrement-desired-capacity" in args
     del state["hosts"][option("--instance-id")]
@@ -205,8 +215,10 @@ class DeployRunnersTests(unittest.TestCase):
         ops = self.deploy(old=1, current=1, shutdown=True)
         self.assertEqual(ops.count("run-task"), 2)
         self.assertEqual(ops.count("retire"), 2)
-        self.assertEqual(ops.count("delete-stack"), 2)
+        self.assertEqual(ops.count("delete-stack"), 3)
         self.assertLess(ops.index("update-service"), ops.index("run-task"))
+        self.assertLess(ops.index("terminate-instance-in-auto-scaling-group"), ops.index("delete-stack"))
+        self.assertLess(ops.index("delete-objects"), ops.index("delete-stack"))
         self.assertNotIn("set-desired-capacity", ops)
         self.assertNotIn("resume-processes", ops)
 
@@ -226,7 +238,7 @@ class DeployRunnersTests(unittest.TestCase):
         ops = self.deploy(shutdown=True, success=False, env={"FORGE_SHUTDOWN_ACCOUNT": "000000000000"})
         self.assertNotIn("update-service", ops)
         ops = self.deploy("stopped", old=0, shutdown=True)
-        self.assertNotIn("delete-stack", ops)
+        self.assertEqual(ops.count("delete-stack"), 1)
         self.assertNotIn("get-parameter", ops)
 
     def test_automatic_scale_in_is_bounded(self):

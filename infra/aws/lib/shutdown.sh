@@ -56,6 +56,9 @@ shutdown_staging() {
       id=$(jq -er '.[0].id' <<<"$fleet")
       drain_and_retire_runner "$id"
     done
+    empty_release_bucket
+    aws cloudformation delete-stack --stack-name "$name"
+    aws cloudformation wait stack-delete-complete --stack-name "$name"
   fi
   if [[ $(stack "$cluster-monitoring" optional) != null ]]; then
     aws cloudformation delete-stack --stack-name "$cluster-monitoring"
@@ -65,4 +68,20 @@ shutdown_staging() {
     aws cloudformation delete-stack --stack-name "$cluster-compute"
     aws cloudformation wait stack-delete-complete --stack-name "$cluster-compute"
   fi
+}
+
+empty_release_bucket() {
+  local bucket response objects request
+  bucket=$(output "$deployed" ReleaseBucketName)
+
+  while true; do
+    response=$(aws s3api list-object-versions --bucket "$bucket" --max-items 1000 \
+      --no-paginate --output json)
+    objects=$(jq -c '[.Versions[]?, .DeleteMarkers[]?] | map({Key, VersionId})' <<<"$response")
+    if [[ $objects == '[]' ]]; then return 0; fi
+
+    request=$(jq -cn --argjson objects "$objects" '{Objects:$objects,Quiet:true}')
+    aws s3api delete-objects --bucket "$bucket" --delete "$request" --output json |
+      jq -e '(.Errors // []) | length == 0' >/dev/null || die "Failed to empty runner release bucket $bucket"
+  done
 }
