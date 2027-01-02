@@ -31,6 +31,9 @@ scenario = os.environ["SCENARIO"]
 operation = args[:2]
 if operation == ["cloudformation", "describe-stacks"]:
     stack = args[args.index("--stack-name") + 1]
+    if stack == "forge-staging-foundation" and scenario == "initial-foundation":
+        print("ValidationError: Stack with id forge-staging-foundation does not exist", file=sys.stderr)
+        sys.exit(1)
     if stack.endswith("-compute"):
         if scenario in ("bootstrap", "migration-failure", "launch-failure") and "deploy" not in Path(os.environ["AWS_CALLS"]).read_text():
             print("ValidationError: Stack does not exist", file=sys.stderr)
@@ -56,6 +59,12 @@ if operation == ["cloudformation", "describe-stacks"]:
             {"ParameterKey": "WebImageUri", "ParameterValue": "registry/app@sha256:deployed"},
         ],
     }))
+elif operation == ["ec2", "describe-availability-zones"]:
+    names = args[args.index("--zone-names") + 1:args.index("--output")]
+    print(json.dumps({"AvailabilityZones": [
+        {"ZoneName": name, "State": "unavailable" if scenario == "zone-unavailable" and name == names[-1] else "available"}
+        for name in names
+    ]}))
 elif operation == ["kms", "describe-key"]:
     assert args[args.index("--key-id") + 1] == "alias/aws/s3"
     print("managed-key")
@@ -148,21 +157,52 @@ class DeployStagingTests(unittest.TestCase):
             outputs = (AWS / stacks[stack]).read_text().split("\nOutputs:\n")[1]
             self.assertIn(f"  {key}:\n", outputs)
 
+    def test_foundation_ids_do_not_require_cloudformation_ec2_lookups(self):
+        foundation = (AWS / "foundation.yaml").read_text()
+        network = (AWS / "templates" / "network.yaml").read_text()
+        deployment = (AWS / "templates" / "deployment.yaml").read_text()
+
+        self.assertIn("AvailabilityZones:\n    Type: CommaDelimitedList", foundation)
+        self.assertIn("AvailabilityZones:\n    Type: CommaDelimitedList", network)
+        self.assertIn("PublicSubnetId:\n    Type: String\n    AllowedPattern: '^subnet-", deployment)
+        self.assertIn("VpcId:\n    Type: String\n    AllowedPattern: '^vpc-", deployment)
+
     def test_package_before_deploy(self):
         env = {"FORGE_TEMPLATE_BUCKET": "test", "FORGE_GITHUB_REPOSITORY": "org/repo",
                "FORGE_RUNNER_DEPLOY_ROLE_ARN": "arn:aws:iam::123456789012:role/runner-cfn",
                "FORGE_AVAILABILITY_ZONES": "a,a"}
-        result, calls = self.rollout("setup", env, "foundation")
+        result, calls = self.rollout("initial-foundation", env, "foundation")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(calls)
         env["FORGE_AVAILABILITY_ZONES"] = "a,b"
-        result, calls = self.rollout("setup", env, "foundation")
+        result, calls = self.rollout("initial-foundation", env, "foundation")
         self.assertEqual(result.returncode, 0, result.stderr)
-        package, deploy = calls
+        zone_check, stack_lookup, package, deploy = calls
+        self.assertEqual(zone_check[:2], ["ec2", "describe-availability-zones"])
+        self.assertEqual(stack_lookup[:2], ["cloudformation", "describe-stacks"])
         self.assertEqual(package[1], "package")
         self.assertEqual(deploy[1], "deploy")
+        self.assertNotIn("--role-arn", deploy)
         self.assertEqual(package[package.index("--output-template-file") + 1],
                          deploy[deploy.index("--template-file") + 1])
+
+    def test_existing_foundation_uses_cloudformation_service_role(self):
+        env = {"FORGE_TEMPLATE_BUCKET": "test", "FORGE_GITHUB_REPOSITORY": "org/repo",
+               "FORGE_RUNNER_DEPLOY_ROLE_ARN": "arn:aws:iam::123456789012:role/runner-cfn",
+               "FORGE_AVAILABILITY_ZONES": "a,b"}
+        result, calls = self.rollout("setup", env, "foundation")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deploy = calls[-1]
+        self.assertEqual(deploy[deploy.index("--role-arn") + 1], "fixture")
+
+    def test_unavailable_zone_stops_before_template_upload(self):
+        env = {"FORGE_TEMPLATE_BUCKET": "test", "FORGE_GITHUB_REPOSITORY": "org/repo",
+               "FORGE_RUNNER_DEPLOY_ROLE_ARN": "arn:aws:iam::123456789012:role/runner-cfn",
+               "FORGE_AVAILABILITY_ZONES": "a,b"}
+        result, calls = self.rollout("zone-unavailable", env, "foundation")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][:2], ["ec2", "describe-availability-zones"])
 
     def test_artifacts_switch_empty_bucket_to_managed_key(self):
         result, calls = self.rollout("setup", target="artifacts")
@@ -363,3 +403,4 @@ class DeployStagingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

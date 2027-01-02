@@ -10,7 +10,7 @@ Parameters:
     Default: staging
     AllowedPattern: '^[a-z][a-z0-9-]{0,20}$'
   AvailabilityZones:
-    Type: List<AWS::EC2::AvailabilityZone::Name>
+    Type: CommaDelimitedList
     Description: Exactly two Availability Zones for the staging deployment
   RunnerApiPort:
     Type: Number
@@ -230,3 +230,4 @@ Outputs:
     Value: !GetAtt Deployment.Outputs.GithubRunnerRoleArn
   RunnerDeployRoleArn:
     Value: !Ref RunnerDeployRoleArn
+

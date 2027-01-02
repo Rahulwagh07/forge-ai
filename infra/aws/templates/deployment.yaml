@@ -4,9 +4,11 @@ Parameters:
   PrivateRouteTableId:
     Type: String
   PublicSubnetId:
-    Type: AWS::EC2::Subnet::Id
+    Type: String
+    AllowedPattern: '^subnet-[0-9a-f]{8,17}$'
   VpcId:
-    Type: AWS::EC2::VPC::Id
+    Type: String
+    AllowedPattern: '^vpc-[0-9a-f]{8,17}$'
   EnvironmentName:
     Type: String
     Default: staging
@@ -85,6 +87,58 @@ Resources:
                   - cloudwatch:DescribeAlarms
                   - cloudwatch:ListTagsForResource
                 Resource: '*'
+              - Effect: Allow
+                Action:
+                  - cloudformation:DescribeStackResource
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:DescribeStacks
+                  - cloudformation:GetTemplate
+                  - cloudformation:UpdateStack
+                Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/forge-${EnvironmentName}-foundation-*/*'
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-cfn-templates-${AWS::AccountId}/forge/${EnvironmentName}/foundation/*'
+              - Effect: Allow
+                Action: iam:GetOpenIDConnectProvider
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-cfn-deploy'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              - Effect: Allow
+                Action:
+                  - iam:ListAttachedRolePolicies
+                  - iam:GetRole
+                  - iam:GetRolePolicy
+                  - iam:ListRolePolicies
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-cfn-deploy'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-ecs-execution'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-github-deploy'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-github-runners'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-migration'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-publisher'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-runner'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-runner-deploy'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-web'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-worker'
+              - Effect: Allow
+                Action:
+                  - iam:DeleteRolePolicy
+                  - iam:PutRolePolicy
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-cfn-deploy'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-ecs-execution'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-github-runners'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-runner-deploy'
+              - Effect: Allow
+                Action: iam:UpdateAssumeRolePolicy
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-github-deploy'
+                  - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/forge-${EnvironmentName}-github-runners'
               - Effect: Allow
                 Action:
                   - ecs:CreateCluster
@@ -454,3 +508,4 @@ Outputs:
     Value: !GetAtt GithubDeployRole.Arn
   CloudFormationDeployRoleArn:
     Value: !GetAtt GithubDeployCloudFormationRole.Arn
+

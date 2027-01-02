@@ -52,12 +52,25 @@ load_stacks() {
 }
 
 deploy_foundation() {
+  local zone_a zone_b zones foundation role deploy_options=()
   : "${FORGE_RUNNER_DEPLOY_ROLE_ARN:?Set the runner CloudFormation service role ARN}"
   : "${FORGE_TEMPLATE_BUCKET:?Set the regional S3 bucket for nested templates}"
   : "${FORGE_AVAILABILITY_ZONES:?Set two comma-separated availability zones}"
   : "${FORGE_GITHUB_REPOSITORY:?Set the GitHub owner/repository}"
-  [[ $FORGE_AVAILABILITY_ZONES =~ ^([^,]+),([^,]+)$ && ${BASH_REMATCH[1]} != "${BASH_REMATCH[2]}" ]] ||
+  [[ $FORGE_AVAILABILITY_ZONES =~ ^([^,]+),([^,]+)$ ]] ||
     die "Expected two distinct availability zones"
+  zone_a=${BASH_REMATCH[1]}
+  zone_b=${BASH_REMATCH[2]}
+  [[ $zone_a != "$zone_b" ]] || die "Expected two distinct availability zones"
+  zones=$(aws ec2 describe-availability-zones --zone-names "$zone_a" "$zone_b" --output json)
+  jq -e --arg zone_a "$zone_a" --arg zone_b "$zone_b" \
+    '.AvailabilityZones | map(select(.State == "available") | .ZoneName) | sort == ([$zone_a, $zone_b] | sort)' \
+    <<<"$zones" >/dev/null || die "Both configured availability zones must be available in $AWS_REGION"
+  foundation=$(stack "$cluster-foundation" optional)
+  if [[ $foundation != null ]]; then
+    role=$(output "$foundation" CloudFormationDeployRoleArn)
+    deploy_options+=(--role-arn "$role")
+  fi
 
   packaged=$(mktemp)
   trap 'rm -f "$packaged"' EXIT
@@ -65,7 +78,7 @@ deploy_foundation() {
     --s3-bucket "$FORGE_TEMPLATE_BUCKET" --s3-prefix "forge/$env_name/foundation" \
     --output-template-file "$packaged"
   aws cloudformation deploy --template-file "$packaged" --stack-name "$cluster-foundation" \
-    --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset --parameter-overrides \
+    --capabilities CAPABILITY_NAMED_IAM --no-fail-on-empty-changeset "${deploy_options[@]}" --parameter-overrides \
     "RunnerDeployRoleArn=$FORGE_RUNNER_DEPLOY_ROLE_ARN" \
     "EnvironmentName=$env_name" "AvailabilityZones=$FORGE_AVAILABILITY_ZONES" \
     "GithubRepository=$FORGE_GITHUB_REPOSITORY" "GithubOidcSubjectPrefix=${FORGE_GITHUB_OIDC_SUBJECT_PREFIX:-}" \
@@ -235,3 +248,4 @@ deploy_monitoring() {
 }
 
 main "$@"
+
