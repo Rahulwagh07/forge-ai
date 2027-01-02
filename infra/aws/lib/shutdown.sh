@@ -75,8 +75,7 @@ empty_release_bucket() {
   bucket=$(output "$deployed" ReleaseBucketName)
 
   while true; do
-    response=$(aws s3api list-object-versions --bucket "$bucket" --max-items 1000 \
-      --no-paginate --output json)
+    response=$(aws s3api list-object-versions --bucket "$bucket" --no-paginate --output json)
     objects=$(jq -c '[.Versions[]?, .DeleteMarkers[]?] | map({Key, VersionId})' <<<"$response")
     if [[ $objects == '[]' ]]; then return 0; fi
 
