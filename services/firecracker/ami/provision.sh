@@ -5,9 +5,9 @@ bundle=$(realpath -- "$1")
 [[ "$bundle" == /tmp/forge-ami-bundle ]]
 cd -- "$bundle"
 sha256sum --check --strict bundle.sha256
-command -v jq unzip timeout flock systemd-tmpfiles
+command -v jq timeout flock systemd-tmpfiles python3
 mkdir -m 0700 aws-cli
-unzip -q aws-cli.zip -d aws-cli
+python3 -m zipfile -e aws-cli.zip aws-cli
 bash aws-cli/aws/install --install-dir /opt/aws-cli --bin-dir /usr/local/bin
 
 if ! id forge-runner >/dev/null 2>&1; then
