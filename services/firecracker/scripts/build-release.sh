@@ -7,7 +7,11 @@ cd "$scripts/.."
 inputs=$(realpath "${FORGE_BUILD_INPUTS:?}")
 release=$(realpath -m "${1:?Supply an unused release directory}")
 mkdir "$release"
-key=$(jq -er '.GuestVerificationKey' ../../infra/aws/staging-runner-release.json)
+if [[ -n ${FORGE_SIGNING_KEY_FILE:-} ]]; then
+  key=$(openssl pkey -in "$FORGE_SIGNING_KEY_FILE" -pubout -outform DER | tail -c 32 | xxd -p -c64)
+else
+  key=$(jq -er '.GuestVerificationKey' ../../infra/aws/staging-runner-release.json)
+fi
 
 bash scripts/build-guest-release.sh "$release/image" \
   "$inputs/vmlinux" 1fd20d8cca2c2e332e42eb5594e5765f2d05bb960ad55235667d74b990b33942 \

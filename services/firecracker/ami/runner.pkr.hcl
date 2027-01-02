@@ -12,6 +12,18 @@ variable "region" { type = string }
 variable "source_ami" { type = string }
 variable "subnet_id" { type = string }
 variable "security_group_id" { type = string }
+variable "ssh_interface" {
+  type    = string
+  default = "private_ip"
+  validation {
+    condition     = contains(["private_ip", "public_ip"], var.ssh_interface)
+    error_message = "SSH interface must be private_ip or public_ip."
+  }
+}
+variable "associate_public_ip_address" {
+  type    = bool
+  default = false
+}
 variable "kms_key_id" { type = string }
 variable "release_name" { type = string }
 variable "bundle_directory" { type = string }
@@ -31,8 +43,8 @@ source "amazon-ebs" "runner" {
   ami_name                     = "forge-firecracker-${var.release_name}"
   subnet_id                    = var.subnet_id
   security_group_id            = var.security_group_id
-  associate_public_ip_address  = false
-  ssh_interface                = "private_ip"
+  associate_public_ip_address  = var.associate_public_ip_address
+  ssh_interface                = var.ssh_interface
   ssh_username                 = "ubuntu"
   ssh_disable_agent_forwarding = true
   encrypt_boot                 = true
