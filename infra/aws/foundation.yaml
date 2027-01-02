@@ -65,6 +65,9 @@ Resources:
               - cloudwatch:TagResource
               - cloudwatch:UntagResource
             Resource: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:forge-${EnvironmentName}-runner-demand'
+          - Effect: Allow
+            Action: s3:DeleteBucket
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}'
 
   Network:
     Type: AWS::CloudFormation::Stack

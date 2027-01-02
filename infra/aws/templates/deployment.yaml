@@ -428,6 +428,12 @@ Resources:
                 Action: s3:PutObject
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}/bootstrap/*'
               - Effect: Allow
+                Action: s3:ListBucketVersions
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}'
+              - Effect: Allow
+                Action: s3:DeleteObjectVersion
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::forge-runner-releases-${EnvironmentName}-${AWS::AccountId}/*'
+              - Effect: Allow
                 Action: [kms:GenerateDataKey, kms:Decrypt]
                 Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
                 Condition:
