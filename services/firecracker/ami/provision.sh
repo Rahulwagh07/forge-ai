@@ -8,7 +8,9 @@ sha256sum --check --strict bundle.sha256
 command -v jq timeout flock systemd-tmpfiles python3
 mkdir -m 0700 aws-cli
 python3 -m zipfile -e aws-cli.zip aws-cli
+chmod 0755 aws-cli/aws/dist/aws
 bash aws-cli/aws/install --install-dir /opt/aws-cli --bin-dir /usr/local/bin
+/usr/local/bin/aws --version
 
 if ! id forge-runner >/dev/null 2>&1; then
   useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin forge-runner
